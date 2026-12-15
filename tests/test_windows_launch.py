@@ -23,6 +23,7 @@ pytestmark = pytest.mark.skipif(
     sys.platform == "win32", reason="POSIX shebang stand-in client; Windows: CI installs the MSI"
 )
 
+PROMPT = b"What should Freefall do?"
 LAUNCH = Path(__file__).resolve().parents[1] / "clients" / "windows" / "packaging" / "launch.py"
 
 
@@ -170,3 +171,35 @@ def test_interrupt_stops_the_brain(env):
     finally:
         if p.poll() is None:
             os.killpg(p.pid, signal.SIGKILL)
+
+
+def test_in_a_terminal_asks_until_an_empty_line(env):
+    """The Start Menu entry opens a terminal: ask, run, ask again; the window stays open."""
+    import pty
+
+    pid, fd = pty.fork()
+    if pid == 0:  # child: the launcher on a real terminal
+        os.execve(sys.executable, [sys.executable, str(LAUNCH), "--fake"], env["env"])
+    out = b""
+
+    def prompts(n: int, timeout: float = 30) -> None:
+        """Read the terminal until the launcher has asked n times."""
+        nonlocal out
+        deadline = time.monotonic() + timeout
+        while out.count(PROMPT) < n:
+            assert time.monotonic() < deadline, out.decode(errors="replace")
+            out += os.read(fd, 4096)
+
+    prompts(1)
+    os.write(fd, b"first task\n")
+    prompts(2)
+    os.write(fd, b"second task\n")
+    prompts(3)
+    os.write(fd, b"\n")
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 0
+    texts = [c["argv"][c["argv"].index("--text") + 1] for c in calls(env["tmp"])]
+    assert texts == ["first task", "second task"]
+    assert all(c["brain_up"] for c in calls(env["tmp"]))
+    time.sleep(0.3)
+    assert not listening(env["port"])

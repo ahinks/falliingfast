@@ -263,26 +263,3 @@ jobs:
           fail-on-severity: high
           allow-licenses: MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, MPL-2.0, PSF-2.0, Python-2.0, Unicode-3.0, Unlicense, 0BSD, Zlib, CC0-1.0, IJG
           comment-summary-in-pr: never
-
-  # Build only, never published: needs the standalone Python archive and its
-  # SHA-256 as repository variables (FREEFALL_PY_URL, FREEFALL_PY_SHA256).
-  msi:
-    name: msi
-    runs-on: windows-latest
-    timeout-minutes: 30
-    if: vars.FREEFALL_PY_URL != '' && vars.FREEFALL_PY_SHA256 != ''
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Rust toolchain (pinned)
-        shell: bash
-        run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
-          rustup default "$RUST_TOOLCHAIN"
-      - name: Build the MSI
-        shell: pwsh
-        env:
-          PY_URL: ${{ vars.FREEFALL_PY_URL }}
-          PY_SHA256: ${{ vars.FREEFALL_PY_SHA256 }}
-        run: clients/windows/packaging/build-msi.ps1 -PythonUrl "$env:PY_URL" -PythonSha256 "$env:PY_SHA256"

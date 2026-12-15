@@ -1,0 +1,117 @@
+# The Windows MSI on a real Windows runner: build it, install it silently, try
+# the installed commands with the scripted fake model (no key, loopback only),
+# uninstall it, and keep the MSI as a download for 14 days.
+# Builds only: never signs or publishes. Read-only token, actions pinned by commit.
+name: Windows installer
+
+on:
+  push:
+    paths:
+      - clients/**
+      - src/**
+      - pyproject.toml
+      - .github/workflows/windows-installer.yml
+  pull_request:
+    paths:
+      - clients/**
+      - src/**
+      - pyproject.toml
+      - .github/workflows/windows-installer.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-installer-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_TOOLCHAIN: "1.98.1"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  msi:
+    name: msi
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0  # the MSI version counts commits
+
+      - name: Rust toolchain (pinned)
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Build the MSI
+        id: build
+        shell: pwsh
+        run: clients/windows/packaging/build-msi.ps1
+
+      - name: Keep the MSI as a download
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: Freefall-${{ steps.build.outputs.version }}-x64-msi
+          path: ${{ steps.build.outputs.msi }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Install silently
+        shell: pwsh
+        env:
+          MSI: ${{ steps.build.outputs.msi }}
+        run: |
+          $p = Start-Process msiexec.exe -ArgumentList '/i', "`"$env:MSI`"", '/qn', '/norestart', '/l*v', 'install.log' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-Content install.log -Tail 80; throw "install failed with $($p.ExitCode)" }
+
+      - name: Installed commands work (fake model, fake screen)
+        shell: pwsh
+        env:
+          FREEFALL_PROVIDER: fake:demo
+          FREEFALL_DECIDER: fake
+          FREEFALL_STT: fake:search
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # The MSI changed the machine PATH; this shell started before it.
+          $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+          $Dir = Join-Path $env:ProgramFiles 'Freefall'
+          foreach ($c in 'freefall', 'freefall-brain', 'freefall-windows') {
+            $found = Get-Command $c -ErrorAction SilentlyContinue
+            if (-not $found -or -not $found.Source.StartsWith($Dir)) { throw "$c is not on PATH from $Dir" }
+          }
+          $lnk = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Freefall.lnk'
+          if (-not (Test-Path $lnk)) { throw "no Start Menu entry at $lnk" }
+
+          $help = (freefall-brain --help) -join "`n"
+          if ($LASTEXITCODE -ne 0 -or $help -notmatch 'serve') { throw "freefall-brain --help: $help" }
+          & (Join-Path $Dir 'brain\python\python.exe') -I -B -c "import freefall, sounddevice; print('brain and voice import')"
+          if ($LASTEXITCODE -ne 0) { throw 'brain or voice extra does not import' }
+
+          # Results go to stdout; the brain's log (stderr) stays in the job log.
+          $out = (freefall --fake --text 'show me a dry run' --seconds 30) -join "`n"
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0) { throw "freefall exited $LASTEXITCODE" }
+          if ($out -notmatch 'say: This is a dry run') { throw 'the client did not finish the dry run' }
+
+          Start-Sleep -Seconds 1
+          $tcp = New-Object System.Net.Sockets.TcpClient
+          $open = try { $tcp.Connect('127.0.0.1', 8765); $true } catch { $false } finally { $tcp.Dispose() }
+          if ($open) { throw 'the brain is still running after the client exited' }
+          'brain stopped'
+
+      - name: Uninstall leaves nothing behind
+        shell: pwsh
+        env:
+          MSI: ${{ steps.build.outputs.msi }}
+        run: |
+          $p = Start-Process msiexec.exe -ArgumentList '/x', "`"$env:MSI`"", '/qn', '/norestart', '/l*v', 'uninstall.log' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-Content uninstall.log -Tail 80; throw "uninstall failed with $($p.ExitCode)" }
+          $Dir = Join-Path $env:ProgramFiles 'Freefall'
+          if (Test-Path $Dir) { Get-ChildItem -Recurse $Dir | Select-Object -First 20 FullName; throw "$Dir is still there" }
+          if ([Environment]::GetEnvironmentVariable('Path', 'Machine') -match 'Freefall') { throw 'PATH still names Freefall' }
+          if (Test-Path (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Freefall.lnk')) { throw 'Start Menu entry is still there' }
+          'uninstalled cleanly'

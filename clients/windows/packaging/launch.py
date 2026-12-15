@@ -2,7 +2,8 @@
 
     freefall [client flags]   start the brain on 127.0.0.1:8765 unless one is
                               running, then the client; the brain stops with it
-    freefall [flags]          in a terminal without --text: ask what to do first
+    freefall [flags]          in a terminal without --text: ask for tasks until
+                              an empty line
     freefall brain [flags]    only the brain (serve, loopback)
     freefall client [flags]   only the client
 
@@ -55,15 +56,25 @@ def with_brain_url(args: list[str]) -> list[str]:
     return [*args, "--brain", f"ws://{HOST}:{port()}/v1/session"]
 
 
-def ask(args: list[str]) -> list[str] | None:
-    """In a terminal without --text: the task, appended to the flags. None: nothing asked for."""
-    if "--text" in args or not sys.stdin.isatty():
-        return args
+def ask() -> str:
+    """One task from the terminal; empty means quit."""
     try:
-        task = input("What should Freefall do? (dry-run unless you passed --mode)\n> ").strip()
+        return input("\nWhat should Freefall do? (dry-run unless you passed --mode; empty line quits)\n> ").strip()
     except EOFError:
-        return None
-    return [*args, "--text", task, "--seconds", "120"] if task else None
+        return ""
+
+
+def start_brain() -> subprocess.Popen | None:
+    """Start the brain and wait until it listens. None: it did not start."""
+    brain = subprocess.Popen(brain_cmd([]))
+    deadline = time.monotonic() + START_TIMEOUT
+    while not listening():
+        if brain.poll() is not None or time.monotonic() > deadline:
+            stop(brain)
+            print("the brain did not start (try: freefall-brain doctor)", file=sys.stderr)
+            return None
+        time.sleep(0.1)
+    return brain
 
 
 def stop(brain: subprocess.Popen) -> None:
@@ -84,26 +95,26 @@ def main(argv: list[str]) -> int:
     if "--help" in argv or "-h" in argv:
         return subprocess.call(client_cmd(argv))
 
-    args = ask(argv)
-    if args is None:
-        return 0
-    args = with_brain_url(args)
-    if listening():
-        return subprocess.call(client_cmd(args))
-
-    brain = subprocess.Popen(brain_cmd([]))
+    # In a terminal without --text (the Start Menu entry, or plain `freefall`):
+    # ask, run, ask again, so the window stays open to show what happened.
+    interactive = "--text" not in argv and sys.stdin.isatty()
+    args = with_brain_url(argv)
+    brain = None
+    if not listening():
+        brain = start_brain()
+        if brain is None:
+            return 1
     try:
-        deadline = time.monotonic() + START_TIMEOUT
-        while not listening():
-            if brain.poll() is not None or time.monotonic() > deadline:
-                print("the brain did not start (try: freefall-brain doctor)", file=sys.stderr)
-                return 1
-            time.sleep(0.1)
-        return subprocess.call(client_cmd(args))
+        if not interactive:
+            return subprocess.call(client_cmd(args))
+        while task := ask():
+            subprocess.call(client_cmd([*args, "--text", task, "--seconds", "120"]))
+        return 0
     except KeyboardInterrupt:
         return 130
     finally:
-        stop(brain)
+        if brain is not None:
+            stop(brain)
 
 
 if __name__ == "__main__":

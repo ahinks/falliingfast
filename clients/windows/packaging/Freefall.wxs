@@ -1,10 +1,9 @@
 <!--
-  Freefall for Windows: the client binary and the bundled brain (a standalone
-  CPython with the brain and its pinned dependencies). WiX Toolset 5, built by
-  build-msi.ps1, which stages the files and passes the two variables below.
-  Per-machine install into Program Files; bin\ goes on PATH.
-
-  Not built or installed on a real machine yet (see ../README.md).
+  Freefall for Windows: the client, the bundled brain (a standalone CPython
+  with the brain and its pinned dependencies) and the `freefall` command.
+  WiX Toolset 5, built by build-msi.ps1, which stages the files and passes
+  the two variables below. Per-machine install into Program Files; bin\ goes
+  on PATH; a Start Menu entry runs `freefall` in a terminal.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package
@@ -17,11 +16,15 @@
     <MajorUpgrade DowngradeErrorMessage="A newer version of Freefall is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
+    <Icon Id="FreefallIcon" SourceFile="$(var.StageDir)\freefall.ico" />
+    <Property Id="ARPPRODUCTICON" Value="FreefallIcon" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/ahinks/falliingfast" />
+
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="Freefall" />
     </StandardDirectory>
 
-    <!-- Everything build-msi.ps1 staged: bin\, brain\, freefall-brain.cmd, LICENSE. -->
+    <!-- Everything build-msi.ps1 staged: bin\, brain\, freefall.ico, LICENSE.txt. -->
     <ComponentGroup Id="Staged" Directory="INSTALLFOLDER">
       <Files Include="$(var.StageDir)\**" />
     </ComponentGroup>
@@ -30,9 +33,23 @@
       <Environment Id="FreefallPath" Name="PATH" Value="[INSTALLFOLDER]bin" Permanent="no" Part="last" Action="set" System="yes" />
     </Component>
 
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="StartMenuEntry" Guid="0E7B7B0C-6C8F-4F55-9B7C-2E5D1C7A4F31">
+        <Shortcut
+            Id="FreefallShortcut"
+            Name="Freefall"
+            Description="Tell it what to do on screen; dry-run by default"
+            Target="[INSTALLFOLDER]bin\freefall.cmd"
+            WorkingDirectory="INSTALLFOLDER"
+            Icon="FreefallIcon" />
+        <RegistryValue Root="HKLM" Key="Software\Freefall" Name="StartMenuEntry" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
     <Feature Id="Main" Title="Freefall" Level="1">
       <ComponentGroupRef Id="Staged" />
       <ComponentRef Id="PathEntry" />
+      <ComponentRef Id="StartMenuEntry" />
     </Feature>
   </Package>
 </Wix>
