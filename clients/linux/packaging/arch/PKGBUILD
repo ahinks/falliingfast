@@ -1,0 +1,121 @@
+# Freefall for Arch Linux and CachyOS: the Linux client (X11 and Wayland,
+# PipeWire capture) and the brain on a pinned standalone CPython.
+#
+#   makepkg -si
+#
+# The brain keeps its own Python under /opt/freefall so an Arch Python upgrade
+# never breaks it, and its dependencies stay at the exact pins the project
+# reviewed. Every download is pinned with a SHA-256.
+# shellcheck shell=bash disable=SC2034,SC2154,SC2164
+
+pkgname=freefall-git
+_pkgname=freefall
+pkgver=0.1.0.r0.g0000000
+pkgrel=1
+pkgdesc="Open-source voice-and-screen computer-use agent: Linux client and brain"
+arch=('x86_64')
+url="https://github.com/ahinks/falliingfast"
+license=('MIT')
+depends=('glibc' 'gcc-libs' 'dbus' 'libpipewire' 'pipewire' 'xdg-desktop-portal' 'at-spi2-core' 'portaudio')
+makedepends=('git' 'cargo' 'clang')
+optdepends=(
+  'xdg-desktop-portal-kde: Wayland capture, input and the stop shortcut on KDE Plasma (CachyOS default)'
+  'xdg-desktop-portal-gnome: the same on GNOME'
+  'xdg-desktop-portal-hyprland: the same on Hyprland'
+  'xdg-desktop-portal-wlr: Wayland capture on sway and other wlroots compositors'
+)
+provides=('freefall')
+conflicts=('freefall')
+# !lto: CachyOS and Arch add -flto to CFLAGS, which breaks the small C shim the
+# PipeWire bindings compile; the Rust code keeps LTO from the workspace profile.
+options=('!lto' '!debug')
+
+_py=cpython-3.12.16+20261124-x86_64-unknown-linux-gnu-install_only.tar.gz
+source=("$_pkgname::git+https://github.com/ahinks/falliingfast.git#branch=main"
+        "$_py::https://github.com/astral-sh/python-build-standalone/releases/download/20261124/cpython-3.12.16%2B20261124-x86_64-unknown-linux-gnu-install_only.tar.gz"
+        'freefall.sh'
+        'freefall-brain.sh'
+        'freefall.desktop')
+sha256sums=('SKIP'
+            '6774c7f49ee21c1723f7ac91961a5bf9f3ee3ae6e4d82ff58bd358958b546461'
+            '1a9354597822e2d83680867fa8b30c7e9e40ea6b5b57061d91101619f9cb386c'
+            'db21b5034fbd3245c96a10258ac37049bf04416f9367b2fad69d334189bebe71'
+            'cb0a54f7d17ac342a3a33b805f7bd81907762bd18d404b520c151ef088704b15')
+
+pkgver() {
+  cd "$_pkgname"
+  local base
+  base=$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml | head -n1)
+  printf '%s.r%s.g%s' "$base" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  cd "$_pkgname/clients"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+# build() and check() must agree exactly, or check() rebuilds the client over
+# build()'s binary with other flags.
+_cargo_env() {
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  # No build paths in the binary (panic locations): srcdir and cargo home remapped.
+  # Idempotent: makepkg may run build() and check() in one shell.
+  : "${_base_rustflags=${RUSTFLAGS:-}}"
+  export RUSTFLAGS="$_base_rustflags --remap-path-prefix=$srcdir=/build --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+}
+
+build() {
+  cd "$srcdir/$_pkgname/clients"
+  _cargo_env
+  cargo build --frozen --release -p freefall-linux --features freefall-linux/pipewire
+
+  # The brain and its exact pins, wheels only, with the live microphone extra.
+  # -B: no bytecode written here (it would carry srcdir); package() compiles it.
+  "$srcdir/python/bin/python3" -I -B -m pip install --disable-pip-version-check --no-cache-dir \
+    --no-compile --no-warn-script-location --only-binary ':all:' --no-binary freefall \
+    "$srcdir/${_pkgname}[voice]"
+}
+
+check() {
+  cd "$srcdir/$_pkgname/clients"
+  _cargo_env
+  # Same features as build(), or this rebuilds the client without PipeWire over it.
+  cargo test --frozen --release -p freefall-linux -p freefall-client-core --features freefall-linux/pipewire
+}
+
+package() {
+  cd "$srcdir/$_pkgname"
+  install -Dm755 clients/target/release/freefall-linux "$pkgdir/usr/bin/freefall-linux"
+  install -Dm755 "$srcdir/freefall.sh" "$pkgdir/usr/bin/freefall"
+  install -Dm755 "$srcdir/freefall-brain.sh" "$pkgdir/usr/bin/freefall-brain"
+  install -Dm644 "$srcdir/freefall.desktop" "$pkgdir/usr/share/applications/freefall.desktop"
+  install -Dm644 clients/linux/packaging/freefall.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/freefall.svg"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+
+  local py="$pkgdir/opt/freefall/python"
+  install -dm755 "$pkgdir/opt/freefall"
+  cp -a "$srcdir/python" "$py"
+
+  # pip's launchers carry a shebang into srcdir; the brain is started through
+  # /usr/bin/freefall-brain instead.
+  grep -lF "$srcdir" "$py"/bin/* 2>/dev/null | xargs -r rm -f
+
+  local site
+  site=$(echo "$py"/lib/python3*/site-packages)
+  # pip records the checkout's file:// URL in direct_url.json; drop it and its RECORD line.
+  local f dist
+  for f in "$site"/*.dist-info/direct_url.json; do
+    [ -e "$f" ] || continue
+    dist=$(dirname "$f")
+    rm -f "$f"
+    sed -i "\#^$(basename "$dist")/direct_url.json,#d" "$dist/RECORD"
+  done
+
+  # /opt is read-only for users, so ship the bytecode (stdlib and brain), with
+  # paths as installed. Test suites are skipped: some hold invalid syntax on purpose.
+  find "$py/lib" -name '__pycache__' -type d -prune -exec rm -rf {} +
+  "$py/bin/python3" -I -B -m compileall -q -j0 -s "$pkgdir" --invalidation-mode checked-hash \
+    -x '/(test|tests|idle_test)/' "$py/lib"
+}

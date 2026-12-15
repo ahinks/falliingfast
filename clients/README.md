@@ -12,6 +12,7 @@ make test-linux         # Linux crate only
 make check-linux        # type-check the Linux backends for x86_64 Linux from any OS (rustup target)
 make e2e-linux          # Linux only: real backends against Xvfb, at-spi2-core and GTK windows
 make appimage-linux     # Linux x86_64 only: AppImage with the bundled brain (never published)
+clients/linux/packaging/arch/test-pkgbuild.sh --smoke   # the Arch/CachyOS package, checked off Arch
 make build-clients      # release binaries
 ```
 
@@ -36,6 +37,8 @@ the client refuses every acting command itself) and drive (needs the app's
 consent flow, so the headless binaries refuse it).
 
 ## Linux client
+
+Arch Linux and CachyOS: `makepkg -si` in `linux/packaging/arch/` (see its README).
 
 ```
 freefall-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME|pid:N]

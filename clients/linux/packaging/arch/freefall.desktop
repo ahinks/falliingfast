@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Freefall
+GenericName=Computer-use agent
+Comment=Tell it what to do on screen; dry-run by default
+Exec=freefall
+Icon=freefall
+Terminal=true
+Categories=Utility;
+Keywords=agent;assistant;automation;voice;

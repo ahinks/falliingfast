@@ -1,0 +1,57 @@
+#!/bin/sh
+# Freefall on Linux.
+#
+#   freefall [client flags]   start the brain on 127.0.0.1:8765 unless one is
+#                             running, then the client; the brain stops with it
+#   freefall [flags]          in a terminal without --text: ask what to do first
+#   freefall brain [flags]    only the brain (serve, loopback)
+#   freefall client [flags]   only the client
+#
+# Client flags: freefall-linux --help. Dry-run is the default mode; full
+# screen is the default capture, --private NAME binds one app instead.
+# FREEFALL_PREFIX is for the package's own tests only.
+set -eu
+PREFIX=${FREEFALL_PREFIX:-}
+PY="$PREFIX/opt/freefall/python/bin/python3"
+CLIENT="$PREFIX/usr/bin/freefall-linux"
+BRAIN="$PREFIX/usr/bin/freefall-brain"
+
+listening() {
+  "$PY" -I -c 'import socket, sys; s = socket.socket(); s.settimeout(0.3); sys.exit(s.connect_ex(("127.0.0.1", 8765)))'
+}
+
+case "${1:-}" in
+  brain) shift; exec "$BRAIN" serve --host 127.0.0.1 "$@" ;;
+  client) shift; exec "$CLIENT" "$@" ;;
+esac
+
+# In a terminal without --text (or opened from the app menu): ask for the task.
+has_text=0
+for a in "$@"; do
+  case "$a" in --text | --help | -h) has_text=1 ;; esac
+done
+if [ "$has_text" = 0 ] && [ -t 0 ]; then
+  printf 'What should Freefall do? (dry-run unless you passed --mode)\n> '
+  IFS= read -r task || exit 0
+  [ -n "$task" ] || exit 0
+  set -- "$@" --text "$task" --seconds 120
+fi
+
+if listening; then
+  exec "$CLIENT" "$@"
+fi
+
+"$BRAIN" serve --host 127.0.0.1 &
+BRAIN_PID=$!
+trap 'kill "$BRAIN_PID" 2>/dev/null || true; wait "$BRAIN_PID" 2>/dev/null || true' EXIT
+trap 'exit 130' INT TERM
+i=0
+until listening; do
+  i=$((i + 1))
+  if [ "$i" -gt 150 ] || ! kill -0 "$BRAIN_PID" 2>/dev/null; then
+    echo "the brain did not start (try: freefall-brain doctor)" >&2
+    exit 1
+  fi
+  sleep 0.1
+done
+"$CLIENT" "$@"
