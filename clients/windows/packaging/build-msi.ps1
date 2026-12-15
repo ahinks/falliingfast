@@ -102,9 +102,32 @@ Copy-Item (Join-Path $Root "LICENSE") (Join-Path $Stage "LICENSE.txt")
 # Nothing in the package may name the checkout, the stage folder or the cargo
 # home (the build user's profile): fail the build if any file does.
 $Needles = @($Root, $Stage, $CargoHome) | ForEach-Object { $_; $_.Replace('\', '/') } | Select-Object -Unique
-$Hits = Get-ChildItem -Path $Stage -Recurse -File | Select-String -SimpleMatch -Pattern $Needles -List
-if ($Hits) {
-  $Hits | ForEach-Object { Write-Host "build path in: $($_.Path)" }
+$SitePackages = Join-Path $PyDir "Lib\site-packages"
+# Third-party wheels can carry their own maintainers' build paths (Rust
+# extensions built on GitHub's Windows runners name C:\Users\runneradmin\.cargo,
+# which is also this runner's cargo home). A file byte-for-byte as its wheel
+# recorded it (RECORD sha256) is upstream's, not ours: report it, allow it.
+# Freefall's own files are never exempt.
+$Upstream = @{}
+Get-ChildItem -Path $SitePackages -Directory -Filter "*.dist-info" | Where-Object { $_.Name -notlike "freefall-*" } | ForEach-Object {
+  foreach ($Line in Get-Content (Join-Path $_.FullName "RECORD")) {
+    $Parts = $Line.Split(',')
+    if ($Parts.Count -ge 2 -and $Parts[1].StartsWith('sha256=')) {
+      $Upstream[[IO.Path]::GetFullPath((Join-Path $SitePackages $Parts[0]))] = $Parts[1].Substring(7)
+    }
+  }
+}
+function Test-AsShipped([string] $Path) {
+  $Want = $Upstream[[IO.Path]::GetFullPath($Path)]
+  if (-not $Want) { return $false }
+  $Got = [Convert]::ToBase64String([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes($Path)))
+  return $Got.TrimEnd('=').Replace('+', '-').Replace('/', '_') -eq $Want
+}
+$Hits = @(Get-ChildItem -Path $Stage -Recurse -File | Select-String -SimpleMatch -Pattern $Needles -List)
+$Ours = @($Hits | Where-Object { -not (Test-AsShipped $_.Path) })
+$Hits | Where-Object { Test-AsShipped $_.Path } | ForEach-Object { Write-Host "upstream wheel, unchanged: $($_.Path)" }
+if ($Ours.Count -gt 0) {
+  $Ours | ForEach-Object { Write-Host "build path in: $($_.Path)" }
   throw "build-machine paths left in the package (see above)"
 }
 
