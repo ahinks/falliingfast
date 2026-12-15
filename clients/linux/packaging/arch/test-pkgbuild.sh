@@ -150,6 +150,12 @@ if [ "$SMOKE" = 1 ]; then
   kill "$OUTER"; wait "$OUTER" 2>/dev/null || true
   pass "a running brain is reused"
 
+  out=$(printf 'first task\nsecond task\n\n' | script -qec "$P/usr/bin/freefall --fake" /dev/null 2>&1) || { echo "$out"; fail "interactive freefall"; }
+  [ "$(grep -c 'say: This is a dry run' <<<"$out")" = 2 ] || { echo "$out"; fail "interactive: expected two tasks run"; }
+  sleep 0.5
+  port_open && fail "brain still running after the interactive session"
+  pass "in a terminal it asks until an empty line, then stops the brain"
+
   # A config file the brain cannot read stops it at startup.
   mkdir -p "$WORK/badhome/.config/freefall"
   echo 'not = = toml' >"$WORK/badhome/.config/freefall/config.toml"

@@ -38,11 +38,13 @@ freefall
 ```
 
 It asks what to do and runs it as a dry run: it plans every click and key and
-posts nothing. Freefall also appears in the app menu (it opens a terminal).
+posts nothing. It keeps asking until you enter an empty line, so the window
+stays open to show what happened. Freefall also appears in the app menu (it
+opens a terminal).
 
 | Command | What it does |
 |---|---|
-| `freefall` | start the brain on 127.0.0.1:8765 (unless one runs), ask for a task, run the client; the brain stops with it |
+| `freefall` | start the brain on 127.0.0.1:8765 (unless one runs), ask for tasks until an empty line; the brain stops with it |
 | `freefall --text "..." --mode background` | act through accessibility only; pointer and keyboard untouched |
 | `freefall --private firefox` | capture and read only that app (fails closed) |
 | `freefall brain` / `freefall client ...` | run one half only |
