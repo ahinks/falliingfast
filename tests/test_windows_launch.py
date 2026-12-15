@@ -13,6 +13,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 from pathlib import Path
@@ -41,7 +42,12 @@ def listening(port: int) -> bool:
 
 @pytest.fixture
 def env(tmp_path: Path):
-    """A stand-in client that records its arguments and whether the brain listened."""
+    """A stand-in client that records its arguments and whether the brain listened.
+
+    HOME is a short folder in /tmp: the brain's control socket lives under it,
+    and a Unix socket path over 107 bytes fails to bind (a CI checkout's
+    pytest folder is deep enough to cross that).
+    """
     port = free_port()
     client = tmp_path / "client"
     client.write_text(
@@ -57,8 +63,8 @@ def env(tmp_path: Path):
         """)
     )
     client.chmod(0o755)
-    home = tmp_path / "home"
-    home.mkdir()
+    short = tempfile.TemporaryDirectory(prefix="ff-", dir="/tmp")
+    home = Path(short.name)
     e = {
         **os.environ,
         "HOME": str(home),
@@ -69,7 +75,8 @@ def env(tmp_path: Path):
         "FREEFALL_DECIDER": "fake",
         "FREEFALL_STT": "fake:search",
     }
-    return {"env": e, "port": port, "tmp": tmp_path, "home": home}
+    with short:
+        yield {"env": e, "port": port, "tmp": tmp_path, "home": home}
 
 
 def calls(tmp: Path) -> list[dict]:
