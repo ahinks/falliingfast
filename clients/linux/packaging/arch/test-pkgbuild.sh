@@ -39,7 +39,7 @@ export startdir srcdir pkgdir
 fail() { echo "FAIL: $*" >&2; exit 1; }
 pass() { echo "ok: $*"; }
 
-# shellcheck disable=SC1091
+# shellcheck source-path=SCRIPTDIR source=PKGBUILD
 source "$startdir/PKGBUILD"
 
 echo "== sources"
