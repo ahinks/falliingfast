@@ -38,7 +38,7 @@ source=("$_pkgname::git+https://github.com/ahinks/falliingfast.git#branch=main"
         'freefall.desktop')
 sha256sums=('SKIP'
             '6774c7f49ee21c1723f7ac91961a5bf9f3ee3ae6e4d82ff58bd358958b546461'
-            '1a9354597822e2d83680867fa8b30c7e9e40ea6b5b57061d91101619f9cb386c'
+            'b697cfcac4ec4d4910326f9080e4dfca9047f76b92aba3d5c6b683d06e3b996a'
             'db21b5034fbd3245c96a10258ac37049bf04416f9367b2fad69d334189bebe71'
             'cb0a54f7d17ac342a3a33b805f7bd81907762bd18d404b520c151ef088704b15')
 
