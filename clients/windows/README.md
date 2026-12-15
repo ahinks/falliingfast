@@ -86,20 +86,36 @@ above are fully tested on macOS.
 
 ## Packaging
 
-`packaging/build-msi.ps1` builds `Freefall-<version>-x64.msi` (WiX 5, pinned):
-the release client in `bin\` (added to PATH), a standalone CPython in
-`brain\python\` checked against the SHA-256 you pass, the brain installed into
-it from this checkout with its exactly pinned dependencies (wheels only), and
-`freefall-brain.cmd` to start it on loopback. No path of the build machine
-ships: the client is built with `--remap-path-prefix` for the checkout and
-the cargo home, pip installs with `--no-compile`, `direct_url.json` and the
-`Scripts\` launchers are removed, byte-code is compiled once with
+`packaging/build-msi.ps1` builds `Freefall-0.1.<commits>-x64.msi` (WiX 5,
+pinned). Installed into `Program Files\Freefall`:
+
+| Path | What |
+|---|---|
+| `bin\freefall.cmd` (on PATH) | starts the brain on loopback unless one runs, asks for tasks until an empty line (or takes `--text`), runs the client, stops the brain (`packaging/launch.py`) |
+| `bin\freefall-brain.cmd` (on PATH) | the full brain command line: `doctor`, `run`, `serve`, `models`, `mcp` |
+| `bin\freefall-windows.exe` (on PATH) | the client |
+| `brain\python\` | standalone CPython 3.12.16 (pinned with its SHA-256) with the brain, its exact pins and the voice extra, wheels only |
+| Start Menu: Freefall | runs `freefall` in a terminal |
+
+No path of the build machine ships: the client is built with
+`--remap-path-prefix` for the checkout and the cargo home, pip installs with
+`--no-compile`, `direct_url.json` and the `Scripts\` launchers are removed,
+byte-code is compiled once with
 `compileall -s <stage> -p brain\python --invalidation-mode unchecked-hash`,
 the brain runs with `-B`, and the build fails if any staged file still names
 the checkout, the stage folder or the cargo home. It builds a file; it does
-not sign, upload or publish. The `windows-msi` CI job runs it when the
-`FREEFALL_PY_URL` and `FREEFALL_PY_SHA256` repository variables are set.
+not sign, upload or publish. Unsigned, so SmartScreen warns on first run
+(More info, Run anyway).
 
 ```
-pwsh clients/windows/packaging/build-msi.ps1 -PythonUrl <install_only archive URL> -PythonSha256 <hex>
+pwsh clients/windows/packaging/build-msi.ps1
 ```
+
+`.github/workflows/windows-installer.yml` runs it on `windows-latest` for
+every push that touches the clients or the brain: build, silent install,
+the installed commands against the fake model, silent uninstall (files, PATH
+and Start Menu entry gone), and the MSI kept as a 14-day download on the run's
+page. `tests/test_windows_launch.py` tests the launcher on any OS.
+
+Not tested yet: upgrading over an older install (MajorUpgrade), and the
+installed client on a real interactive desktop.
