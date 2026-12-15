@@ -10,6 +10,7 @@
   <a href="https://github.com/walidboulanouar/freefall/actions/workflows/ci.yml"><img src="https://github.com/walidboulanouar/freefall/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B-black?logo=apple" alt="macOS 14 or later">
+  <img src="https://img.shields.io/badge/Linux%20and%20Windows-experimental-orange" alt="Linux and Windows: experimental">
 </p>
 
 <p align="center"><b>The #1 open-source alternative to OpenAI Skydive. Talk, it clicks.</b></p>
@@ -18,11 +19,11 @@
   <img src="assets/freefall-hook-talk-small.gif" alt="Freefall in motion: you say what you want, and the Freefall companion flies to the right spot on screen and does it." width="420">
 </p>
 
-Freefall is a voice and screen agent for macOS that works with any model: OpenAI, Anthropic, Google Gemini, OpenRouter or a model running on your own machine. It streams your screen and your voice, starts acting while you are still talking, and hands quick judgments to a fast decision model so the big model only plans.
+Freefall is a voice and screen agent for macOS, with experimental Linux and Windows builds, that works with any model: OpenAI, Anthropic, Google Gemini, OpenRouter or a model running on your own machine. It streams your screen and your voice, starts acting while you are still talking, and hands quick judgments to a fast decision model so the big model only plans.
 
 ## Install
 
-macOS 14 or later. Linux and Windows builds are planned ([help wanted](https://github.com/walidboulanouar/freefall/issues/63)).
+macOS 14 or later. Experimental and not yet tested on real desktops: Arch Linux and CachyOS ([package](clients/linux/packaging/arch/README.md)) and Windows 10 and 11 ([installer](clients/windows/README.md#packaging)). Reports welcome ([issue #63](https://github.com/walidboulanouar/freefall/issues/63)).
 
 <p>
   <a href="https://github.com/walidboulanouar/freefall/releases/latest/download/Freefall-macOS.dmg"><img src="https://img.shields.io/badge/Download-Freefall%20for%20macOS-black?style=for-the-badge&logo=apple" alt="Download Freefall for macOS (DMG)"></a>
@@ -347,7 +348,7 @@ Pointer lane (optional): with `FREEFALL_POINTER=dexter` and `FREEFALL_DEXTER_URL
 |---|---|---|---|
 | Open source | Yes, MIT | No | No (an old MIT snapshot exists) |
 | Models | Any: OpenAI, Anthropic, Gemini, OpenRouter, local | OpenAI only | Chosen by the vendor |
-| Platforms | macOS | macOS | macOS and Windows |
+| Platforms | macOS; Linux and Windows experimental | macOS | macOS and Windows |
 | Price | Free, you pay your model usage | ChatGPT Pro, from $100 a month | Free tier, $20 and $100 plans |
 
 Details for other products as of December 2026.
@@ -430,7 +431,7 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
 
 **The app says it cannot find its brain.** Run `make app` in the Freefall folder (it records where the brain lives), then click Retry. `make doctor` explains anything else that is missing.
 
-**Windows or Linux?** Not yet. Freefall is macOS 14 or later. Windows is in progress: an experimental, untested Windows CLI exists for contributors, see [issue #63](https://github.com/walidboulanouar/freefall/issues/63).
+**Windows or Linux?** Experimental. Arch Linux and CachyOS: `makepkg -si` in [clients/linux/packaging/arch](clients/linux/packaging/arch/README.md). Windows: an MSI built and tested on a Windows runner ([clients/windows](clients/windows/README.md#packaging)). Both run as a command in a terminal for now (dry-run by default); neither has the macOS app's menu bar, hold-to-talk or drive mode yet, and neither has run on a real desktop. See [issue #63](https://github.com/walidboulanouar/freefall/issues/63).
 
 ## Roadmap
 
