@@ -56,6 +56,13 @@ unlocks Drive mode on Windows and Linux
   is a later step.
 - Live mode's streamed agent voice (`VoiceOut` frames are only sent in
   Live mode).
+- Running or bundling a Dexter-1 server. The tray only points the brain's
+  existing pointer lane at a server the owner runs (see Pointer model).
+  Whether the owner's Ryzen AI Max+ 395 box is fast enough is a separate
+  speed test.
+- The ChatGPT app as an MCP client. It only reaches servers on the public
+  internet, and exposing desktop control there is not acceptable. Codex CLI
+  (local MCP) is covered.
 
 ## Anti-goals (a failure even if it works)
 
@@ -365,13 +372,78 @@ fades only.
   way the launchers do today (Arch: `/opt/freefall/python`, Windows: the
   MSI's `brain\` folder) and stop it on quit.
 - Settings: provider, model, API key, confirm countdown, push to talk
-  key, start at login, look (follow system, Liquid Glass, Smoked glass). Keys are stored in the
+  key, start at login, look (follow system, Liquid Glass, Smoked glass),
+  local model server, pointer model, Other AIs. Keys are stored in the
   OS secret store (Secret Service, which is KWallet on Plasma; Windows
   Credential Manager) and passed to the brain the app starts as the same
   environment variables the brain reads today. Keys are never written to
   config files or logs.
 - Changing provider, model or key restarts the brain the app started; a
   brain someone else started is only reconnected.
+
+### Providers and local models
+
+- The provider list matches the Mac app (`app/Sources/FreefallCore/BrainLaunch.swift`):
+  OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek, Local, ChatGPT plan,
+  Demo, with the same default models and key hints.
+- **Local** needs no key, so a missing key never blocks it. Settings shows
+  a server kind (Ollama, LM Studio, vLLM, OpenAI-compatible; vendors
+  `ollama`, `lmstudio`, `vllm`, `openai-compatible`) and an address. An
+  empty address uses the brain's default for that vendor; a filled one is
+  passed as `FREEFALL_<VENDOR>_BASE_URL` (the brain's existing variable).
+- The brain already refuses plain `http://` to a non-loopback host (keys
+  and screenshots would cross the network unencrypted). Settings mirrors
+  that before restarting the brain: such an address shows "Screenshots
+  would cross your network unencrypted. Use https, an SSH tunnel, or allow
+  it below." and a switch "Allow unencrypted on my network" (off by
+  default) that sets `FREEFALL_ALLOW_CLEARTEXT_BASE_URL=1` for the brain
+  the app starts. Addresses with a user name or password are refused, as
+  the brain does.
+- Assumption: the owner's local model box may be on another machine on
+  the network (the Ryzen box at home), which is why the remote case gets
+  copy instead of a silent failure.
+
+### Pointer model (Dexter-1)
+
+- The brain already has an optional pointer lane (`src/freefall/point/`,
+  README "Pointer lane"): the planner writes `point "<instruction>"` and a
+  Dexter-1 server finds the target; its clicks go through the same safety
+  gate and modes. In Background mode it moves a virtual cursor, never the
+  real one. It only sees the target app's frames, so it works in Private
+  mode only (the brain enforces this).
+- Settings, "Pointer model": Off (default) or Dexter-1, with the server
+  address (`FREEFALL_DEXTER_URL`, for example `ws://127.0.0.1:8770/ws`), an
+  optional key in the keyring (account `FREEFALL_DEXTER_KEY`), and the same
+  unencrypted-network switch pattern as Local
+  (`FREEFALL_DEXTER_ALLOW_CLEARTEXT=1`). Choosing Dexter sets
+  `FREEFALL_POINTER=dexter` for the brain the app starts and restarts it.
+- A "Test connection" button runs the brain's own check (`freefall doctor`
+  pointer line) and shows its one-line result, including step time.
+- Copy under the switch: "Works in Private mode. Frames of the chosen app
+  go to this server."
+
+### Other AIs (MCP)
+
+- `freefall mcp` already exists (stdio, and HTTP with a bearer token). Over
+  stdio it connects to whichever brain is running (Unix control socket on
+  Linux; loopback port plus token file on Windows) and starts its own only
+  when none is. With the tray open, another AI therefore drives the tray's
+  oldest assistant (brain change 1 below), and its points, ink and confirm
+  pills show in the tray like any other task, behind the same safety gate.
+- Settings, "Other AIs": copy buttons for Claude Code
+  (`claude mcp add freefall -- freefall mcp`), Codex (`~/.codex/config.toml`
+  block) and Cursor (`.cursor/mcp.json`), exactly as the README shows. The
+  path is the installed `freefall` (`/usr/bin/freefall`, or the MSI's
+  `bin\freefall.exe` full path on Windows).
+- An optional switch "HTTP server for other apps" (off by default) runs
+  `freefall mcp --http 127.0.0.1:8766` as a child of the tray, loopback
+  only, with `FREEFALL_MCP_TOKEN` set to 64 hex characters from the OS
+  random source, kept in the OS keyring (account `FREEFALL_MCP_TOKEN`),
+  never in the settings file or logs. Settings shows the URL, a copy button
+  for the `Authorization: Bearer` header, and "New token" (restarts the
+  child). If port 8766 is taken, the switch turns back off with "Port 8766
+  is in use by another program."
+- The tray stops the child on quit and when the switch goes off.
 
 ## Brain changes
 
