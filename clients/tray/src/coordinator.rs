@@ -149,6 +149,20 @@ impl Assistant {
         self.close = None;
     }
 
+    /// The task is over: the mode switch's choice applies, and an extra
+    /// assistant starts its close countdown (paused while held).
+    fn end(&mut self, state: AssistantState, closes: bool, now: f64) {
+        self.state = state;
+        self.mode = self.wanted;
+        self.last_used = now;
+        if closes {
+            self.close = Some(Countdown {
+                left: AUTO_CLOSE_S,
+                since: (!self.is_held()).then_some(now),
+            });
+        }
+    }
+
     fn close_at(&self) -> Option<f64> {
         let countdown = self.close.as_ref()?;
         countdown.since.map(|since| since + countdown.left)
@@ -192,19 +206,20 @@ impl Coordinator {
 
     pub fn route(&mut self, input: &str, target: Option<AssistantId>, now: f64) -> Route {
         let (parallel, request) = cue::split(input);
-        if let Some(a) = target.and_then(|id| self.assistants.iter_mut().find(|a| a.id == id)) {
-            self.selected = a.id;
-            return run_or_queue(a, request, now);
+        let targeted = target.and_then(|id| self.assistants.iter().position(|a| a.id == id));
+        if parallel && targeted.is_none() {
+            return self.open(request, now);
         }
-        if !parallel {
-            let at = self.assistants.iter().position(|a| a.id == self.selected).unwrap_or(0);
-            let a = &mut self.assistants[at];
-            if a.is_busy() && cue::is_hearing_check(&request) {
-                return Route::AnswerHearing(a.id);
-            }
-            return run_or_queue(a, request, now);
+        let at = targeted
+            .or_else(|| self.assistants.iter().position(|a| a.id == self.selected))
+            .unwrap_or(0);
+        let a = &mut self.assistants[at];
+        self.selected = a.id;
+        // Answered at once, also in a busy assistant's card; it never queues.
+        if a.is_busy() && cue::is_hearing_check(&request) {
+            return Route::AnswerHearing(a.id);
         }
-        self.open(request, now)
+        run_or_queue(a, request, now)
     }
 
     /// A new assistant while fewer than three are open, else the free extra
@@ -242,32 +257,23 @@ impl Coordinator {
     pub fn finished(&mut self, id: AssistantId, now: f64) -> Option<String> {
         let first = self.assistants[0].id == id;
         let a = self.assistant_mut(id).filter(|a| a.is_busy())?;
-        a.last_used = now;
         if let Some(next) = a.queue.pop_front() {
             a.mode = next.mode;
             a.start(now);
             return Some(next.request);
         }
-        a.state = AssistantState::Completed;
-        a.mode = a.wanted;
-        if !first {
-            let since = (!a.is_held()).then_some(now);
-            a.close = Some(Countdown {
-                left: AUTO_CLOSE_S,
-                since,
-            });
-        }
+        a.end(AssistantState::Completed, !first, now);
         None
     }
 
     /// Cancels the assistant's task (the caller tells its session) and
-    /// clears its queue.
-    pub fn stop(&mut self, id: AssistantId) {
+    /// clears its queue. A stopped extra assistant closes like a completed one.
+    pub fn stop(&mut self, id: AssistantId, now: f64) {
+        let first = self.assistants[0].id == id;
         let Some(a) = self.assistant_mut(id) else { return };
         a.queue.clear();
         if a.is_busy() {
-            a.state = AssistantState::Cancelled;
-            a.mode = a.wanted;
+            a.end(AssistantState::Cancelled, !first, now);
         }
     }
 
@@ -598,11 +604,92 @@ mod tests {
         c.route("a", None, 0.0);
         c.route("b", None, 1.0);
         c.route("c", None, 1.0);
-        c.stop(FIRST);
+        c.stop(FIRST, 1.5);
         assert_eq!(queued(&c, FIRST), 0);
         assert_eq!(state(&c, FIRST), AssistantState::Cancelled);
         assert_eq!(c.finished(FIRST, 2.0), None, "the stopped task's end starts nothing");
         assert_eq!(c.route("d", None, 3.0), run("d"));
+    }
+
+    #[test]
+    fn stopped_extra_closes_5s_later_unless_held() {
+        let mut c = coordinator();
+        c.route("a", None, 0.0);
+        c.route("meanwhile b", None, 1.0);
+        assert_eq!(c.route("c", Some(SECOND), 1.5), Route::Queue(SECOND, 1));
+        c.stop(SECOND, 10.0);
+        assert_eq!(state(&c, SECOND), AssistantState::Cancelled);
+        assert_eq!(queued(&c, SECOND), 0);
+        assert_eq!(c.next_close_at(), Some(15.0));
+        c.set_hovered(SECOND, true, 11.0);
+        assert_eq!(c.next_close_at(), None, "hover pauses it");
+        assert_eq!(c.tick(100.0), []);
+        c.set_hovered(SECOND, false, 50.0);
+        assert_eq!(c.next_close_at(), Some(54.0));
+        assert_eq!(c.tick(54.0), [SECOND]);
+        // Stopping one that already counts down keeps its close time.
+        c.route("meanwhile d", None, 60.0);
+        c.finished(SECOND, 61.0);
+        c.stop(SECOND, 64.0);
+        assert_eq!(c.next_close_at(), Some(66.0));
+        // The first assistant never counts down.
+        c.stop(FIRST, 70.0);
+        assert_eq!(state(&c, FIRST), AssistantState::Cancelled);
+        assert_eq!(c.tick(70.0), [SECOND]);
+        assert_eq!(c.next_close_at(), None);
+    }
+
+    #[test]
+    fn draft_and_showing_pause_the_countdown() {
+        type Hold = fn(&mut Coordinator, AssistantId, bool, f64);
+        let holds: [Hold; 2] = [Coordinator::set_draft, Coordinator::set_showing];
+        for hold in holds {
+            let mut c = coordinator();
+            c.route("a", None, 0.0);
+            c.route("meanwhile b", None, 1.0);
+            c.finished(SECOND, 10.0);
+            hold(&mut c, SECOND, true, 12.0);
+            assert_eq!(c.next_close_at(), None);
+            assert_eq!(c.tick(100.0), []);
+            hold(&mut c, SECOND, false, 100.0);
+            assert_eq!(c.next_close_at(), Some(103.0), "resumes with 3 s left");
+            assert_eq!(c.tick(103.0), [SECOND]);
+            // Held when it finishes: the countdown starts paused.
+            c.route("meanwhile c", None, 200.0);
+            hold(&mut c, SECOND, true, 201.0);
+            c.finished(SECOND, 202.0);
+            assert_eq!(c.next_close_at(), None);
+            hold(&mut c, SECOND, false, 210.0);
+            assert_eq!(c.next_close_at(), Some(215.0));
+        }
+    }
+
+    #[test]
+    fn hearing_check_to_a_busy_target_is_answered() {
+        let mut c = coordinator();
+        c.route("a", None, 0.0);
+        c.route("meanwhile b", None, 1.0);
+        assert_eq!(
+            c.route("Can you hear me?", Some(FIRST), 2.0),
+            Route::AnswerHearing(FIRST)
+        );
+        assert_eq!(queued(&c, FIRST), 0, "never joins the queue");
+        assert_eq!(c.selected(), FIRST);
+        for text in ["b", "c", "d"] {
+            c.route(text, Some(FIRST), 3.0);
+        }
+        assert_eq!(
+            c.route("hey Freefall, can you hear me", Some(FIRST), 4.0),
+            Route::AnswerHearing(FIRST),
+            "a full queue does not refuse it"
+        );
+        assert_eq!(queued(&c, FIRST), 3);
+        c.finished(SECOND, 5.0);
+        assert_eq!(
+            c.route("can you hear me", Some(SECOND), 6.0),
+            Route::Run(SECOND, "can you hear me".into()),
+            "free: the brain answers"
+        );
     }
 
     #[test]
@@ -691,14 +778,35 @@ mod tests {
 
         const MODES: [Mode; 4] = [Mode::DryRun, Mode::Guide, Mode::Background, Mode::Drive];
 
+        /// What the test knows about one open assistant.
+        struct Shadow {
+            id: AssistantId,
+            /// The requests it queued, in order.
+            owed: VecDeque<String>,
+            /// When it last finished or was stopped.
+            ended: f64,
+            /// Hovered, draft, showing.
+            holds: [bool; 3],
+        }
+
+        impl Shadow {
+            fn new(id: AssistantId, now: f64) -> Shadow {
+                Shadow {
+                    id,
+                    owed: VecDeque::new(),
+                    ended: now,
+                    holds: [false; 3],
+                }
+            }
+        }
+
         proptest! {
             #[test]
             fn random_sequences_keep_the_rules(
                 steps in proptest::collection::vec((op(), 0.0f64..4.0), 1..120)
             ) {
                 let mut c = coordinator();
-                // What each assistant still owes: the requests it queued, in order.
-                let mut owed: Vec<(AssistantId, VecDeque<String>)> = vec![(FIRST, VecDeque::new())];
+                let mut open: Vec<Shadow> = vec![Shadow::new(FIRST, 0.0)];
                 let mut now = 0.0;
                 for (n, (op, dt)) in steps.into_iter().enumerate() {
                     now += dt;
@@ -711,53 +819,115 @@ mod tests {
                                 _ => "can you hear me".to_string(),
                             };
                             let hearing = kind == 2;
-                            match c.route(&input, target.map(AssistantId), now) {
+                            // An open target receives it; else the selected one, unless a cue opens one.
+                            let receiver = target
+                                .map(AssistantId)
+                                .filter(|&id| c.assistant(id).is_some())
+                                .or((kind != 1).then(|| c.selected()));
+                            let receiver_busy = receiver.and_then(|id| c.assistant(id)).is_some_and(Assistant::is_busy);
+                            let queue_full = receiver_busy
+                                && receiver.and_then(|id| c.assistant(id)).is_some_and(|a| a.queued() == MAX_QUEUED);
+                            let three_open = c.assistants().len() == MAX_ASSISTANTS;
+                            let free_extras: Vec<AssistantId> =
+                                c.assistants()[1..].iter().filter(|a| a.is_free()).map(Assistant::id).collect();
+                            let due = match receiver {
+                                Some(_) if queue_full && !hearing => Some(QUEUE_FULL),
+                                None if three_open && free_extras.is_empty() => Some(ALL_BUSY),
+                                _ => None,
+                            };
+                            let route = c.route(&input, target.map(AssistantId), now);
+                            let refused = match route {
+                                Route::Refuse(copy) => Some(copy),
+                                _ => None,
+                            };
+                            prop_assert_eq!(refused, due, "refused exactly when the rules say so");
+                            match route {
                                 Route::Run(id, text) => {
+                                    prop_assert_eq!(Some(id), receiver);
                                     prop_assert_eq!(text, if hearing { input.clone() } else { task.clone() });
-                                    prop_assert!(owed.iter().any(|(o, q)| *o == id && q.is_empty()));
+                                    prop_assert!(open.iter().any(|s| s.id == id && s.owed.is_empty()));
                                 }
                                 Route::Open(id, text) => {
                                     prop_assert_eq!(kind, 1);
+                                    prop_assert_eq!(receiver, None);
                                     prop_assert_eq!(text, task);
-                                    if !owed.iter().any(|(o, _)| *o == id) {
-                                        owed.push((id, VecDeque::new()));
+                                    if three_open {
+                                        prop_assert!(free_extras.contains(&id), "reuses a free extra");
+                                        let ended = |id: AssistantId| open.iter().find(|s| s.id == id).map(|s| s.ended);
+                                        prop_assert!(
+                                            free_extras.iter().all(|&o| ended(id) <= ended(o)),
+                                            "reuses the extra freed longest ago"
+                                        );
+                                    } else {
+                                        prop_assert!(!open.iter().any(|s| s.id == id), "a new one");
+                                        open.push(Shadow::new(id, now));
                                     }
-                                    prop_assert!(owed.iter().any(|(o, q)| *o == id && q.is_empty()));
+                                    prop_assert!(open.iter().any(|s| s.id == id && s.owed.is_empty()));
                                 }
                                 Route::Queue(id, position) => {
-                                    let q = &mut owed.iter_mut().find(|(o, _)| *o == id).expect("queued on an open one").1;
-                                    q.push_back(if hearing { input.clone() } else { task });
-                                    prop_assert_eq!(position, q.len());
+                                    prop_assert_eq!(Some(id), receiver);
+                                    prop_assert!(!hearing, "a hearing check never queues");
+                                    let s = open.iter_mut().find(|s| s.id == id).expect("queued on an open one");
+                                    s.owed.push_back(task);
+                                    prop_assert_eq!(position, s.owed.len());
                                 }
-                                Route::AnswerHearing(_) => prop_assert!(hearing),
-                                Route::Refuse(copy) => prop_assert!(copy == QUEUE_FULL || copy == ALL_BUSY),
+                                Route::AnswerHearing(id) => {
+                                    prop_assert!(hearing);
+                                    prop_assert_eq!(Some(id), receiver);
+                                    prop_assert!(receiver_busy);
+                                }
+                                Route::Refuse(_) => {}
                             }
                         }
                         Op::Finished(i) => {
+                            let busy = c.assistant(AssistantId(i)).is_some_and(Assistant::is_busy);
                             let next = c.finished(AssistantId(i), now);
-                            if let Some((_, q)) = owed.iter_mut().find(|(o, _)| o.0 == i) {
-                                prop_assert_eq!(next, q.pop_front(), "queued requests run in order");
+                            if let Some(s) = open.iter_mut().find(|s| s.id.0 == i) {
+                                prop_assert_eq!(next.clone(), s.owed.pop_front(), "queued requests run in order");
+                                if busy && next.is_none() {
+                                    s.ended = now;
+                                }
                             } else {
                                 prop_assert_eq!(next, None);
                             }
                         }
                         Op::Stop(i) => {
-                            c.stop(AssistantId(i));
-                            if let Some((_, q)) = owed.iter_mut().find(|(o, _)| o.0 == i) {
-                                q.clear();
+                            let busy = c.assistant(AssistantId(i)).is_some_and(Assistant::is_busy);
+                            c.stop(AssistantId(i), now);
+                            if let Some(s) = open.iter_mut().find(|s| s.id.0 == i) {
+                                s.owed.clear();
+                                if busy {
+                                    s.ended = now;
+                                }
                             }
                         }
                         Op::Tick => {
                             for id in c.tick(now) {
                                 prop_assert_ne!(id, FIRST);
-                                let at = owed.iter().position(|(o, _)| *o == id).expect("closed an open one");
-                                prop_assert!(owed[at].1.is_empty(), "closed with requests waiting");
-                                owed.remove(at);
+                                let at = open.iter().position(|s| s.id == id).expect("closed an open one");
+                                prop_assert!(open[at].owed.is_empty(), "closed with requests waiting");
+                                prop_assert_eq!(open[at].holds, [false; 3], "closed while held");
+                                open.remove(at);
                             }
                         }
-                        Op::Hover(i, on) => c.set_hovered(AssistantId(i), on, now),
-                        Op::Draft(i, on) => c.set_draft(AssistantId(i), on, now),
-                        Op::Showing(i, on) => c.set_showing(AssistantId(i), on, now),
+                        Op::Hover(i, on) => {
+                            c.set_hovered(AssistantId(i), on, now);
+                            if let Some(s) = open.iter_mut().find(|s| s.id.0 == i) {
+                                s.holds[0] = on;
+                            }
+                        }
+                        Op::Draft(i, on) => {
+                            c.set_draft(AssistantId(i), on, now);
+                            if let Some(s) = open.iter_mut().find(|s| s.id.0 == i) {
+                                s.holds[1] = on;
+                            }
+                        }
+                        Op::Showing(i, on) => {
+                            c.set_showing(AssistantId(i), on, now);
+                            if let Some(s) = open.iter_mut().find(|s| s.id.0 == i) {
+                                s.holds[2] = on;
+                            }
+                        }
                         Op::SetMode(i, m) => {
                             c.set_mode(AssistantId(i), MODES[usize::from(m)]);
                         }
@@ -765,10 +935,10 @@ mod tests {
                     prop_assert!(c.assistants().len() <= MAX_ASSISTANTS);
                     prop_assert_eq!(c.assistants()[0].id(), FIRST);
                     prop_assert!(c.assistant(c.selected()).is_some());
-                    prop_assert_eq!(ids(&c), owed.iter().map(|(o, _)| *o).collect::<Vec<_>>());
-                    for (a, (_, q)) in c.assistants().iter().zip(&owed) {
+                    prop_assert_eq!(ids(&c), open.iter().map(|s| s.id).collect::<Vec<_>>());
+                    for (a, s) in c.assistants().iter().zip(&open) {
                         prop_assert!(a.queued() <= MAX_QUEUED);
-                        prop_assert_eq!(a.queued(), q.len());
+                        prop_assert_eq!(a.queued(), s.owed.len());
                     }
                     if let Some(at) = c.next_close_at() {
                         prop_assert!(at.is_finite());

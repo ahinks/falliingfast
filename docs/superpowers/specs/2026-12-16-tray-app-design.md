@@ -159,7 +159,8 @@ waiting for input, completed, cancelled, failed.
 Routing of a new request, in order:
 
 1. Sent to a specific assistant (typed in its card, or replying to it):
-   goes to that assistant. Busy: joins its queue.
+   goes to that assistant. Busy: joins its queue. A hearing check is the
+   exception: it is answered at once, as in rule 3, and never queues.
 2. No parallel cue and the selected assistant is free: runs there.
 3. No parallel cue and it is busy: a hearing check ("can you hear me")
    is answered at once by the app without the brain; anything else joins
