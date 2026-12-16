@@ -7,6 +7,7 @@ user profile's ACLs, and every request must carry that token.
 """
 
 import asyncio
+import errno
 import hmac
 import json
 import logging
@@ -22,6 +23,22 @@ from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgra
 
 from .dispatch import DryRunOnly
 from .session import Session
+
+
+# sun_path holds 108 bytes on Linux and 104 on macOS and the BSDs, one of them
+# the closing NUL. Python reports a longer path with an OSError that has no errno.
+UNIX_PATH_MAX = 107 if sys.platform.startswith("linux") else 103
+
+
+class SocketPathTooLong(OSError):
+    def __init__(self, path):
+        size = len(os.fsencode(path))
+        super().__init__(
+            errno.ENAMETOOLONG,
+            f"the control socket path is {size} bytes, over the {UNIX_PATH_MAX}-byte limit "
+            f"for a Unix socket path: {path}",
+        )
+        self.path = path
 
 
 def socket_path(port):
@@ -178,6 +195,8 @@ def ws_logger() -> logging.Logger:
 async def serve(host, port, cfg):
     hub = Hub(cfg)
     path = socket_path(port)
+    if sys.platform != "win32" and len(os.fsencode(path)) > UNIX_PATH_MAX:
+        raise SocketPathTooLong(path)  # before the port is taken, so nothing half-starts
     async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()):
         if sys.platform == "win32":
             control = await _start_windows_control(hub, path)

@@ -1259,7 +1259,7 @@ def exit_with_app(stdin=None) -> None:
 
 
 def cmd_serve(args):
-    from .server import serve
+    from .server import SocketPathTooLong, serve
 
     cfg = _config_from_args(args)
     if getattr(args, "runs_dir", None):
@@ -1287,9 +1287,16 @@ def cmd_serve(args):
     )
     try:
         asyncio.run(serve(args.host, args.port, cfg))
+    except SocketPathTooLong as exc:
+        print(
+            f"error: {exc.strerror}. The socket lives in $HOME/.freefall: run the brain with a shorter HOME.",
+            file=sys.stderr,
+        )
+        return 2
     except OSError as exc:
         # 48 on macOS, 98 on Linux; Windows sockets report WSAEADDRINUSE (10048).
-        if exc.errno in (errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", None)):
+        # Never compare against None: many OSErrors carry no errno.
+        if exc.errno in (errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", errno.EADDRINUSE)):
             check = f"netstat -ano | findstr :{args.port}" if sys.platform == "win32" else f"lsof -i :{args.port}"
             print(
                 f"error: port {args.port} is already in use. Another brain may be running "
