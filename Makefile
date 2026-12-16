@@ -18,6 +18,7 @@ help:
 	@echo "make test-all    brain, macOS, Windows and Linux clients, protocol (clients/MONOREPO.md)"
 	@echo "make check-windows  type-check the real Windows backends from any OS (rustup target add x86_64-pc-windows-msvc)"
 	@echo "make check-linux type-check the Linux client for x86_64 Linux from any OS (rustup target)"
+	@echo "make test-tray   build and test the tray app (Qt 6.8+, clients/tray/README.md)"
 	@echo "make ci          the merge gate: lint, schema, tests with coverage, Rust, Swift, security (what CI runs)"
 	@echo "make fmt         format Python (ruff) and Rust (cargo fmt), and apply safe lint fixes"
 	@echo "make clean       remove .venv and build output"
@@ -72,7 +73,8 @@ clean:
 # .venv for tests only.
 CLIENTS := clients/Cargo.toml
 
-.PHONY: venv test-all test-brain test-protocol test-clients test-windows check-windows test-linux test-macos build-clients check-linux e2e-linux appimage-linux
+.PHONY: venv test-all test-brain test-protocol test-clients test-windows check-windows test-linux test-macos build-clients check-linux e2e-linux appimage-linux \
+	build-tray test-tray clippy-tray
 
 # The Windows backends type-check from any OS: `rustup target add
 # x86_64-pc-windows-msvc` for the pinned toolchain first (no linker needed).
@@ -134,6 +136,20 @@ test-macos:
 
 build-clients:
 	cargo build --locked --release --manifest-path $(CLIENTS)
+
+# The tray app (clients/tray, Qt 6.8+ and cxx-qt) is its own Cargo workspace,
+# left out of $(CLIENTS) so the jobs above never need Qt. It finds Qt through
+# qmake6 (or qmake) on PATH, or the QMAKE variable (clients/tray/README.md).
+TRAY := clients/tray/Cargo.toml
+
+build-tray:
+	cargo build --locked --release --manifest-path $(TRAY)
+
+test-tray:
+	cargo test --locked --manifest-path $(TRAY)
+
+clippy-tray:
+	cargo clippy --locked --manifest-path $(TRAY) --all-targets -- -D warnings
 
 # ---------------------------------------------------------------- CI gate (CONTRIBUTING.md: The merge gate)
 # `make ci` runs what CI runs, in this order, and stops at the first problem.

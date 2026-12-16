@@ -1,0 +1,30 @@
+# The Freefall tray app for KDE Plasma and Windows: Qt 6 + QML through cxx-qt.
+# Its own workspace (clients/Cargo.toml excludes it), so the other client jobs
+# never need Qt. Build and test from the repo root with `make test-tray`.
+#
+# Dependencies are pinned exactly (`=x.y.z`) and every transitive one is fixed
+# with its checksum in Cargo.lock. Build with `--locked`.
+[workspace]
+resolver = "3"
+
+[package]
+name = "freefall-tray"
+description = "Freefall tray app: glass popover, assistants and Drive for KDE Plasma and Windows"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+publish = false
+
+[dependencies]
+cxx = "=1.0.198"
+cxx-qt = "=0.10.0"
+cxx-qt-lib = { version = "=0.10.0", features = ["qt_gui", "qt_qml"] }
+
+[build-dependencies]
+cxx-qt-build = "=0.10.0"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
