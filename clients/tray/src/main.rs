@@ -4,6 +4,10 @@
 //! prints the version. Anything else runs the app until Quit.
 
 mod app;
+#[allow(dead_code, reason = "the popover and assistants wire it up in later tasks")]
+mod coordinator;
+#[allow(dead_code, reason = "the coordinator is not wired up yet")]
+mod cue;
 #[allow(dead_code, reason = "Drive reads these once it lands")]
 mod platform_flags;
 

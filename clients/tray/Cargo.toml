@@ -20,6 +20,11 @@ publish = false
 cxx = "=1.0.198"
 cxx-qt = "=0.10.0"
 cxx-qt-lib = { version = "=0.10.0", features = ["qt_gui", "qt_qml"] }
+freefall-client-core = { path = "../core" }
+
+[dev-dependencies]
+# std only: no forking test runner, no timeouts, fewer crates.
+proptest = { version = "=1.11.0", default-features = false, features = ["std"] }
 
 [build-dependencies]
 cxx-qt-build = "=0.10.0"
