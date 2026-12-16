@@ -630,3 +630,30 @@ fn unknown_or_repeated_answers_fail() {
     assert!(c.answer_confirm("k1", true).is_err());
     assert!(brain.idle());
 }
+
+#[test]
+fn end_audio_encodes_transcribe_only() {
+    let (mut c, mut brain, _h) = session(Mode::DryRun, false);
+    // 100 000 bytes of PCM go out as AudioIn frames that rebuild the same bytes.
+    let pcm: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+    c.send_audio(&pcm).unwrap();
+    let mut got = Vec::new();
+    loop {
+        match brain.0.recv(Duration::from_millis(20)).unwrap() {
+            Some(Incoming::Binary(b)) => {
+                let (kind, _, _, payload) = media::decode(&b).unwrap();
+                assert_eq!(kind, media::MediaKind::AudioIn);
+                assert!(payload.len() % 2 == 0 && payload.len() <= 32 * 1024);
+                got.extend_from_slice(payload);
+            }
+            None => break,
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(got, pcm);
+    c.end_audio(true).unwrap();
+    assert_eq!(brain.expect("input.audio.end"), json!({"transcribe_only": true}));
+    c.end_audio(false).unwrap();
+    assert_eq!(brain.expect("input.audio.end"), json!({}));
+    assert!(c.send_audio(&[1]).is_err(), "odd PCM16 is refused");
+}

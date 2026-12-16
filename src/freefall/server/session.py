@@ -392,7 +392,7 @@ class Session:
     def guard_tripped(self):
         return self.frame_guard is not None and bool(self.frame_guard.tripped)
 
-    async def listen(self, pcm):
+    async def listen(self, pcm, transcribe_only=False):
         try:
             # Silence is never transcribed (nor sent to a cloud speech service).
             text = await make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000) if heard_speech(pcm, 24000) else ""
@@ -401,6 +401,10 @@ class Session:
             text = clean_transcript(text)
             if not text:
                 await self.emit("error", code="audio", message="No speech heard")
+                return
+            if transcribe_only:
+                # The client routes the words itself: nothing starts or stops here.
+                await self.emit("live.transcript", role="user", text=text, final=True)
                 return
             if is_stop(text):
                 # "stop", "arrête", "توقف" ...: stop like Esc twice, even while
@@ -463,8 +467,11 @@ class Session:
                     raise ValueError("missing audio or busy")
                 # Where a spoken "click" lands: the pointer when the talk keys
                 # were released (instant commands).
+                transcribe_only = d.get("transcribe_only", False)
+                if not isinstance(transcribe_only, bool):
+                    raise ValueError("invalid transcribe_only flag")
                 self.request_pointer = _point(d.get("pointer"))
-                self.transcription = asyncio.create_task(self.listen(bytes(self.audio)))
+                self.transcription = asyncio.create_task(self.listen(bytes(self.audio), transcribe_only))
                 self.audio.clear()
             case "input.text.append":
                 self.request_pointer = _point(d.get("pointer"))

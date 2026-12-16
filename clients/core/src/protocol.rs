@@ -375,6 +375,15 @@ pub struct ErrorEvent {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LiveTranscript {
+    /// `user` or `agent`.
+    pub role: String,
+    pub text: String,
+    #[serde(rename = "final", default)]
+    pub final_: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct AxQuery {
     pub query_id: String,
     #[serde(default)]
@@ -398,6 +407,7 @@ pub enum BrainEvent {
     Say(Say),
     Error(ErrorEvent),
     AxQuery(AxQuery),
+    Transcript(LiveTranscript),
     TaskUpdated(TaskUpdated),
     Other(String),
 }
@@ -416,6 +426,7 @@ impl BrainEvent {
             ev::SAY => BrainEvent::Say(data(&env)?),
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
+            ev::LIVE_TRANSCRIPT => BrainEvent::Transcript(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
@@ -456,6 +467,21 @@ mod tests {
         assert_eq!(platform_of("freefall-test/0.1"), None);
         assert_eq!(platform_of("freefall-windows-evil/0.1"), None);
         assert!(PLATFORMS.contains(&"windows"));
+    }
+
+    #[test]
+    fn parses_live_transcript() {
+        let text = r#"{"type":"live.transcript","id":"e","session":"s","ts":1,
+            "data":{"role":"user","text":"open the mail","final":true}}"#;
+        match BrainEvent::parse(text).unwrap() {
+            BrainEvent::Transcript(t) => {
+                assert_eq!(
+                    (t.role.as_str(), t.text.as_str(), t.final_),
+                    ("user", "open the mail", Some(true))
+                );
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

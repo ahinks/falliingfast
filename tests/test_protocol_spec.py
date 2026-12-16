@@ -114,6 +114,15 @@ def test_bad_frames_are_rejected():
     assert errors({"type": "unknown.event", "data": {}})
 
 
+def test_audio_end_carries_transcribe_only_and_pointer():
+    assert events(C2B)["input.audio.end"] == "InputAudioEnd"
+    assert set(DEFS["InputAudioEnd"]["properties"]) == {"transcribe_only", "pointer"}
+    assert not errors(envelope("input.audio.end", {}))
+    assert not errors(envelope("input.audio.end", {"transcribe_only": True, "pointer": {"x": 1, "y": 2}}))
+    assert errors(envelope("input.audio.end", {"transcribe_only": "yes"}))
+    assert errors(envelope("input.audio.end", {"words": "hi"}))
+
+
 def test_media_header_and_modes_match_the_brain():
     media = SPEC["x-media"]
     assert media["header_struct"] == HEADER.format

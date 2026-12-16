@@ -52,6 +52,8 @@ pub type Overlay = Box<dyn FnMut(&Ink, Option<Target>) -> bool>;
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
+/// One AudioIn frame: 32 KiB, about 0.7 s of 24 kHz PCM16.
+const AUDIO_CHUNK_BYTES: usize = 32 * 1024;
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
 
@@ -204,6 +206,29 @@ impl<T: Transport> Client<T> {
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+    }
+
+    /// Push-to-talk audio (PCM16 24 kHz mono) as AudioIn frames, chunked.
+    pub fn send_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
+        if pcm.len() % 2 != 0 {
+            return Err("PCM16 audio has an odd number of bytes".into());
+        }
+        for chunk in pcm.chunks(AUDIO_CHUNK_BYTES) {
+            self.seq += 1;
+            self.t
+                .send_binary(media::encode(MediaKind::AudioIn, self.now(), self.seq, chunk))?;
+        }
+        Ok(())
+    }
+
+    /// End the push to talk. With `transcribe_only` the brain answers with the
+    /// words (`BrainEvent::Transcript`) and starts nothing.
+    pub fn end_audio(&mut self, transcribe_only: bool) -> Result<(), String> {
+        if transcribe_only {
+            self.send(ev::INPUT_AUDIO_END, &json!({ "transcribe_only": true }))
+        } else {
+            self.send(ev::INPUT_AUDIO_END, &json!({}))
+        }
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
@@ -377,7 +402,7 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::TaskUpdated(_) | BrainEvent::Transcript(_) | BrainEvent::Other(_) => {}
         }
         Ok(())
     }
