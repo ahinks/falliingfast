@@ -20,9 +20,12 @@ unlocks Drive mode on Windows and Linux
 
 1. Tray app for KDE Plasma 6 (Wayland first, X11 working) and Windows 10
    and 11, one code base.
-2. The Liquid Glass look from mockup A
-   (artifact 9f985505-351b-4d1a-9baf-cd62ae52cf4b, `Main.dc.html`): clear
-   frosted glass, bright rim highlight, slow sheen, soft depth.
+2. Two glass looks from the mockups
+   (artifact 9f985505-351b-4d1a-9baf-cd62ae52cf4b): **Liquid Glass**
+   (mockup A, `Main.dc.html`: clear frosted glass, bright rim highlight,
+   slow sheen, soft depth) and **Smoked glass** (mockup C,
+   `Smoke.dc.html`: dark tinted blur, hairline rim, deep shadow, warm
+   accent glow). The owner asked for both.
 3. Parallel assistants: up to 3 at once, a queue of up to 3 waiting
    requests per assistant, "meanwhile" to start one alongside, automatic
    close a few seconds after an extra assistant finishes.
@@ -250,7 +253,7 @@ The app's own windows (popover, overlay, pill):
   from the point it marks, and drawings clear when a task ends. A brain
   prompt note for this case is left for the `draw` project.
 
-## The look (Liquid Glass, mockup A)
+## The looks (Liquid Glass, mockup A; Smoked glass, mockup C)
 
 Pieces, all in QML:
 
@@ -269,12 +272,27 @@ Pieces, all in QML:
 - **Say bubble** and **labels** near the drop.
 - **Draw**: `point` plus `circle`, `arrow`, `highlight`, `clear`.
 
-Glass recipe: compositor blur behind the window where available, a light
-tint layer (enough for AA contrast), a 1 px inner rim highlight brighter
-at the top, a slow diagonal sheen (one pass about every 8 s, paused when
-the window is hidden), and a soft shadow. Light theme by default,
-following the system light or dark setting with a darker tint in dark
-mode.
+Both looks share the structure: compositor blur behind the window where
+available, a tint layer (enough for AA contrast), a 1 px inner rim, and a
+shadow. They differ in tokens:
+
+| Token | Liquid Glass (A) | Smoked glass (C) |
+|---|---|---|
+| Tint | light, high clarity | `rgba(16..28, 17..29, 24..38, 0.55..0.6)` |
+| Blur behind | strong, bright | 30 to 40 px, saturation 170 to 180 % |
+| Rim | 1 px, bright, brighter at the top | 1 px hairline `rgba(255,255,255,0.08..0.14)` |
+| Shadow | soft | deep `0 24px 60px rgba(0,0,0,0.55)` |
+| Text | dark | `#f4f4f7`, secondary `#b9bbc8` |
+| Accent | cool highlight | warm orange `#ff7a44` (countdown ring, Now) |
+| Motion | slow diagonal sheen (one pass about every 8 s) | soft glow and shimmer, same pace |
+
+Exact light values for Liquid Glass come from `Main.dc.html`; exact dark
+values from `Smoke.dc.html`. Animations pause when the window is hidden.
+
+Choosing the look (Settings, "Look"): **Follow system** (default: light
+mode uses Liquid Glass, dark mode uses Smoked glass), **Liquid Glass**,
+or **Smoked glass**. The change applies at once to the popover, overlay,
+pill and consent sheet, without a restart.
 
 Motion (Airglide's motion rules, applied to Freefall's own drop shape):
 calm slow breathing while waiting for approval (about half the normal
@@ -347,7 +365,7 @@ fades only.
   way the launchers do today (Arch: `/opt/freefall/python`, Windows: the
   MSI's `brain\` folder) and stop it on quit.
 - Settings: provider, model, API key, confirm countdown, push to talk
-  key, start at login, theme (system, light, dark). Keys are stored in the
+  key, start at login, look (follow system, Liquid Glass, Smoked glass). Keys are stored in the
   OS secret store (Secret Service, which is KWallet on Plasma; Windows
   Credential Manager) and passed to the brain the app starts as the same
   environment variables the brain reads today. Keys are never written to
@@ -392,7 +410,7 @@ Both with tests.
   assistants at once, a confirm request answered both ways and by expiry.
 - QML: Qt Quick Test for the confirm pill (hover pause, expiry is No),
   mode switch (Drive locked without consent), assistant cards.
-- Visual: offscreen renders of popover, pill and drop in light and dark,
+- Visual: offscreen renders of popover, pill and drop in both looks,
   checked for AA contrast of text over the glass on a busy and a plain
   background.
 - Real desktops: a written checklist for the owner to run once on CachyOS
