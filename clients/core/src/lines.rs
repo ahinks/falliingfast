@@ -8,6 +8,8 @@
 //! press #N            type #N "text"                         focus #N
 //! open "App or folder"
 //! inspect/say/done/note/task/point ...   (no input: acknowledged as noop)
+//! circle X Y R      arrow X1 Y1 X2 Y2      highlight X Y W H      clear
+//!                   (v1 ink: no input, handed to the overlay if there is one)
 //! ```
 //!
 //! The brain strips bullets, backticks and `click(...)` brackets, then sends
@@ -15,11 +17,11 @@
 //! `type hello` arrive like that and must mean here what the brain checked.
 //! Element lines always arrive in the form above.
 //!
-//! TODO(draw): drawing on screen (box, circle, arrow, step, label, card, pen,
-//! marker, erase, clear, answer; `x-draw` in protocol/freefall-protocol.v1.json
-//! and docs/draw.md) is not implemented on Windows and Linux yet. These clients
-//! do not send the `draw` capability, so the brain sends them only `point` and
-//! the v1 ink lines; an overlay per display, the checks and `draw.event` come later.
+//! TODO(draw): the full draw vocabulary (box, step, label, card, pen, marker,
+//! erase, answer; `x-draw` in protocol/freefall-protocol.v1.json and
+//! docs/draw.md) is not implemented on Windows and Linux yet. These clients do
+//! not send the `draw` capability, so the brain sends them only `point` and the
+//! four v1 ink lines (circle, arrow, highlight, clear).
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Button {
@@ -86,10 +88,21 @@ pub enum Line {
     Open {
         target: String,
     },
+    /// circle, arrow, highlight, clear: drawn by the overlay, never input.
+    Ink(Ink),
     /// say, done, note, task, inspect, point: nothing is posted.
     NoInput {
         verb: String,
     },
+}
+
+/// The four v1 ink lines every client draws, in frame pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ink {
+    Circle { x: i64, y: i64, r: i64 },
+    Arrow { x1: i64, y1: i64, x2: i64, y2: i64 },
+    Highlight { x: i64, y: i64, w: i64, h: i64 },
+    Clear,
 }
 
 pub const MAX_TYPE_CHARS: usize = 2_000;
@@ -114,7 +127,7 @@ impl Line {
         }
     }
     pub fn posts_input(&self) -> bool {
-        !matches!(self, Line::NoInput { .. } | Line::Wait { .. })
+        !matches!(self, Line::NoInput { .. } | Line::Ink(_) | Line::Wait { .. })
     }
 }
 
@@ -335,6 +348,26 @@ pub fn parse(line: &str) -> Result<Line, String> {
             }
             Line::Open { target }
         }
+        "circle" => match (int(toks.next())?, int(toks.next())?, int(toks.next())?) {
+            (x, y, r) if r > 0 => Line::Ink(Ink::Circle { x, y, r }),
+            _ => return Err("circle needs a positive R".into()),
+        },
+        "arrow" => Line::Ink(Ink::Arrow {
+            x1: int(toks.next())?,
+            y1: int(toks.next())?,
+            x2: int(toks.next())?,
+            y2: int(toks.next())?,
+        }),
+        "highlight" => match (
+            int(toks.next())?,
+            int(toks.next())?,
+            int(toks.next())?,
+            int(toks.next())?,
+        ) {
+            (x, y, w, h) if w > 0 && h > 0 => Line::Ink(Ink::Highlight { x, y, w, h }),
+            _ => return Err("highlight needs a positive W and H".into()),
+        },
+        "clear" => Line::Ink(Ink::Clear),
         "inspect" | "say" | "done" | "note" | "task" | "point" => Line::NoInput { verb: verb.into() },
         "" => return Err("empty line".into()),
         other => return Err(format!("unknown verb {other}")),
@@ -461,6 +494,46 @@ mod tests {
             (r#"type "a" b"#, r#""a" b"#),
         ] {
             assert_eq!(parse(line).unwrap(), Line::Type { text: text.into() }, "{line}");
+        }
+    }
+
+    #[test]
+    fn parses_v1_ink_lines() {
+        assert_eq!(
+            parse("circle 10 20 5").unwrap(),
+            Line::Ink(Ink::Circle { x: 10, y: 20, r: 5 })
+        );
+        assert_eq!(
+            parse("arrow 1 2 3 4").unwrap(),
+            Line::Ink(Ink::Arrow {
+                x1: 1,
+                y1: 2,
+                x2: 3,
+                y2: 4
+            })
+        );
+        assert_eq!(
+            parse("highlight 1 2 30 40").unwrap(),
+            Line::Ink(Ink::Highlight {
+                x: 1,
+                y: 2,
+                w: 30,
+                h: 40
+            })
+        );
+        assert_eq!(parse("clear").unwrap(), Line::Ink(Ink::Clear));
+        for ok in ["circle 10 20 5", "arrow 1 2 3 4", "highlight 1 2 3 4", "clear"] {
+            assert!(!parse(ok).unwrap().posts_input(), "{ok}");
+        }
+        for bad in [
+            "circle 10 20",
+            "circle a b c",
+            "circle 1 2 -3",
+            "arrow 1 2 3",
+            "highlight 1 2 -3 4",
+            "highlight 1 2 3",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
         }
     }
 

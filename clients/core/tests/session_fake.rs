@@ -524,3 +524,35 @@ fn client_state_never_names_another_app() {
     c.send_state(vec![], Point { x: 1.0, y: 2.0 }, Some(APP)).unwrap();
     assert_eq!(brain.expect("client.state")["frontmost_app"], json!("FixtureApp"));
 }
+
+#[test]
+fn ink_goes_to_the_overlay() {
+    use freefall_client_core::lines::Ink;
+    use std::{cell::RefCell, rc::Rc};
+    let lines = json!([
+        {"cmd_id": "c1", "line": "circle 10 20 5", "frame_seq": 1},
+        {"cmd_id": "c2", "line": "clear", "frame_seq": 1},
+        {"cmd_id": "c3", "line": "circle 10 20 -5", "frame_seq": 1},
+    ]);
+    let (mut c, mut brain, _h) = session(Mode::DryRun, false);
+    let r = command(&mut brain, &mut c, lines.clone());
+    assert_eq!(r[0]["observed"]["via"], json!("noop"));
+    assert_eq!(r[1]["observed"]["via"], json!("noop"));
+    assert_eq!(r[2]["error"], json!("bad_command: circle needs a positive R"));
+
+    let (mut c, mut brain, _h) = session(Mode::DryRun, false);
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let log = seen.clone();
+    c.set_overlay(Box::new(move |ink, target| {
+        log.borrow_mut().push((*ink, target));
+        true
+    }));
+    let r = command(&mut brain, &mut c, lines);
+    assert_eq!(r[0]["observed"]["via"], json!("overlay"));
+    assert_eq!(r[1]["observed"]["via"], json!("overlay"));
+    assert_eq!(r[2]["ok"], json!(false));
+    assert_eq!(
+        *seen.borrow(),
+        vec![(Ink::Circle { x: 10, y: 20, r: 5 }, None), (Ink::Clear, None)]
+    );
+}

@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::backend::{AxAction, Backends};
-use crate::lines::{self, Line};
+use crate::lines::{self, Ink, Line};
 use crate::media::{self, MediaKind};
 use crate::plan::{self, Mapping};
 use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding};
@@ -47,6 +47,9 @@ impl ClientConfig {
 }
 
 /// Drains the user's input since the last call (the OS monitor).
+/// Draws one v1 ink line (and the command's target, if any); true when drawn.
+pub type Overlay = Box<dyn FnMut(&Ink, Option<Target>) -> bool>;
+
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
 const KEEP_FRAMES: usize = 16;
@@ -72,6 +75,7 @@ pub struct Client<T: Transport> {
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
+    overlay: Option<Overlay>,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -99,6 +103,7 @@ impl<T: Transport> Client<T> {
             in_flight: Vec::new(),
             stopped: false,
             monitor: None,
+            overlay: None,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -118,6 +123,12 @@ impl<T: Transport> Client<T> {
         self.ids += 1;
         let text = encode(kind, self.session.as_deref(), self.now(), self.ids, data);
         self.t.send_text(text)
+    }
+
+    /// Where circle, arrow, highlight and clear are drawn. Without one they
+    /// are acknowledged as `noop`.
+    pub fn set_overlay(&mut self, f: Overlay) {
+        self.overlay = Some(f);
     }
 
     fn binding(&self) -> Option<TargetBinding> {
@@ -368,6 +379,10 @@ impl<T: Transport> Client<T> {
             return Err("bad_command: stopped by the user".into());
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
+        if let Line::Ink(ink) = &line {
+            let drawn = self.overlay.as_mut().is_some_and(|f| f(ink, c.target));
+            return Ok(json!({ "via": if drawn { "overlay" } else { "noop" } }));
+        }
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
         }
