@@ -44,7 +44,7 @@ def socket_path(port):
 class Hub:
     def __init__(self, cfg):
         self.cfg = cfg
-        self.sessions = set()
+        self.sessions = {}  # insertion-ordered set: control goes to the oldest
 
     async def websocket(self, ws):
         if ws.request.path != "/v1/session":
@@ -61,7 +61,7 @@ class Hub:
             if first["type"] != "session.create":
                 raise ValueError
             await s.create(first["data"])
-            self.sessions.add(s)
+            self.sessions[s] = None
             async for msg in ws:
                 try:
                     await s.receive(msg)
@@ -88,7 +88,7 @@ class Hub:
         except ConnectionClosed:
             pass
         finally:
-            self.sessions.discard(s)
+            self.sessions.pop(s, None)
             await s.close()
 
     async def control(self, reader, writer, *, token=None):
@@ -100,8 +100,6 @@ class Hub:
                     raise ValueError("unauthorized")
             if not self.sessions:
                 result = {"offline": True}
-            elif len(self.sessions) > 1:
-                raise ValueError("connect only one app for MCP control")
             else:
                 result = {"value": await next(iter(self.sessions)).call(**req)}
         except ValueError as exc:
