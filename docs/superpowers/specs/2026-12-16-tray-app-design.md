@@ -1,6 +1,6 @@
 # Freefall tray app for KDE Plasma and Windows: design
 
-Status: draft for review. Project 1 of 3 in the "best of both worlds" plan
+Status: reviewed, awaiting the owner's approval. Project 1 of 3 in the "best of both worlds" plan
 (Freefall's architecture, Airglide's best ideas).
 
 ## Intent
@@ -26,13 +26,16 @@ unlocks Drive mode on Windows and Linux
 3. Parallel assistants: up to 3 at once, a queue of up to 3 waiting
    requests per assistant, "meanwhile" to start one alongside, automatic
    close a few seconds after an extra assistant finishes.
-4. Feature parity with the Mac app's companion for what Windows and Linux
-   clients already support: point, the four v1 draw lines, say, confirm,
-   labels, task updates, Esc twice to stop.
-5. Voice in by push to talk, and agent voice out.
+4. Companion parity with the Mac app for the basics: point, the four v1
+   draw lines (`circle`, `arrow`, `highlight`, `clear`), say, confirm,
+   labels, task updates, stop. The Rust core rejects the four v1 lines
+   today (`clients/core/src/lines.rs`, "unknown verb"); this project adds
+   them to core as lines that post no input, which also fixes the
+   headless clients' `bad_command` answers.
+5. Voice in by push to talk, and spoken replies: the app reads `say` text
+   aloud on the device, as the Mac app does (`app/Sources/FreefallClient/Speech.swift`).
 6. Drive mode behind a one time consent and the confirm pill.
-7. Shipped in both existing packages: the Arch `freefall-git` PKGBUILD and
-   the Windows MSI.
+7. Shipped in the Arch `freefall-git` PKGBUILD and the Windows MSI.
 
 ## Non-goals (this project)
 
@@ -46,14 +49,19 @@ unlocks Drive mode on Windows and Linux
 - GNOME, Hyprland and other desktops get no special work. They must run
   (see Fallbacks), they need not look their best.
 - Translations. English copy only.
+- The Linux AppImage. It stays a terminal client for now; adding Qt to it
+  is a later step.
+- Live mode's streamed agent voice (`VoiceOut` frames are only sent in
+  Live mode).
 
 ## Anti-goals (a failure even if it works)
 
 - Any path where an assistant posts input without the user having chosen
   that mode, or where two assistants move the pointer or type at once.
+- A Wayland screen sharing or window prompt that repeats for something the
+  user already allowed. The full screen stream is asked for once; each
+  app for Background or Private mode is asked for once, then remembered.
 - A countdown that approves by itself. Expiry always means No.
-- More than one screen sharing prompt on Wayland because there are several
-  assistants.
 - A glass look that hurts readability: text contrast must pass WCAG AA
   (4.5:1) over any wallpaper, which the glass guarantees with its tint, not
   by hoping the wallpaper is calm.
@@ -95,14 +103,14 @@ freefall-tray (one process)
  ├─ Rust core (cxx-qt bridge)
  │   ├─ Coordinator: assistants, queues, routing, input lease
  │   ├─ Assistant ×1..3: freefall-client-core Client + its own WebSocket
- │   ├─ Shared capture: one screen stream, fanned out to every assistant
+ │   ├─ Shared capture: one full screen stream, one stream per bound app
  │   ├─ Platform backends: freefall-linux / freefall-windows as libraries
- │   ├─ Voice: mic capture (push to talk), voice out playback
+ │   ├─ Voice: push to talk mic capture, spoken replies (TextToSpeech)
  │   └─ Brain supervisor: start, reuse or stop the local brain
  └─ Secret store: OS keyring for API keys
           │ ws://127.0.0.1:8765/v1/session (one connection per assistant)
           ▼
- Python brain (unchanged except the MCP control routing below)
+ Python brain (two small changes, see Brain changes)
 ```
 
 - New crate `clients/tray` (`freefall-tray`) in the existing Rust
@@ -115,6 +123,11 @@ freefall-tray (one process)
   state.
 - The `Client` in core is synchronous (`pump(timeout)`), so each assistant
   runs on its own worker thread and posts events to the Qt thread.
+- Core answers `confirm.request` at once from a fixed policy today
+  (`clients/core/src/session.rs`, `ConfirmPolicy`). This project adds an
+  asking policy: core hands the request to the app and sends
+  `confirm.reply` when the pill is answered or expires. Headless clients
+  keep the fixed policy.
 
 ### Session details
 
@@ -123,9 +136,8 @@ freefall-tray (one process)
   "windows"). The explicit platform is required: `platform_of` does not
   know the name `freefall-tray`, and without it the brain would plan Mac
   shortcuts.
-- Capabilities: those core already declares (`ax.query`, `ax.elements`)
-  plus `voice.out` once playback exists. On Linux also `draw.visible`
-  (see Capture).
+- Capabilities: those core already declares (`ax.query`, `ax.elements`).
+  No `draw`, `draw.visible`, `live` or `voice.out` in this project.
 - `drive_consent` is sent as true only after the consent sheet was
   accepted (see Drive consent).
 
@@ -145,7 +157,8 @@ Routing of a new request, in order:
    waiting. Wait or say stop."
 4. A parallel cue ("meanwhile", "in parallel", "at the same time", "also",
    "on the side", "separately", "/parallel", and the other phrases of
-   Airglide's cue pattern, `Worker.swift` line 25): opens a new assistant
+   Airglide's cue pattern, `Worker.swift` line 25, except "in the
+   background", which here would be confused with Background mode): opens a new assistant
    while fewer than 3 exist, otherwise reuses the free extra assistant
    used longest ago. None free: refused with "Three assistants are
    already working. Wait for one to finish or stop one." The cue words are
@@ -156,6 +169,14 @@ Routing of a new request, in order:
 
 Queued requests run in order when the assistant finishes. Stop on an
 assistant cancels its current task and clears its queue.
+
+Modes are per assistant. The popover's mode switch sets the mode of the
+selected assistant and of any assistant opened next. The brain fixes a
+session's mode at `session.create` and has no event to change it, so
+changing the mode of an idle assistant reopens that one assistant's
+session (its earlier history goes; the others are untouched). A busy
+assistant keeps its mode until its task ends; a queued request that needs
+another mode waits for that. Words never change the mode.
 
 Automatic close: an extra assistant (not the first) closes 5 seconds
 after it completes, unless hovered or it still shows something on screen.
@@ -178,34 +199,64 @@ copyright and license text in `clients/tray/THIRD_PARTY_NOTICES.md`.
   may run at once only if they are bound to different target apps; a
   second one on the same app waits.
 - Dry run and Guide never need the lease.
-- The user always wins: the existing user monitor (`Client::poll_user`)
-  stops the lease holder when the user moves the pointer or types, as
-  today. Esc twice stops every assistant.
+- The user always wins. On Windows and X11 the existing user monitor
+  (`Client::poll_user`) stops the lease holder when the user moves the
+  pointer or types, and Esc twice stops every assistant.
+- Wayland hides global keys and the pointer from apps
+  (`clients/linux/src/monitor.rs`). Owner's decision: Drive is allowed on
+  Wayland with these safeguards:
+  - Pointer takeover through the screen stream's cursor data (portal
+    ScreenCast cursor mode "metadata"): a cursor position that differs
+    from where Drive last put it by more than 24 px stops the lease holder.
+    Assumption, to be proven on a real Plasma desktop before Drive is
+    enabled there.
+  - The GlobalShortcuts stop key (Super+Esc, as the Linux client binds
+    today) stops every assistant.
+  - Risky steps still ask through the pill.
+  - Typing does not stop Drive on Wayland. The consent sheet says so.
 
 ## Capture
 
-- One capture stream for the whole app, shared by every assistant, so
-  Wayland's screen sharing portal asks once, not once per assistant. The
-  shared capture hands each assistant the same frames; each assistant's
-  own frame gate decides what it sends.
-- Private mode (target app only) stays per assistant, applied after the
-  shared capture, through core's existing `plan_capture` and `FrameGuard`.
-- The app's own windows (popover, overlay, pill) must not mislead the
-  model:
-  - Windows: exclude them from capture with
-    `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`.
-  - Linux: the portal stream cannot exclude windows. Declare
-    `draw.visible` so the brain knows its own marks are in frames, keep
-    the popover closed while an assistant acts, and keep the drop offset
-    from the point it marks so it never covers the target.
+Private mode is enforced when frames are grabbed, from the target app's
+own windows (`clients/core/src/privacy.rs`, `backend.rs`; X11 window
+pixmaps, Windows per-window capture, a Wayland window-source stream). It
+cannot be applied to a full screen frame afterwards. So capture comes in
+two kinds:
+
+- **Full screen**, one stream for the whole app, shared by every
+  assistant in Dry run, Guide or Drive. On Wayland the screen sharing
+  portal asks once.
+- **Per app**, one stream per bound target app, shared by every assistant
+  bound to that app (Background mode, and any mode in Private). The
+  popover gets a target app picker for these. Owner's decision for
+  Wayland: KDE's window picker appears the first time an app is picked,
+  and the choice is remembered with the portal's restore token
+  (persist mode "persistent"). Assumption: Plasma honours restore tokens
+  for window sources; to be tested on the real desktop.
+- Drive on Wayland needs the RemoteDesktop portal in the same portal
+  session as the screen stream (`clients/linux/src/portal.rs`). The app
+  starts with ScreenCast only. The first time Drive is picked it reopens
+  the shared session with RemoteDesktop too (one more prompt, once) and
+  keeps that choice with its restore token.
+
+The app's own windows (popover, overlay, pill):
+
+- Windows: excluded from capture with
+  `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`.
+- Linux: portal streams cannot exclude windows, and the brain only uses
+  `draw.visible` together with full `draw`, which is out of scope. So the
+  marks are in frames without the brain being told. Mitigations: the
+  popover closes while an assistant acts, the drop stays small and offset
+  from the point it marks, and drawings clear when a task ends. A brain
+  prompt note for this case is left for the `draw` project.
 
 ## The look (Liquid Glass, mockup A)
 
 Pieces, all in QML:
 
 - **Popover** from the tray icon, 360 px wide: task field ("Ask Freefall
-  anything"), mode switch (Dry run, Guide, Background, Drive), assistant
-  cards (one per assistant: status, current task, queue count, Stop, ×).
+  anything"), mode switch (Dry run, Guide, Background, Drive), target app
+  picker (shown for Background and Private), assistant cards (one per assistant: status, current task, queue count, Stop, ×).
   Opens with Ctrl+Space and from the tray icon.
 - **Companion drop**: a small glass bead on the overlay layer. Flies to
   each command's target with the Mac app's flight (eased, slight arc), a
@@ -239,7 +290,7 @@ fades only.
 | Blur | KWindowEffects blur behind | Same | Acrylic via `DWMWA_SYSTEMBACKDROP_TYPE` | Tint only, no blur (assumption: skip the undocumented API) |
 | Overlay | LayerShellQt overlay layer, one per screen, input only on the pill | Override-redirect window, input region | Topmost layered window per monitor, click-through except the pill | Same |
 | Tray | StatusNotifierItem (Qt) | Same | Notification area | Same |
-| Hotkey | xdg-desktop-portal GlobalShortcuts (press and release) | Same, KGlobalAccel fallback | `RegisterHotKey`, plus a low-level hook for release | Same |
+| Hotkey | xdg-desktop-portal GlobalShortcuts (press and release), in the same binding as the stop key | Same, KGlobalAccel fallback | `RegisterHotKey`, plus a low-level hook for release | Same |
 
 ### Fallbacks
 
@@ -254,22 +305,40 @@ fades only.
 
 - Push to talk: hold Ctrl+Space (tap toggles the popover; hold past 300 ms
   starts listening). Mic audio is sent as PCM16 24 kHz mono `AudioIn`
-  media frames, then `input.audio.end`, the same wire path the brain
-  already handles.
-- Voice out: play `VoiceOut` frames when `voice.out` is declared. Mute the
-  mic during playback plus a short cooldown so Freefall never hears
-  itself.
-- Speech goes to whichever assistant routing picks, same as typed text.
+  media frames, then `input.audio.end`.
+- Today the brain transcribes and starts the task itself, never returns
+  the words, and refuses while busy (`src/freefall/server/session.py`,
+  `listen`). The app needs the words to route speech like typed text
+  (cues, queue, hearing check, "stop"). So this project adds one optional
+  field to the protocol: `input.audio.end` with `transcribe_only: true`
+  makes the brain transcribe, send the text back as a final
+  `live.transcript`, and start nothing, even while busy. Additive and
+  backwards compatible; the JSON spec, the Rust and Swift protocol types
+  and the spec tests change with it. The app then routes the text exactly
+  like typed text. The brain's configured speech-to-text is used, so the
+  privacy rules for voice stay where they are.
+- Spoken replies: `say` text is read aloud on the device with Qt
+  TextToSpeech (speech-dispatcher on Linux, the system voice on Windows),
+  like the Mac app. Only the selected assistant speaks; others show their
+  bubble. The mic is muted while it speaks plus a short cooldown, so
+  Freefall never hears itself. A setting turns speech off.
 
 ## Drive consent
 
 - First time Drive is picked: a sheet explains in plain words what Drive
-  does (moves your pointer and types for you), how to stop it (move the
-  mouse, or Esc twice), and that risky steps still ask first. Accept
+  does (moves your pointer and types for you), how to stop it (Windows and
+  X11: move the mouse, type, or Esc twice; Wayland: move the mouse or
+  press Super+Esc, and typing does not stop it), and that risky steps
+  still ask first. Accept
   stores consent in the app's settings; it can be revoked in Settings.
 - Without stored consent, Drive is not selectable and the brain gets
   `drive_consent: false`.
 - The headless CLI keeps refusing Drive; only the tray app unlocks it.
+- `TODO(drive)` in `clients/core/src/runner.rs` also asks for the Drive
+  fixes from upstream review #55 to be run on a real Windows desktop. Those
+  checks are part of the owner's real-desktop checklist, and Drive ships
+  enabled only after they pass (on Windows) and the cursor takeover is
+  proven (on Wayland). Until then Drive stays locked on that platform.
 
 ## Brain supervisor and settings
 
@@ -286,12 +355,14 @@ fades only.
 - Changing provider, model or key restarts the brain the app started; a
   brain someone else started is only reconnected.
 
-## Brain change
+## Brain changes
 
-One, in `src/freefall/server/__init__.py` `Hub.control`: with several
-sessions open, MCP control requests go to the oldest open session instead
-of failing with "connect only one app for MCP control". A test covers it.
-No protocol change.
+1. `src/freefall/server/__init__.py` `Hub.control`: with several sessions
+   open, MCP control requests go to the oldest open session instead of
+   failing with "connect only one app for MCP control".
+2. `transcribe_only` on `input.audio.end` (see Voice).
+
+Both with tests.
 
 ## Packaging
 
@@ -306,6 +377,10 @@ No protocol change.
   Run key). The Windows installer workflow gains a launch smoke test of
   the tray app.
 - CI pins new actions by commit SHA, as the repo gate requires.
+- CI scope: the tray crate is left out of the workspace's default members,
+  so the existing `cargo clippy/test --workspace` jobs on macOS and the
+  macOS to Windows cross-check keep working without Qt. New jobs build and
+  test it on Linux (with Qt 6) and on Windows (Qt installed and pinned).
 
 ## Testing
 
@@ -322,7 +397,8 @@ No protocol change.
   background.
 - Real desktops: a written checklist for the owner to run once on CachyOS
   Plasma and on Windows (tray, hotkey, blur, overlay click-through, voice,
-  one Drive task with consent).
+  window picker remembered, one Drive task with consent, cursor takeover
+  on Wayland, and the #55 Drive checks on Windows).
 
 ## Left to the builder
 
