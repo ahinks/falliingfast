@@ -16,7 +16,7 @@ from starlette.responses import Response
 from pydantic import BaseModel, Field
 
 from ..config import load_config
-from ..server import Session, socket_path
+from ..server import UNIX_PATH_MAX, Session, socket_path
 
 Mode = Literal["dry-run", "background", "drive", "guide"]
 
@@ -81,7 +81,7 @@ class Bridge:
         conn = None
         if sys.platform == "win32":
             conn = await self._open_windows(path)
-        else:
+        elif len(os.fsencode(path)) <= UNIX_PATH_MAX:  # no brain can bind a longer path
             try:
                 reader, writer = await asyncio.open_unix_connection(path, limit=16 << 20)
                 conn = reader, writer, None

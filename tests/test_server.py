@@ -403,13 +403,16 @@ def test_local_observe_uses_capture_settings(monkeypatch):
     asyncio.run(run())
 
 
-def test_fallback_starts_capture_and_simulates(monkeypatch, tmp_path):
+# No brain behind the socket path, or a path too long for any brain to bind
+# (over the AF_UNIX limit): either way the MCP server runs its own session.
+@pytest.mark.parametrize("control", ["unused", "h" * 120 + "/control.sock"], ids=["no-brain", "path-too-long"])
+def test_fallback_starts_capture_and_simulates(monkeypatch, tmp_path, control):
     from freefall.mcp import Bridge
     from freefall.capture.capturer import Capturer
     from freefall.types import DisplayGeometry, Frame
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("freefall.mcp.socket_path", lambda _: "unused")
+    monkeypatch.setattr("freefall.mcp.socket_path", lambda _: control)
     monkeypatch.setattr("freefall.mcp.load_config", lambda: Config(provider="fake", decider="fake"))
     display = DisplayGeometry(1, 0, 0, 128, 96, 1)
     monkeypatch.setattr("freefall.capture.displays.pick_display", lambda _: display)
