@@ -1,4 +1,4 @@
-# cargo-deny policy for the Rust clients (make ci-deps, CI job "security").
+# cargo-deny policy for the Rust clients and the tray app (make ci-deps, CI job "security").
 # Advisories: any RustSec advisory, unmaintained or yanked crate fails.
 # Licenses: permissive only. Sources: crates.io only, no git dependencies.
 
@@ -31,6 +31,8 @@ allow = [
   "Unlicense",
   # Independent JPEG Group License, permissive (FSF free); jpeg-encoder, Linux client.
   "IJG",
+  # zlib License, permissive (OSI, FSF free); foldhash, through cxx in the tray app.
+  "Zlib",
 ]
 # r-efi is offered as MIT OR Apache-2.0 OR LGPL-2.1-or-later; we take MIT or Apache-2.0.
 

@@ -141,11 +141,14 @@ build-clients:
 # left out of $(CLIENTS) so the jobs above never need Qt. It finds Qt through
 # qmake6 (or qmake) on PATH, or the QMAKE variable (clients/tray/README.md).
 TRAY := clients/tray/Cargo.toml
+# qmllint from the same Qt, warnings are errors (override with QMLLINT=...).
+QMLLINT ?= $(shell $${QMAKE:-qmake6} -query QT_HOST_BINS 2>/dev/null || qmake -query QT_HOST_BINS 2>/dev/null)/qmllint
 
 build-tray:
 	cargo build --locked --release --manifest-path $(TRAY)
 
 test-tray:
+	$(QMLLINT) --max-warnings 0 $(shell find clients/tray/qml -name '*.qml')
 	cargo test --locked --manifest-path $(TRAY)
 
 clippy-tray:
@@ -244,6 +247,7 @@ ci-deps: tools
 		$(TPY)/pip-audit --strict --progress-spinner off --require-hashes --disable-pip -r scripts/brain-lock.txt; fi
 	$(TPY)/pip-audit --strict --progress-spinner off --require-hashes --disable-pip -r scripts/ci/requirements-tools.txt
 	PATH="$(TOOLCHAIN_BIN):$$PATH" $(TOOLS_BIN)/cargo-deny --manifest-path $(CLIENTS) --locked check
+	PATH="$(TOOLCHAIN_BIN):$$PATH" $(TOOLS_BIN)/cargo-deny --manifest-path $(TRAY) --locked --config clients/deny.toml check
 
 # Workflows: actionlint, zizmor, and our policy (no pull_request_target,
 # actions pinned by commit, read-only token by default, a timeout on every

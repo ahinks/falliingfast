@@ -1,1 +1,3 @@
 target/
+# Written by cxx-qt-build on every build (absolute build path) for the QML language server.
+tray/.qmlls.ini
