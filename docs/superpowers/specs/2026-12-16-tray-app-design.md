@@ -411,14 +411,35 @@ fades only.
   gate and modes. In Background mode it moves a virtual cursor, never the
   real one. It only sees the target app's frames, so it works in Private
   mode only (the brain enforces this).
-- Settings, "Pointer model": Off (default) or Dexter-1, with the server
-  address (`FREEFALL_DEXTER_URL`, for example `ws://127.0.0.1:8770/ws`), an
-  optional key in the keyring (account `FREEFALL_DEXTER_KEY`), and the same
-  unencrypted-network switch pattern as Local
-  (`FREEFALL_DEXTER_ALLOW_CLEARTEXT=1`). Choosing Dexter sets
-  `FREEFALL_POINTER=dexter` for the brain the app starts and restarts it.
-- A "Test connection" button runs the brain's own check (`freefall doctor`
-  pointer line) and shows its one-line result, including step time.
+- Settings, "Pointer model": **Auto** (default), Off, or one fixed server.
+  Servers are a short list the owner keeps (address, optional key in the
+  keyring under `FREEFALL_DEXTER_KEY` per server, and the same
+  unencrypted-network switch as Local, `FREEFALL_DEXTER_ALLOW_CLEARTEXT=1`).
+  A loopback server (`ws://127.0.0.1:8770/ws`) is always a candidate, so a
+  PC that runs Dexter itself needs no entry.
+- **Auto** makes the app work on any device. It times one step on every
+  candidate and uses the fastest one under 700 ms per step (the point where
+  Dexter's own card says quality drops; tunable). If none qualifies, the
+  pointer lane stays off and the planner aims its own clicks, which works
+  everywhere and only costs more tokens. Settings shows the outcome in one
+  line: "Using home-box, 180 ms per step" or "Off: no Dexter fast enough
+  (this PC 9.8 s). Normal clicking is used."
+- When Auto runs: at start, when the server list changes, and after the
+  chosen server fails (then it moves to the next candidate, then off).
+  Choosing a server sets `FREEFALL_POINTER=dexter` and `FREEFALL_DEXTER_URL`
+  for the brain the app starts; the restart waits until no assistant is
+  running.
+- Timing one step needs a brain addition (brain change 3): `freefall
+  pointer-time --url URL` sends one synthetic blank frame (no screen
+  content) and prints `{"ms": <round trip>}` as JSON, or an error line. Key
+  from `FREEFALL_DEXTER_KEY` in the environment, never an argument.
+- Measured in this project (owner request "Dexter on any device"): on a
+  plain 4-core CPU one Dexter step took 9 to 11 s, about 70 times its
+  trained 133 ms. CPU-only machines therefore get Dexter through a faster
+  server (the owner's Ryzen AI Max+ 395 box over Tailscale or an SSH
+  tunnel) or fall back to normal clicking. Running Dexter fast on Intel
+  graphics or NPUs is a separate project (OpenVINO port).
+- A "Test now" button reruns Auto and shows each candidate's time.
 - Copy under the switch: "Works in Private mode. Frames of the chosen app
   go to this server."
 
@@ -451,8 +472,11 @@ fades only.
    open, MCP control requests go to the oldest open session instead of
    failing with "connect only one app for MCP control".
 2. `transcribe_only` on `input.audio.end` (see Voice).
+3. `freefall pointer-time --url URL`: times one Dexter step with a
+   synthetic blank frame for the tray's Auto pointer mode (see Pointer
+   model).
 
-Both with tests.
+All with tests.
 
 ## Packaging
 
