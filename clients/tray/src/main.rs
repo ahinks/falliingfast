@@ -8,6 +8,8 @@ mod app;
 mod coordinator;
 #[allow(dead_code, reason = "the coordinator is not wired up yet")]
 mod cue;
+#[allow(dead_code, reason = "the assistants use it once they run on threads")]
+mod lease;
 #[allow(dead_code, reason = "Drive reads these once it lands")]
 mod platform_flags;
 
