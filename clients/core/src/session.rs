@@ -46,10 +46,10 @@ impl ClientConfig {
     }
 }
 
-/// Drains the user's input since the last call (the OS monitor).
 /// Draws one v1 ink line (and the command's target, if any); true when drawn.
 pub type Overlay = Box<dyn FnMut(&Ink, Option<Target>) -> bool>;
 
+/// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
 const KEEP_FRAMES: usize = 16;
@@ -76,6 +76,8 @@ pub struct Client<T: Transport> {
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
     overlay: Option<Overlay>,
+    /// The confirmation waiting for the app (`ConfirmPolicy::Ask`).
+    pending_confirm: Option<ConfirmRequest>,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -104,6 +106,7 @@ impl<T: Transport> Client<T> {
             stopped: false,
             monitor: None,
             overlay: None,
+            pending_confirm: None,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -129,6 +132,31 @@ impl<T: Transport> Client<T> {
     /// are acknowledged as `noop`.
     pub fn set_overlay(&mut self, f: Overlay) {
         self.overlay = Some(f);
+    }
+
+    /// The confirmation the brain asked for that the app has not answered yet.
+    pub fn pending_confirm(&self) -> Option<&ConfirmRequest> {
+        self.pending_confirm.as_ref()
+    }
+
+    /// Answer the pending confirmation. A stopped session never approves.
+    /// Err for an id that is not pending (unknown, or already answered).
+    pub fn answer_confirm(&mut self, confirm_id: &str, approved: bool) -> Result<(), String> {
+        if self.pending_confirm.as_ref().map(|r| r.confirm_id.as_str()) != Some(confirm_id) {
+            return Err(format!("no pending confirmation {confirm_id}"));
+        }
+        self.pending_confirm = None;
+        self.reply_confirm(confirm_id, approved && !self.stopped)
+    }
+
+    fn reply_confirm(&mut self, confirm_id: &str, approved: bool) -> Result<(), String> {
+        self.send(
+            ev::CONFIRM_REPLY,
+            &ConfirmReply {
+                confirm_id: confirm_id.to_string(),
+                approved,
+            },
+        )
     }
 
     fn binding(&self) -> Option<TargetBinding> {
@@ -315,15 +343,16 @@ impl<T: Transport> Client<T> {
                 self.send(ev::COMMAND_RESULTS, &CommandResults { results })?;
             }
             BrainEvent::ConfirmRequest(r) => {
+                if self.cfg.confirm == ConfirmPolicy::Ask {
+                    // One at a time: a newer request answers the older one No.
+                    if let Some(old) = self.pending_confirm.replace(r.clone()) {
+                        self.reply_confirm(&old.confirm_id, false)?;
+                    }
+                    return Ok(());
+                }
                 let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
                 self.log.push(format!("confirm {:?}: {}", approved, r.summary));
-                self.send(
-                    ev::CONFIRM_REPLY,
-                    &ConfirmReply {
-                        confirm_id: r.confirm_id.clone(),
-                        approved,
-                    },
-                )?;
+                self.reply_confirm(&r.confirm_id, approved)?;
             }
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).

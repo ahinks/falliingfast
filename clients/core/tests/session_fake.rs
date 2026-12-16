@@ -555,4 +555,78 @@ fn ink_goes_to_the_overlay() {
         *seen.borrow(),
         vec![(Ink::Circle { x: 10, y: 20, r: 5 }, None), (Ink::Clear, None)]
     );
+
+    // A command's target reaches the hook with its display.
+    seen.borrow_mut().clear();
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "c4", "line": "circle 10 20 5", "frame_seq": 1,
+                "target": {"x": 30.0, "y": 40.0, "display": 2}}]),
+    );
+    assert_eq!(r[0]["observed"]["via"], json!("overlay"));
+    assert_eq!(
+        *seen.borrow(),
+        vec![(
+            Ink::Circle { x: 10, y: 20, r: 5 },
+            Some(Target {
+                x: 30.0,
+                y: 40.0,
+                display: Some(2)
+            })
+        )]
+    );
+}
+
+fn ask_session() -> (Client<MemTransport>, Brain) {
+    let (mut c, mut brain, _h) = session(Mode::DryRun, false);
+    c.cfg.confirm = ConfirmPolicy::Ask;
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": "k1", "cmd_id": "c1", "summary": "press return (send)", "countdown_s": 60}),
+    );
+    c.pump(T).unwrap();
+    (c, brain)
+}
+
+#[test]
+fn ask_policy_waits_for_the_app() {
+    let (mut c, mut brain) = ask_session();
+    assert!(brain.idle(), "no reply until the app answers");
+    assert_eq!(c.pending_confirm().unwrap().confirm_id, "k1");
+    c.answer_confirm("k1", true).unwrap();
+    assert!(c.pending_confirm().is_none());
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k1", "approved": true})
+    );
+}
+
+#[test]
+fn stopped_session_never_approves() {
+    let (mut c, mut brain) = ask_session();
+    let esc = |t| UserEvent {
+        kind: UserEventKind::KeyDown { escape: true },
+        tag: 0,
+        t,
+    };
+    c.on_user_event(esc(1.0)).unwrap();
+    assert_eq!(c.on_user_event(esc(1.4)).unwrap(), Decision::KillAll);
+    brain.expect("computer.input.nack");
+    c.answer_confirm("k1", true).unwrap();
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k1", "approved": false})
+    );
+}
+
+#[test]
+fn unknown_or_repeated_answers_fail() {
+    let (mut c, mut brain) = ask_session();
+    assert!(c.answer_confirm("nope", true).is_err());
+    assert!(brain.idle());
+    c.answer_confirm("k1", false).unwrap();
+    brain.expect("confirm.reply");
+    assert!(c.answer_confirm("k1", true).is_err());
+    assert!(brain.idle());
 }
