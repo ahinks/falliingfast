@@ -155,6 +155,89 @@ pub fn real_backends(mode: Mode, private: Option<&str>) -> Result<Real, String> 
     }
 }
 
+/// What the tray app (clients/tray) takes from this crate, piece by piece,
+/// so its assistants can share one capture stream per kind and one input
+/// backend (Linux only).
+#[cfg(target_os = "linux")]
+pub mod tray {
+    use freefall_client_core::backend::{Accessibility, Capture, Input};
+    use freefall_client_core::privacy::{ProcessProbe, TargetBinding};
+
+    use crate::display::{self, DisplayServer};
+    use crate::proc::ProcProbe;
+    use crate::target::{self, Candidate};
+    use crate::{atspi_dbus, ax, input, linux, portal_dbus, x11};
+
+    pub fn display_server() -> DisplayServer {
+        display::detect(&|k| std::env::var(k).ok())
+    }
+
+    /// The full screen (None) or one app's windows. On Wayland this asks
+    /// through the screen sharing portal (the compositor's picker), so it
+    /// blocks until the user answers: call it off the GUI thread.
+    pub fn open_capture(target: Option<TargetBinding>) -> Result<Box<dyn Capture>, String> {
+        match display_server() {
+            DisplayServer::None => Err("no graphical session (DISPLAY or WAYLAND_DISPLAY is not set)".into()),
+            DisplayServer::X11 => Ok(Box::new(x11::X11Capture::new(x11::X11::connect()?, target)?)),
+            DisplayServer::Wayland => {
+                let mut session = portal_dbus::Portal::connect()?.start(target.is_some(), false)?;
+                let frames = linux::frame_source(session.fd.take().ok_or("no PipeWire remote")?, session.stream.node)?;
+                Ok(Box::new(portal_dbus::PortalCapture::new(
+                    std::sync::Arc::new(session),
+                    frames,
+                    target,
+                )))
+            }
+        }
+    }
+
+    /// Accessibility for one assistant's session: AT-SPI, reading only the
+    /// bound app; a full-screen session reads no app's tree at all.
+    pub fn accessibility(target: Option<TargetBinding>) -> Result<Box<dyn Accessibility>, String> {
+        match target {
+            Some(_) => {
+                let src = atspi_dbus::DbusSource::connect()
+                    .map_err(|err| format!("the target app needs the AT-SPI bus (at-spi2-core): {err}"))?;
+                Ok(Box::new(ax::AtspiAx::new(src, Box::new(ProcProbe))))
+            }
+            None => Ok(linux::ax_backend(None)),
+        }
+    }
+
+    /// Input for every mode but Drive: Background acts on elements through
+    /// accessibility, the others post nothing.
+    pub fn elements_only() -> Box<dyn Input + Send> {
+        Box::new(input::ElementsOnly)
+    }
+
+    /// Drive's input: XTest on X11. Wayland's needs the RemoteDesktop portal
+    /// in the capture's session, which the tray does not open yet.
+    pub fn drive_input() -> Result<Box<dyn Input + Send>, String> {
+        match display_server() {
+            DisplayServer::X11 => Ok(Box::new(x11::XTestInput::new(x11::X11::connect()?)?)),
+            _ => Err("Drive is not set up on this desktop".into()),
+        }
+    }
+
+    pub fn process_probe() -> Box<dyn ProcessProbe> {
+        Box::new(ProcProbe)
+    }
+
+    /// Apps the user can pick as the target: processes with a window (X11)
+    /// and applications on the accessibility bus, merged by instance.
+    pub fn apps() -> Result<Vec<Candidate>, String> {
+        let probe = ProcProbe;
+        let mut list = Vec::new();
+        if display_server() == DisplayServer::X11 {
+            list.extend(x11::X11::connect()?.candidates(&probe));
+        }
+        if let Ok(mut src) = atspi_dbus::DbusSource::connect() {
+            list.extend(linux::atspi_candidates(&mut src, &probe));
+        }
+        Ok(target::merge(list))
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
@@ -166,7 +249,7 @@ mod linux {
     use crate::proc::ProcProbe;
     use crate::target::{self, Candidate};
 
-    fn atspi_candidates(src: &mut atspi_dbus::DbusSource, probe: &ProcProbe) -> Vec<Candidate> {
+    pub(crate) fn atspi_candidates(src: &mut atspi_dbus::DbusSource, probe: &ProcProbe) -> Vec<Candidate> {
         src.app_names()
             .into_iter()
             .filter_map(|(pid, name)| {
@@ -254,7 +337,7 @@ mod linux {
         }
     }
 
-    fn ax_backend(atspi: Option<atspi_dbus::DbusSource>) -> Box<dyn Accessibility> {
+    pub(crate) fn ax_backend(atspi: Option<atspi_dbus::DbusSource>) -> Box<dyn Accessibility> {
         match atspi {
             Some(src) => Box::new(ax::AtspiAx::new(src, Box::new(ProcProbe))),
             None => Box::new(NoAccessibility),
@@ -274,12 +357,18 @@ mod linux {
     }
 
     #[cfg(feature = "pipewire")]
-    fn frame_source(fd: zbus::zvariant::OwnedFd, node: u32) -> Result<Box<dyn portal_dbus::FrameSource>, String> {
+    pub(crate) fn frame_source(
+        fd: zbus::zvariant::OwnedFd,
+        node: u32,
+    ) -> Result<Box<dyn portal_dbus::FrameSource>, String> {
         Ok(Box::new(pw::PipeWireFrames::start(fd, node)?))
     }
 
     #[cfg(not(feature = "pipewire"))]
-    fn frame_source(_fd: zbus::zvariant::OwnedFd, _node: u32) -> Result<Box<dyn portal_dbus::FrameSource>, String> {
+    pub(crate) fn frame_source(
+        _fd: zbus::zvariant::OwnedFd,
+        _node: u32,
+    ) -> Result<Box<dyn portal_dbus::FrameSource>, String> {
         Err("this build has no PipeWire support (Wayland capture); rebuild with --features pipewire".into())
     }
 }

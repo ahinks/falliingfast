@@ -70,11 +70,75 @@ pub fn shortcut_activated(id: &str) -> Option<Signal> {
 /// it (`trigger_description` from BindShortcuts): a binding the user never
 /// confirmed, or one with no keys, is no way to stop the agent.
 pub fn bound_trigger(shortcuts: &[(String, String)]) -> Result<String, String> {
+    trigger_of(shortcuts, STOP_SHORTCUT_ID).ok_or_else(|| "the compositor bound no keys to the stop shortcut".into())
+}
+
+fn trigger_of(shortcuts: &[(String, String)], wanted: &str) -> Option<String> {
     shortcuts
         .iter()
-        .find(|(id, trigger)| id == STOP_SHORTCUT_ID && !trigger.trim().is_empty())
+        .find(|(id, trigger)| id == wanted && !trigger.trim().is_empty())
         .map(|(_, trigger)| trigger.trim().to_string())
-        .ok_or_else(|| "the compositor bound no keys to the stop shortcut".into())
+}
+
+// ------------------------------------------------------------------ the tray app's keys
+
+/// Push to talk, bound by the tray app in the same GlobalShortcuts session as
+/// the stop shortcut, so the user confirms both in one dialog.
+pub const TALK_SHORTCUT_ID: &str = "freefall-talk";
+pub const TALK_SHORTCUT_TRIGGER: &str = "CTRL+space";
+
+/// The tray app's two global keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shortcut {
+    /// Push to talk (Ctrl+Space): a tap opens the popover, a hold listens.
+    Talk,
+    /// Stop everything (Super+Esc).
+    Stop,
+}
+
+/// A global key went down or up: GlobalShortcuts' Activated and Deactivated,
+/// or a key grab on X11.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortcutEvent {
+    pub shortcut: Shortcut,
+    pub pressed: bool,
+    /// The xdg-activation token the compositor sent with it (Wayland), so
+    /// the window it opens may take the focus.
+    pub activation_token: Option<String>,
+}
+
+pub fn shortcut_of(id: &str) -> Option<Shortcut> {
+    match id {
+        TALK_SHORTCUT_ID => Some(Shortcut::Talk),
+        STOP_SHORTCUT_ID => Some(Shortcut::Stop),
+        _ => None,
+    }
+}
+
+/// The keys the compositor bound to each of the tray's shortcuts, None for
+/// one the user left unbound.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Bound {
+    pub talk: Option<String>,
+    pub stop: Option<String>,
+}
+
+pub fn bound_triggers(shortcuts: &[(String, String)]) -> Bound {
+    Bound {
+        talk: trigger_of(shortcuts, TALK_SHORTCUT_ID),
+        stop: trigger_of(shortcuts, STOP_SHORTCUT_ID),
+    }
+}
+
+/// A grabbed key on X11: the push to talk key or the stop key, by keycode.
+pub fn grabbed(keycode: u8, talk: &[u8], stop: &[u8]) -> Option<Shortcut> {
+    if talk.contains(&keycode) {
+        Some(Shortcut::Talk)
+    } else if stop.contains(&keycode) {
+        Some(Shortcut::Stop)
+    } else {
+        None
+    }
 }
 
 /// Two Escape presses at the same instant: the core arbiter's "Esc twice",
@@ -221,6 +285,31 @@ mod tests {
         for _ in 0..5 {
             assert!(m.drain().is_empty(), "no disconnect, no Esc twice");
         }
+    }
+
+    #[test]
+    fn the_tray_binds_talk_and_stop_and_knows_which_the_user_left_unbound() {
+        let s = |id: &str, t: &str| (id.to_string(), t.to_string());
+        assert_eq!(shortcut_of(TALK_SHORTCUT_ID), Some(Shortcut::Talk));
+        assert_eq!(shortcut_of(STOP_SHORTCUT_ID), Some(Shortcut::Stop));
+        assert_eq!(shortcut_of("other"), None);
+        assert_eq!(
+            bound_triggers(&[s(TALK_SHORTCUT_ID, "Ctrl+Space"), s(STOP_SHORTCUT_ID, "Meta+Esc")]),
+            Bound {
+                talk: Some("Ctrl+Space".into()),
+                stop: Some("Meta+Esc".into())
+            }
+        );
+        assert_eq!(
+            bound_triggers(&[s(TALK_SHORTCUT_ID, ""), s(STOP_SHORTCUT_ID, "Meta+Esc")]),
+            Bound {
+                talk: None,
+                stop: Some("Meta+Esc".into())
+            }
+        );
+        assert_eq!(grabbed(65, &[65], &[9]), Some(Shortcut::Talk));
+        assert_eq!(grabbed(9, &[65], &[9]), Some(Shortcut::Stop));
+        assert_eq!(grabbed(38, &[65], &[9]), None);
     }
 
     #[test]

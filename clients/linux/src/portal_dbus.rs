@@ -467,62 +467,140 @@ impl Input for RemoteInput {
     }
 }
 
-// ------------------------------------------------------------------ stop shortcut
+// ------------------------------------------------------------------ shortcuts
 
-/// Bind the stop shortcut through the GlobalShortcuts portal and report its
-/// activations from a thread. Fails when the portal backend lacks it.
-pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<(), String> {
-    const GS: &str = "org.freedesktop.portal.GlobalShortcuts";
-    let mut p = Portal::connect()?;
-    let session = p.create_session(GS)?;
-    let token = p.token();
+const GLOBAL_SHORTCUTS: &str = "org.freedesktop.portal.GlobalShortcuts";
+
+/// One shortcut to bind: id, description, preferred trigger.
+type Wanted<'a> = (&'a str, &'a str, &'a str);
+
+/// A GlobalShortcuts session with its shortcuts bound: the keys the
+/// compositor bound to each, by id.
+struct BoundSession {
+    portal: Portal,
+    session: OwnedObjectPath,
+    bound: Vec<(String, String)>,
+}
+
+fn bind_shortcuts(wanted: &[Wanted]) -> Result<BoundSession, String> {
+    let mut portal = Portal::connect()?;
+    let session = portal.create_session(GLOBAL_SHORTCUTS)?;
+    let token = portal.token();
     let mut o = Options::new();
     o.insert("handle_token", Value::from(token.as_str()));
-    let mut props: HashMap<&str, Value> = HashMap::new();
-    props.insert("description", Value::from("Stop Freefall (everything it is doing)"));
-    props.insert("preferred_trigger", Value::from(monitor::STOP_SHORTCUT_TRIGGER));
-    let shortcuts = vec![(monitor::STOP_SHORTCUT_ID, props)];
-    let results = p.request(
-        GS,
+    let shortcuts: Vec<(&str, HashMap<&str, Value>)> = wanted
+        .iter()
+        .map(|(id, description, trigger)| {
+            let mut props: HashMap<&str, Value> = HashMap::new();
+            props.insert("description", Value::from(*description));
+            props.insert("preferred_trigger", Value::from(*trigger));
+            (*id, props)
+        })
+        .collect();
+    let results = portal.request(
+        GLOBAL_SHORTCUTS,
         "BindShortcuts",
         &token,
         &(ObjectPath::from(&session), shortcuts, "", o),
     )?;
-    // Only a shortcut the compositor bound to real keys can stop the agent.
     let bound = results.get("shortcuts").map(|v| parse_shortcuts(v)).unwrap_or_default();
-    monitor::bound_trigger(&bound)?;
-    let proxy = zbus::blocking::proxy::Builder::<zbus::blocking::Proxy>::new(&p.conn)
+    Ok(BoundSession { portal, session, bound })
+}
+
+/// Calls `on(id, options)` for each `signal` ("Activated" or "Deactivated")
+/// of this session, on a thread of its own, until `on` returns false.
+fn watch_shortcuts(
+    s: &BoundSession,
+    signal: &'static str,
+    mut on: impl FnMut(&str, &HashMap<String, OwnedValue>) -> bool + Send + 'static,
+) -> Result<(), String> {
+    let proxy = zbus::blocking::proxy::Builder::<zbus::blocking::Proxy>::new(&s.portal.conn)
         .destination(DESTINATION)
         .map_err(e)?
         .path(OBJECT)
         .map_err(e)?
-        .interface(GS)
+        .interface(GLOBAL_SHORTCUTS)
         .map_err(e)?
         .cache_properties(CacheProperties::No)
         .build()
         .map_err(e)?;
-    let activated = proxy.receive_signal("Activated").map_err(e)?;
+    let signals = proxy.receive_signal(signal).map_err(e)?;
+    // The connection stays open (and the session with it) while a thread listens.
+    let (conn, session) = (s.portal.conn.clone(), s.session.clone());
     std::thread::Builder::new()
-        .name("freefall-stop-shortcut".into())
+        .name(format!("freefall-shortcut-{}", signal.to_lowercase()))
         .spawn(move || {
-            let _keep = (p, session.clone());
-            for msg in activated {
-                let Ok((handle, id, _ts, _o)) = msg
-                    .body()
-                    .deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>)>()
+            let _keep = conn;
+            for msg in signals {
+                let Ok((handle, id, _ts, options)) =
+                    msg.body()
+                        .deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>)>()
                 else {
                     continue;
                 };
-                if handle != session {
-                    continue;
-                }
-                if let Some(ev) = monitor::shortcut_activated(&id)
-                    && tx.send(ev).is_err()
-                {
+                if handle == session && !on(&id, &options) {
                     return;
                 }
             }
         })
         .map_err(|err| format!("shortcut thread: {err}"))?;
     Ok(())
+}
+
+/// Bind the stop shortcut through the GlobalShortcuts portal and report its
+/// activations from a thread. Fails when the portal backend lacks it.
+pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<(), String> {
+    let s = bind_shortcuts(&[(
+        monitor::STOP_SHORTCUT_ID,
+        "Stop Freefall (everything it is doing)",
+        monitor::STOP_SHORTCUT_TRIGGER,
+    )])?;
+    // Only a shortcut the compositor bound to real keys can stop the agent.
+    monitor::bound_trigger(&s.bound)?;
+    watch_shortcuts(&s, "Activated", move |id, _| match monitor::shortcut_activated(id) {
+        Some(ev) => tx.send(ev).is_ok(),
+        None => true,
+    })
+}
+
+/// The tray app's keys, push to talk and stop, in one GlobalShortcuts
+/// session (one dialog). Each key's presses and releases go to `tx`, with the
+/// compositor's activation token when it sends one. Returns the keys bound;
+/// fails when the portal lacks GlobalShortcuts or the user bound neither.
+pub fn start_tray_shortcuts(tx: Sender<monitor::ShortcutEvent>) -> Result<monitor::Bound, String> {
+    let s = bind_shortcuts(&[
+        (
+            monitor::TALK_SHORTCUT_ID,
+            "Freefall: tap to open, hold to talk",
+            monitor::TALK_SHORTCUT_TRIGGER,
+        ),
+        (
+            monitor::STOP_SHORTCUT_ID,
+            "Stop Freefall (everything it is doing)",
+            monitor::STOP_SHORTCUT_TRIGGER,
+        ),
+    ])?;
+    let bound = monitor::bound_triggers(&s.bound);
+    if bound.talk.is_none() && bound.stop.is_none() {
+        return Err("the compositor bound no keys to Freefall's shortcuts".into());
+    }
+    for (signal, pressed) in [("Activated", true), ("Deactivated", false)] {
+        let tx = tx.clone();
+        watch_shortcuts(&s, signal, move |id, options| {
+            let Some(shortcut) = monitor::shortcut_of(id) else {
+                return true;
+            };
+            let activation_token = options.get("activation_token").and_then(|v| match &**v {
+                Value::Str(t) => Some(t.to_string()),
+                _ => None,
+            });
+            tx.send(monitor::ShortcutEvent {
+                shortcut,
+                pressed,
+                activation_token,
+            })
+            .is_ok()
+        })?;
+    }
+    Ok(bound)
 }

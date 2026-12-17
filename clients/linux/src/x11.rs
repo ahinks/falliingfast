@@ -790,3 +790,94 @@ pub fn start_monitor(tx: Sender<monitor::Signal>) -> Result<(), String> {
         .map_err(|err| format!("monitor thread: {err}"))?;
     Ok(())
 }
+
+/// The tray app's keys on X11 desktops whose portal has no GlobalShortcuts:
+/// push to talk (Ctrl+Space) and stop (Super+Escape) as passive grabs on the
+/// root window, whatever Caps Lock and Num Lock are. Presses and releases go
+/// to `tx`; XKB's detectable auto-repeat folds a held key into one press and
+/// one release. While a grabbed key is down every key goes to the grab, so
+/// letting go of Ctrl or Space ends a held Ctrl+Space. Fails when another
+/// program holds either key.
+pub fn grab_tray_keys(tx: Sender<monitor::ShortcutEvent>) -> Result<(), String> {
+    use x11rb::protocol::xkb::{self, ConnectionExt as _};
+    use x11rb::protocol::xproto::{GrabMode, ModMask};
+
+    const SPACE: u32 = 0x20;
+    let x = X11::connect()?;
+    let codes =
+        |keysym| -> Result<Vec<u8>, String> { Ok(x.keycodes_for(keysym)?.into_iter().map(|(c, _)| c).collect()) };
+    let (talk, stop) = (codes(SPACE)?, codes(keysyms::ESCAPE)?);
+    if talk.is_empty() || stop.is_empty() {
+        return Err("x11: the keyboard map has no Space or Escape".into());
+    }
+    let locks = [
+        ModMask::from(0u16),
+        ModMask::LOCK,
+        ModMask::M2,
+        ModMask::LOCK | ModMask::M2,
+    ];
+    for (keys, modifier) in [(&talk, ModMask::CONTROL), (&stop, ModMask::M4)] {
+        for &code in keys.iter() {
+            for lock in locks {
+                x.conn
+                    .grab_key(false, x.root, modifier | lock, code, GrabMode::ASYNC, GrabMode::ASYNC)
+                    .map_err(e)?
+                    .check()
+                    .map_err(|err| format!("x11: another program holds that key ({err})"))?;
+            }
+        }
+    }
+    // Without XKB a held key repeats as release and press pairs; then a
+    // hold would read as many taps. Ask for detectable auto-repeat.
+    let detectable = xkb::PerClientFlag::DETECTABLE_AUTO_REPEAT;
+    x.conn.xkb_use_extension(1, 0).map_err(e)?.reply().map_err(e)?;
+    let flags = x
+        .conn
+        .xkb_per_client_flags(
+            xkb::ID::USE_CORE_KBD.into(),
+            detectable,
+            detectable,
+            xkb::BoolCtrl::from(0u32),
+            xkb::BoolCtrl::from(0u32),
+            xkb::BoolCtrl::from(0u32),
+        )
+        .map_err(e)?
+        .reply()
+        .map_err(e)?;
+    if flags.value & detectable == xkb::PerClientFlag::from(0u32) {
+        return Err("x11: the server has no detectable auto-repeat".into());
+    }
+    x.conn.flush().map_err(e)?;
+    std::thread::Builder::new()
+        .name("freefall-key-grabs".into())
+        .spawn(move || {
+            let mut held: Option<monitor::Shortcut> = None;
+            loop {
+                let Ok(event) = x.conn.wait_for_event() else { return };
+                let (code, pressed) = match event {
+                    Event::KeyPress(k) => (k.detail, true),
+                    Event::KeyRelease(k) => (k.detail, false),
+                    _ => continue,
+                };
+                let shortcut = match (pressed, held) {
+                    // Repeats never come with detectable auto-repeat, but a
+                    // second grabbed key while one is down is ignored too.
+                    (true, None) => monitor::grabbed(code, &talk, &stop),
+                    (false, Some(down)) => Some(down),
+                    _ => None,
+                };
+                let Some(shortcut) = shortcut else { continue };
+                held = pressed.then_some(shortcut);
+                let event = monitor::ShortcutEvent {
+                    shortcut,
+                    pressed,
+                    activation_token: None,
+                };
+                if tx.send(event).is_err() {
+                    return;
+                }
+            }
+        })
+        .map_err(|err| format!("key grab thread: {err}"))?;
+    Ok(())
+}

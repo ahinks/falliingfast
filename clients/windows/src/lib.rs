@@ -23,6 +23,7 @@
 pub mod background;
 pub mod frame;
 pub mod hooks;
+pub mod hotkey;
 pub mod keys;
 pub mod uia;
 pub mod winlist;

@@ -160,6 +160,34 @@ pub fn find_target(
         .ok_or_else(|| format!("no visible window of an app named {name:?}; start it first"))
 }
 
+/// The apps a user can pick as the target (the tray app's picker): one entry
+/// per app instance with a window on screen, topmost first, named by its
+/// executable without ".exe". The Store frame host is never one.
+pub fn apps(
+    windows: &[(isize, WindowInfo)],
+    image_path: &dyn Fn(u32) -> Option<String>,
+) -> Vec<(TargetBinding, String)> {
+    let mut out: Vec<(TargetBinding, String)> = Vec::new();
+    for (_, w) in windows.iter().filter(|(_, w)| w.on_screen) {
+        if out.iter().any(|(b, _)| *b == w.owner) {
+            continue;
+        }
+        let Some(path) = image_path(w.owner.pid) else { continue };
+        if is_frame_host_image(&path) {
+            continue;
+        }
+        let file = path.rsplit(['\\', '/']).next().unwrap_or(&path);
+        let name = file
+            .strip_suffix(".exe")
+            .or_else(|| file.strip_suffix(".EXE"))
+            .unwrap_or(file);
+        if !name.is_empty() {
+            out.push((w.owner, name.to_string()));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,5 +370,36 @@ mod tests {
         };
         assert_eq!(find_target(&list, "notepad", &image).unwrap(), a);
         assert!(find_target(&list, "word", &image).is_err());
+    }
+
+    #[test]
+    fn apps_are_one_per_instance_on_screen_named_by_their_executable() {
+        let win = |pid: u32, start: u64, on_screen: bool| {
+            (
+                pid as isize,
+                WindowInfo {
+                    owner: TargetBinding { pid, start_time: start },
+                    rect: [0.0, 0.0, 10.0, 10.0],
+                    on_screen,
+                },
+            )
+        };
+        let windows = [
+            win(1, 5, true),
+            win(1, 5, true),
+            win(2, 6, true),
+            win(3, 7, false),
+            win(4, 8, true),
+        ];
+        let path = |pid: u32| match pid {
+            1 => Some(r"C:\Windows\notepad.exe".to_string()),
+            2 => Some(r"C:\Windows\System32\ApplicationFrameHost.exe".to_string()),
+            3 => Some(r"C:\hidden.exe".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            apps(&windows, &path),
+            vec![(TargetBinding { pid: 1, start_time: 5 }, "notepad".to_string())]
+        );
     }
 }
