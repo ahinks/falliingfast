@@ -74,7 +74,7 @@ Item {
             fuzzyCompare(theme.shadow.a, 0.55, 0.005);
             compare(theme.text, Qt.color("#f4f4f7"));
             compare(theme.textSecondary, Qt.color("#b9bbc8"));
-            compare(theme.accent, Qt.color("#ff7a44"));
+            compare(theme.accent, Qt.color("#a78bfa"));
         }
     }
 }

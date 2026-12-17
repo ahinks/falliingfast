@@ -3,7 +3,8 @@
 // once, without a restart.
 //
 // Liquid Glass (mockup A): clear frosted glass, bright rim, slow sheen.
-// Smoked glass (mockup C): dark tint, hairline rim, deep shadow, warm accent.
+// Smoked glass (mockup C): dark tint, hairline rim, deep shadow.
+// Both share one violet identity: a deep purple accent, drop and ink.
 // Values from the mockups and the spec's token table. The readability floor
 // is the one addition: the least extra shade under the text that keeps every
 // text run at 4.5:1 over a white or a black wallpaper, with or without blur
@@ -46,7 +47,7 @@ QtObject {
     readonly property var shadowMargins: smoked ? [68, 44, 68, 92] : [78, 48, 78, 108]
     readonly property var shadowSlices: smoked ? [199, 199, 199, 223] : [229, 229, 229, 259]
     // The sheen's band (Liquid Glass) or shimmer (Smoked glass).
-    readonly property color sheen: smoked ? Qt.rgba(1, 176 / 255, 138 / 255, 0.03) : Qt.rgba(1, 1, 1, 0.50)
+    readonly property color sheen: smoked ? Qt.rgba(196 / 255, 181 / 255, 253 / 255, 0.03) : Qt.rgba(1, 1, 1, 0.50)
     // One pass about every 8 s.
     readonly property int sheenPeriod: 8000
     // For the contrast check only: the sheen's brightest moment everywhere at
@@ -57,12 +58,12 @@ QtObject {
     readonly property color text: smoked ? "#f4f4f7" : "#15161c"
     readonly property color textSecondary: smoked ? "#b9bbc8" : "#33343f"
     readonly property color placeholder: smoked ? "#b9bbc8" : "#3d3f4b"
-    readonly property color alert: smoked ? "#ffc2a6" : "#7a2408"
+    readonly property color alert: smoked ? "#fecdd3" : "#701a35"
 
-    // Accent: warm orange in Smoked glass, a cool highlight in Liquid Glass.
-    readonly property color accent: smoked ? "#ff7a44" : "#2f6bdf"
-    readonly property color mark: smoked ? "#ff7a44" : "#f2683c"
-    readonly property color focus: smoked ? "#ff9a6c" : "#2f6bdf"
+    // Accent: deep purple (lighter violet on Smoked glass).
+    readonly property color accent: smoked ? "#a78bfa" : "#6d28d9"
+    readonly property color mark: smoked ? "#8b5cf6" : "#7c3aed"
+    readonly property color focus: smoked ? "#c4b5fd" : "#6d28d9"
 
     // Surfaces on the glass
     readonly property color field: smoked ? Qt.rgba(0, 0, 0, 0.28) : Qt.rgba(1, 1, 1, 0.55)
@@ -80,15 +81,15 @@ QtObject {
     readonly property color button: smoked ? Qt.rgba(1, 1, 1, 0.08) : Qt.rgba(1, 1, 1, 0.80)
     readonly property color buttonRim: smoked ? Qt.rgba(1, 1, 1, 0.14) : Qt.rgba(21 / 255, 22 / 255, 28 / 255, 0.08)
     readonly property color divider: smoked ? Qt.rgba(1, 1, 1, 0.08) : Qt.rgba(21 / 255, 22 / 255, 28 / 255, 0.08)
-    readonly property color mic: smoked ? Qt.rgba(1, 122 / 255, 68 / 255, 0.12) : Qt.rgba(1, 1, 1, 0.60)
-    readonly property color micRing: smoked ? "#ff7a44" : "#f2683c"
-    readonly property color micIcon: smoked ? "#ff8a57" : "#e0542c"
+    readonly property color mic: smoked ? Qt.rgba(139 / 255, 92 / 255, 246 / 255, 0.14) : Qt.rgba(1, 1, 1, 0.60)
+    readonly property color micRing: smoked ? "#a78bfa" : "#7c3aed"
+    readonly property color micIcon: smoked ? "#c4b5fd" : "#6d28d9"
 
     // Status dots, by a card's tone.
     function toneColor(tone: string): color {
         switch (tone) {
         case "running":
-            return smoked ? "#ff7a44" : "#f2683c";
+            return smoked ? "#a78bfa" : "#7c3aed";
         case "approval":
         case "waiting":
             return smoked ? "#f5b446" : "#e8962a";
@@ -109,22 +110,22 @@ QtObject {
 
     // The companion drop: a bead in the mark's colour with a light rim.
     readonly property color drop: mark
-    readonly property color dropLight: smoked ? "#ffb08a" : "#ffa27c"
+    readonly property color dropLight: smoked ? "#ddd6fe" : "#c4b5fd"
     readonly property color dropRim: smoked ? Qt.rgba(1, 1, 1, 0.55) : Qt.rgba(1, 1, 1, 0.85)
-    readonly property color dropEdge: smoked ? Qt.rgba(0, 0, 0, 0.55) : Qt.rgba(120 / 255, 40 / 255, 10 / 255, 0.45)
+    readonly property color dropEdge: smoked ? Qt.rgba(0, 0, 0, 0.55) : Qt.rgba(76 / 255, 29 / 255, 149 / 255, 0.45)
     readonly property color pulse: mark
     // Ink: the mark's colour over a light halo, so it shows on any app.
-    readonly property color ink: smoked ? "#ff7a44" : "#e8542a"
+    readonly property color ink: smoked ? "#8b5cf6" : "#6d28d9"
     readonly property color inkHalo: Qt.rgba(1, 1, 1, 0.85)
-    readonly property color inkFill: smoked ? Qt.rgba(1, 122 / 255, 68 / 255, 0.16) : Qt.rgba(232 / 255, 84 / 255, 42 / 255, 0.14)
-    // The pill's countdown ring: the accent (warm orange in Smoked glass).
+    readonly property color inkFill: smoked ? Qt.rgba(139 / 255, 92 / 255, 246 / 255, 0.16) : Qt.rgba(124 / 255, 58 / 255, 237 / 255, 0.14)
+    // The pill's countdown ring: the accent.
     readonly property color ring: accent
     readonly property color ringTrack: smoked ? Qt.rgba(1, 1, 1, 0.14) : Qt.rgba(21 / 255, 22 / 255, 28 / 255, 0.12)
-    readonly property color approve: smoked ? "#ff7a44" : "#c2410c"
-    readonly property color approveText: smoked ? "#1a1b22" : "#ffffff"
+    readonly property color approve: smoked ? "#7c3aed" : "#6d28d9"
+    readonly property color approveText: "#ffffff"
 
     // A card's number, as on its drop.
-    readonly property color badge: smoked ? "#ff7a44" : "#c2410c"
-    readonly property color badgeText: smoked ? "#1a1b22" : "#ffffff"
+    readonly property color badge: smoked ? "#7c3aed" : "#6d28d9"
+    readonly property color badgeText: "#ffffff"
     readonly property color stopDot: smoked ? "#ff5a7e" : "#e0446a"
 }
