@@ -231,7 +231,7 @@ mod linux {
                 };
                 let mut session = portal_dbus::Portal::connect()?.start(target.is_some(), mode == Mode::Drive)?;
                 let frames = frame_source(session.fd.take().ok_or("no PipeWire remote")?, session.stream.node)?;
-                let session = std::rc::Rc::new(session);
+                let session = std::sync::Arc::new(session);
                 let capture = portal_dbus::PortalCapture::new(session.clone(), frames, target);
                 let input: Box<dyn Input> = if mode == Mode::Drive {
                     Box::new(portal_dbus::RemoteInput::new(session))
@@ -288,6 +288,18 @@ mod linux {
 mod tests {
     use super::*;
     use freefall_client_core::protocol::platform_of;
+
+    /// The tray app shares one input backend between its assistants'
+    /// threads, so each must be `Send`. Only drive mode posts (XTest, the
+    /// RemoteDesktop portal); background acts on elements and holds no keys.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn input_backends_can_move_between_threads() {
+        fn send<T: Send>() {}
+        send::<x11::XTestInput>();
+        send::<portal_dbus::RemoteInput>();
+        send::<input::ElementsOnly>();
+    }
 
     #[test]
     fn disclosure_platform_and_the_stop_monitor_rule() {

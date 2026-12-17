@@ -123,6 +123,16 @@ mod tests {
         assert!(disclosure(&private).contains("only the windows of notepad"));
     }
 
+    /// The tray app shares one input backend between its assistants'
+    /// threads, so it must be `Send`. It holds keys only in drive mode
+    /// (background posts window messages and holds nothing).
+    #[cfg(windows)]
+    #[test]
+    fn the_input_backend_can_move_between_threads() {
+        fn send<T: Send>() {}
+        send::<win::input::WinInput>();
+    }
+
     #[test]
     fn real_backends_say_where_they_run() {
         #[cfg(not(windows))]

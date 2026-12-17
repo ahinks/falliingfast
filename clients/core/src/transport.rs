@@ -66,6 +66,14 @@ impl WsTransport {
         let (ws, _resp) = tungstenite::client::client(url, stream).map_err(|e| format!("handshake failed: {e}"))?;
         Ok(WsTransport { ws })
     }
+
+    /// The socket under the WebSocket. An app that waits on the brain and on
+    /// its own events at once can watch a clone of it from another thread
+    /// (`TcpStream::try_clone`, `peek`) and read through this transport when
+    /// something arrives.
+    pub fn socket(&self) -> &TcpStream {
+        self.ws.get_ref()
+    }
 }
 
 impl Transport for WsTransport {

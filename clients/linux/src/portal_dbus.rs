@@ -7,7 +7,7 @@
 //! `pipewire` feature.
 
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
@@ -311,14 +311,14 @@ pub trait FrameSource {
 
 /// Capture over a portal stream.
 pub struct PortalCapture {
-    session: Rc<PortalSession>,
+    session: Arc<PortalSession>,
     frames: Box<dyn FrameSource>,
     /// Private mode: the app instance the user picked the window for.
     target: Option<TargetBinding>,
 }
 
 impl PortalCapture {
-    pub fn new(session: Rc<PortalSession>, frames: Box<dyn FrameSource>, target: Option<TargetBinding>) -> Self {
+    pub fn new(session: Arc<PortalSession>, frames: Box<dyn FrameSource>, target: Option<TargetBinding>) -> Self {
         PortalCapture {
             session,
             frames,
@@ -405,11 +405,11 @@ impl Capture for PortalCapture {
 /// RemoteDesktop portal input for drive mode (the user allowed it in the
 /// compositor's dialog).
 pub struct RemoteInput {
-    session: Rc<PortalSession>,
+    session: Arc<PortalSession>,
 }
 
 impl RemoteInput {
-    pub fn new(session: Rc<PortalSession>) -> Self {
+    pub fn new(session: Arc<PortalSession>) -> Self {
         RemoteInput { session }
     }
 }
