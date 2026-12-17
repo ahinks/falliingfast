@@ -9,9 +9,9 @@
 //! assistant's drop, its confirm pill and its ink, placed on Qt's screens.
 //!
 //! [`qobject::AssistantsModel`] is the QObject QML binds to. It forwards to
-//! an `Assistants` and publishes the cards and the overlay as JSON. Assistant threads wake it
-//! through `qt_thread().queue`; it never polls, and runs a timer only while an
-//! extra assistant counts down to its automatic close.
+//! an `Assistants` and publishes the cards and the overlay as JSON. Assistant
+//! threads wake it through `qt_thread().queue`; it never polls, and runs a
+//! timer only while an extra assistant counts down to its automatic close.
 
 use std::collections::BTreeMap;
 use std::pin::Pin;
@@ -462,7 +462,12 @@ impl Assistants {
                 label: slot.label.clone(),
                 say: slot.say.clone(),
             });
-            if let Some(request) = &slot.confirm {
+            // A pill only while its assistant waits for the answer, and ink
+            // only while its task runs: whatever path stopped a task (a
+            // card's Stop, a stop for everyone, a lost brain), nothing of it
+            // stays on screen.
+            let waiting = a.state() == AssistantState::WaitingForApproval;
+            if let Some(request) = slot.confirm.as_ref().filter(|_| waiting) {
                 view.pills.push(PillView {
                     aid,
                     number,
@@ -475,8 +480,10 @@ impl Assistants {
                     y: screen.and(y),
                 });
             }
-            view.ink
-                .extend(slot.marks.iter().filter_map(|m| ink_view(aid, m, &self.screens)));
+            if busy(a.state()) {
+                view.ink
+                    .extend(slot.marks.iter().filter_map(|m| ink_view(aid, m, &self.screens)));
+            }
         }
         view.drops.sort_by_key(|d| d.aid);
         view.pills.sort_by_key(|p| p.aid);

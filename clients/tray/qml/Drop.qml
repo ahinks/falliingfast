@@ -31,8 +31,9 @@ Item {
     property int lingerMs: 4000
 
     readonly property point goal: target ? Qt.point(target.x, target.y) : home
-    // Where the tip is now.
-    property point tip: goal
+    // Where the tip is now (it starts at its goal, then flies).
+    property point tip
+    property bool ready: false
     property bool lingering: false
     readonly property bool shown: busy || motion === "retrying" || lingering || bubble.showing
     readonly property bool onScreen: visible && Window.visibility !== Window.Hidden
@@ -122,7 +123,12 @@ Item {
         flightAnimation.restart();
     }
 
-    onGoalChanged: fly(goal)
+    Component.onCompleted: {
+        tip = goal;
+        ready = true;
+    }
+    onGoalChanged: if (ready)
+        fly(goal)
     onProgressChanged: if (flight)
         tip = along(flight, ease(progress))
     onBusyChanged: {

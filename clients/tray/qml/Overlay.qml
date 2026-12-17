@@ -90,9 +90,8 @@ Item {
         }
     }
 
-    onActingChanged: if (acting && popover)
-        popover.hide()
-    onViewChanged: sync(pillModel, available ? (view.pills || []).map(p => ({
+    function syncPills() {
+        sync(pillModel, available ? (view.pills || []).map(p => ({
                     aid: p.aid,
                     number: p.number,
                     numbered: p.numbered,
@@ -103,7 +102,13 @@ Item {
                     placed: p.x !== null && p.x !== undefined,
                     px: p.x || 0,
                     py: p.y || 0
-                })) : [], "confirmId")
+                })) : [], "confirmId");
+    }
+
+    onActingChanged: if (acting && popover)
+        popover.hide()
+    onViewChanged: syncPills()
+    onAvailableChanged: syncPills()
 
     ListModel {
         id: pillModel

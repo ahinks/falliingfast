@@ -623,4 +623,13 @@ fn a_pill_waits_for_its_own_answer_and_a_no_reaches_the_brain() {
         (reply["confirm_id"].as_str(), reply["approved"].as_bool()),
         (Some("k1"), Some(false))
     );
+
+    // A stop while a pill is up: the pill goes with the task.
+    let now = h.now();
+    h.ui.stop(AssistantId(0), now);
+    h.submit("confirm again");
+    h.overlay_until("a second pill", |o| o.pills.len() == 1);
+    let now = h.now();
+    h.ui.stop(AssistantId(0), now);
+    assert!(h.ui.overlay().pills.is_empty(), "no pill outlives its task");
 }
