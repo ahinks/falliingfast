@@ -57,7 +57,12 @@ class TaskUsage:
 
     def wire(self, elapsed_ms: int, instant: bool) -> dict:
         """The `usage` object of `task.updated`: unknown numbers are left out."""
-        out: dict = {"model_calls": self.model_calls, "elapsed_ms": max(0, int(elapsed_ms)), "instant": instant, "scope": SCOPE + (["pointer"] if self.pointer_counted else [])}
+        out: dict = {
+            "model_calls": self.model_calls,
+            "elapsed_ms": max(0, int(elapsed_ms)),
+            "instant": instant,
+            "scope": SCOPE + (["pointer"] if self.pointer_counted else []),
+        }
         if self.partial:
             out["partial"] = True
         for field in ("input_tokens", "output_tokens", "cost_usd", "pointer"):

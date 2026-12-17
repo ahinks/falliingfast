@@ -78,7 +78,7 @@ def test_instant_task_reports_instant_and_no_tokens(monkeypatch):
 def test_model_task_sums_tokens_over_calls(monkeypatch):
     # Two turns: the first only clicks, without `done`, so the brain asks the model again.
     provider = ReportingFake(
-        ['click 10 10\n', 'done "ok"\n'],
+        ["click 10 10\n", 'done "ok"\n'],
         [dict(input_tokens=100, output_tokens=7), dict(input_tokens=250, output_tokens=11)],
     )
 
@@ -171,7 +171,7 @@ def test_reactivating_a_task_keeps_adding_to_its_usage(monkeypatch):
 
 
 def test_stopping_a_task_freezes_its_elapsed_time(monkeypatch):
-    slow = ReportingFake(['click 10 10\n'], [dict()])
+    slow = ReportingFake(["click 10 10\n"], [dict()])
     slow.delay_s = 5  # still streaming when the user stops it
 
     async def run():
