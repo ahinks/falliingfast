@@ -17,10 +17,14 @@ use freefall_client_core::privacy::{CapturePlan, CaptureScope, ProcessProbe, Tar
 use freefall_client_core::protocol::{DisplayInfo, Mode};
 use freefall_client_core::safety::ConfirmPolicy;
 use freefall_tray::assistant::{AssistantHandle, leased_backends};
+use freefall_tray::brain::BrainSupervisor;
 use freefall_tray::capture::SharedCapture;
 use freefall_tray::coordinator::{ALL_BUSY, AUTO_CLOSE_S, AssistantId, QUEUE_FULL};
+use freefall_tray::launch::{self, Backends};
 use freefall_tray::lease::{Lease, shared_input};
 use freefall_tray::overlay::{QtScreen, screens};
+use freefall_tray::secrets::Secrets;
+use freefall_tray::settings::Settings;
 use freefall_tray::ui::{
     Assistants, BRAIN_DISCONNECTED, Card, INK_HOLD_S, NO_APP_CHOSEN, OverlayView, SessionSpec, Spawn, Target,
 };
@@ -727,4 +731,58 @@ fn a_drop_without_a_place_on_any_screen_rests_on_the_primary_one() {
     h.ui.set_screens(screens(&only, "xcb"), 0);
     let drop = h.ui.overlay().drops[0].clone();
     assert_eq!((drop.screen, drop.x), (Some(0), None), "no screen has its target: home");
+}
+
+// ------------------------------------------------------------------ the app's start
+
+#[test]
+fn the_app_starts_its_assistants_on_a_running_brain_with_the_fake_backends() {
+    let brain = Brain::start();
+    let port: u16 = brain
+        .url
+        .trim_start_matches("ws://127.0.0.1:")
+        .trim_end_matches("/v1/session")
+        .parse()
+        .expect("port");
+    // A brain already listens there: the supervisor reuses it, no key needed.
+    let supervisor = BrainSupervisor::new(Secrets::in_memory()).with_port(port);
+    let settings = Settings {
+        provider: "Demo".into(),
+        ..Settings::default()
+    };
+    let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let wakes = woken.clone();
+    let notify = Arc::new(move || {
+        wakes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
+    let started = launch::launch_with(Backends::Fake, supervisor, settings)(notify).expect("started");
+    let mut ui = started.assistants;
+    let begin = Instant::now();
+    let until = |ui: &mut Assistants, what: &str, ok: &dyn Fn(&[Card]) -> bool| {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            ui.drain(begin.elapsed().as_secs_f64());
+            if ok(&ui.cards()) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what}: {:#?}", ui.cards());
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    until(&mut ui, "connected", &connected);
+    // A drawing ends at the next frame: the fake capture, on its own
+    // thread, sent one.
+    ui.submit("draw here", begin.elapsed().as_secs_f64());
+    until(&mut ui, "done", &|c| c[0].status == "Done");
+    assert!(!brain.got("media.frame.meta").is_empty(), "a frame went out");
+    let create = &brain.got("session.create")[0]["data"];
+    assert_eq!(create["client"], format!("freefall-tray/{}", env!("CARGO_PKG_VERSION")));
+    assert_eq!(create["platform"], launch::PLATFORM);
+    assert!(
+        woken.load(std::sync::atomic::Ordering::Relaxed) > 0,
+        "the GUI thread is woken"
+    );
+    let apps = (started.apps)().expect("apps");
+    assert_eq!(apps.len(), 1);
+    assert_eq!(apps[0].name, "Fake app");
 }

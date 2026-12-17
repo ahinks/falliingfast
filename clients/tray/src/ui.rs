@@ -842,6 +842,21 @@ fn mode_from(name: &str) -> Option<Mode> {
         .find(|m| m.as_str() == name)
 }
 
+/// The target picker's list: `[{pid, start, name}]`, `start` as a string.
+fn apps_json(apps: &[App]) -> String {
+    let list: Vec<serde_json::Value> = apps
+        .iter()
+        .map(|a| {
+            serde_json::json!({
+                "pid": a.binding.pid,
+                "start": a.binding.start_time.to_string(),
+                "name": a.name,
+            })
+        })
+        .collect();
+    serde_json::Value::from(list).to_string()
+}
+
 fn look_name(look: Look) -> &'static str {
     match look {
         Look::FollowSystem => "FollowSystem",
@@ -984,10 +999,16 @@ pub mod qobject {
         #[qinvokable]
         fn drive_locked(self: Pin<&mut AssistantsModel>);
 
-        /// Apps with a window for the target picker: JSON `[{pid, start,
-        /// name}]` (`start` is a string: Windows' are too big for a JS number).
+        /// List the apps with a window for the target picker, off the GUI
+        /// thread (asking the accessibility bus may take a while);
+        /// `apps_listed` brings them.
         #[qinvokable]
-        fn apps(self: &AssistantsModel) -> QString;
+        fn list_apps(self: Pin<&mut AssistantsModel>);
+
+        /// The apps: JSON `[{pid, start, name}]` (`start` is a string:
+        /// Windows' are too big for a JS number).
+        #[qsignal]
+        fn apps_listed(self: Pin<&mut AssistantsModel>, json: QString);
 
         /// The app Background and Private act on, from `apps`.
         #[qinvokable]
@@ -1026,7 +1047,7 @@ pub struct AssistantsModelRust {
     ui: Option<Assistants>,
     /// From the start: applies changed Settings, lists apps.
     settings_changed: Option<SettingsChanged>,
-    apps: Option<Apps>,
+    apps: Option<Arc<Mutex<Apps>>>,
     /// The Settings last read.
     settings: Settings,
     /// Kept for the assistants when they start.
@@ -1123,13 +1144,14 @@ impl qobject::AssistantsModel {
                         let mut rust = model.as_mut().rust_mut();
                         rust.ui = Some(assistants);
                         rust.settings_changed = Some(settings_changed);
-                        rust.apps = Some(apps);
+                        rust.apps = Some(Arc::new(Mutex::new(apps)));
                         // The assistants may have reported (Connected, or a
                         // brain that is down) before this ran; their wake-up
                         // found no `ui` then. Apply what waits now.
                         model.drain();
                     }
                     Err(offline) => {
+                        eprintln!("freefall-tray: not started: {}", offline.message);
                         model.as_mut().rust_mut().offline = offline.message;
                         model.as_mut().publish();
                         if offline.opens_settings {
@@ -1308,25 +1330,20 @@ impl qobject::AssistantsModel {
         self.publish();
     }
 
-    fn apps(&self) -> QString {
-        let list = match &self.apps {
-            Some(apps) => apps().unwrap_or_else(|e| {
-                eprintln!("freefall-tray: no apps to choose from: {e}");
-                Vec::new()
-            }),
-            None => Vec::new(),
-        };
-        let json: Vec<serde_json::Value> = list
-            .iter()
-            .map(|a| {
-                serde_json::json!({
-                    "pid": a.binding.pid,
-                    "start": a.binding.start_time.to_string(),
-                    "name": a.name,
-                })
-            })
-            .collect();
-        QString::from(serde_json::Value::from(json).to_string().as_str())
+    fn list_apps(self: Pin<&mut Self>) {
+        let apps = self.apps.clone();
+        let qt = self.qt_thread();
+        thread::spawn(move || {
+            let list = match apps {
+                Some(apps) => (apps.lock().unwrap_or_else(PoisonError::into_inner))().unwrap_or_else(|e| {
+                    eprintln!("freefall-tray: no apps to choose from: {e}");
+                    Vec::new()
+                }),
+                None => Vec::new(),
+            };
+            let json = apps_json(&list);
+            let _ = qt.queue(move |model| model.apps_listed(QString::from(json.as_str())));
+        });
     }
 
     fn set_target(mut self: Pin<&mut Self>, pid: i32, start: &QString, name: &QString) {

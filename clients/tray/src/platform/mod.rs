@@ -227,6 +227,11 @@ impl PushToTalk {
     pub fn listening(&self) -> bool {
         self.listening
     }
+
+    /// A press is held (from the key or the mic button).
+    pub fn down(&self) -> bool {
+        self.down_at.is_some()
+    }
 }
 
 // ------------------------------------------------------------------ the popover's toggle
@@ -383,7 +388,9 @@ mod tests {
         let mut talk = PushToTalk::default();
         // A tap: let go within 300 ms. The hold check then finds nothing.
         let press = talk.press(10.0).expect("a press");
+        assert!(talk.down());
         assert_eq!(talk.release(10.2), Some(Talk::Toggle));
+        assert!(!talk.down());
         assert_eq!(talk.held(press, 10.3), None, "the tap is over");
         assert!(!talk.listening());
 

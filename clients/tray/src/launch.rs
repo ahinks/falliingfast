@@ -20,7 +20,7 @@ use freefall_client_core::protocol::Mode;
 use freefall_client_core::runner::FAKE_TARGET;
 use freefall_client_core::safety::ConfirmPolicy;
 
-use crate::assistant::{AssistantHandle, leased_backends};
+use crate::assistant::{AssistantHandle, Notify, leased_backends};
 use crate::brain::BrainSupervisor;
 use crate::capture::{self, Captures, OpenSource};
 use crate::lease::{Lease, shared_input};
@@ -95,7 +95,8 @@ fn apps(backends: Backends) -> Result<Vec<App>, String> {
     }
 }
 
-/// The app's start, for `ui::install`.
+/// The app's start, for `ui::install`: Settings from their file, keys from
+/// the OS keyring.
 pub fn launch(backends: Backends) -> Launch {
     Box::new(move |notify| {
         let settings = match settings::settings_path() {
@@ -105,52 +106,65 @@ pub fn launch(backends: Backends) -> Launch {
             })?,
             None => Settings::default(),
         };
-        let mut brain = BrainSupervisor::new(Secrets::os());
-        let url = brain.ensure(&settings).map_err(|e| Offline {
-            message: e.to_string(),
-            opens_settings: e.opens_settings(),
-        })?;
-        let lease = Arc::new(Mutex::new(Lease::new()));
-        let input = shared_input(match backends {
-            Backends::Real => platform::input(),
-            Backends::Fake => Box::new(NoInput),
+        start(backends, BrainSupervisor::new(Secrets::os()), settings, notify)
+    })
+}
+
+/// As `launch`, with this brain supervisor and these Settings (tests).
+pub fn launch_with(backends: Backends, brain: BrainSupervisor, settings: Settings) -> Launch {
+    Box::new(move |notify| start(backends, brain, settings, notify))
+}
+
+fn start(
+    backends: Backends,
+    mut brain: BrainSupervisor,
+    settings: Settings,
+    notify: Notify,
+) -> Result<Started, Offline> {
+    let url = brain.ensure(&settings).map_err(|e| Offline {
+        message: e.to_string(),
+        opens_settings: e.opens_settings(),
+    })?;
+    let lease = Arc::new(Mutex::new(Lease::new()));
+    let input = shared_input(match backends {
+        Backends::Real => platform::input(),
+        Backends::Fake => Box::new(NoInput),
+    });
+    let mut captures = Captures::new(Box::new(move |app| {
+        Ok(capture::on_own_thread(open_source(backends, app)))
+    }));
+    let consent = Arc::new(Mutex::new(settings.drive_consent));
+    let (spawn_lease, spawn_consent) = (lease.clone(), consent.clone());
+    let spawn: Spawn = Box::new(move |id, spec| {
+        let app = spec.target.as_ref().map(|t| t.binding);
+        let stream = captures.get(app)?;
+        let cfg = client_config(spec, *lock(&spawn_consent));
+        let made = leased_backends(id, stream.clone(), input.clone(), spawn_lease.clone(), move || {
+            own(backends, app)
         });
-        let mut captures = Captures::new(Box::new(move |app| {
-            Ok(capture::on_own_thread(open_source(backends, app)))
-        }));
-        let consent = Arc::new(Mutex::new(settings.drive_consent));
-        let (spawn_lease, spawn_consent) = (lease.clone(), consent.clone());
-        let spawn: Spawn = Box::new(move |id, spec| {
-            let app = spec.target.as_ref().map(|t| t.binding);
-            let stream = captures.get(app)?;
-            let cfg = client_config(spec, *lock(&spawn_consent));
-            let made = leased_backends(id, stream.clone(), input.clone(), spawn_lease.clone(), move || {
-                own(backends, app)
+        let handle = AssistantHandle::spawn_notifying(id, cfg, url.as_str(), made, notify.clone());
+        Ok((handle, stream))
+    });
+    let assistants = crate::ui::Assistants::new(Mode::DryRun, lease, spawn).map_err(|message| Offline {
+        message,
+        opens_settings: false,
+    })?;
+    let brain = Arc::new(Mutex::new(brain));
+    Ok(Started {
+        assistants,
+        settings_changed: Box::new(move |settings: Settings| {
+            *lock(&consent) = settings.drive_consent;
+            let brain = brain.clone();
+            // Restarts the brain the app started when its model, a key or
+            // the pointer changed (a brain someone else started is left
+            // alone); the assistants reconnect by themselves.
+            thread::spawn(move || {
+                if let Err(e) = lock(&brain).ensure(&settings) {
+                    eprintln!("freefall-tray: the brain: {e}");
+                }
             });
-            let handle = AssistantHandle::spawn_notifying(id, cfg, url.as_str(), made, notify.clone());
-            Ok((handle, stream))
-        });
-        let assistants = crate::ui::Assistants::new(Mode::DryRun, lease, spawn).map_err(|message| Offline {
-            message,
-            opens_settings: false,
-        })?;
-        let brain = Arc::new(Mutex::new(brain));
-        Ok(Started {
-            assistants,
-            settings_changed: Box::new(move |settings: Settings| {
-                *lock(&consent) = settings.drive_consent;
-                let brain = brain.clone();
-                // Restarts the brain the app started when its model, a key or
-                // the pointer changed (a brain someone else started is left
-                // alone); the assistants reconnect by themselves.
-                thread::spawn(move || {
-                    if let Err(e) = lock(&brain).ensure(&settings) {
-                        eprintln!("freefall-tray: the brain: {e}");
-                    }
-                });
-            }),
-            apps: Box::new(move || apps(backends)),
-        })
+        }),
+        apps: Box::new(move || apps(backends)),
     })
 }
 

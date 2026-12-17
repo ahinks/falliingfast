@@ -127,8 +127,8 @@ pub mod qobject {
         #[qinvokable]
         unsafe fn activate(self: &Desktop, window: *mut QObject, token: &QString);
 
-        /// The tray icon's or the popover's mic: pressed and let go, like
-        /// the key.
+        /// The popover's mic button: pressed and let go. A hold listens as
+        /// the key's does; a tap does nothing (the popover is open).
         #[qinvokable]
         fn talk_pressed(self: Pin<&mut Desktop>);
         #[qinvokable]
@@ -150,6 +150,10 @@ pub struct DesktopRust {
     watching: bool,
     /// The activation token of the press being held, for a tap's window.
     token: String,
+    /// The next press comes from the popover's mic button, and the press
+    /// being held does.
+    from_mic: bool,
+    press_from_mic: bool,
 }
 
 impl Default for DesktopRust {
@@ -164,6 +168,8 @@ impl Default for DesktopRust {
             hotkeys_started: false,
             watching: false,
             token: String::new(),
+            from_mic: false,
+            press_from_mic: false,
         }
     }
 }
@@ -254,7 +260,11 @@ impl qobject::Desktop {
         unsafe { qobject::desktop_activate(window, token) }
     }
 
-    fn talk_pressed(self: Pin<&mut Self>) {
+    fn talk_pressed(mut self: Pin<&mut Self>) {
+        if self.talk.down() {
+            return;
+        }
+        self.as_mut().rust_mut().from_mic = true;
         self.on_key(Key::TalkDown { activation_token: None });
     }
 
@@ -269,6 +279,9 @@ impl qobject::Desktop {
                 let Some(press) = self.as_mut().rust_mut().talk.press(now) else {
                     return;
                 };
+                // The key, unless the mic button just said otherwise.
+                let from_mic = std::mem::take(&mut self.as_mut().rust_mut().from_mic);
+                self.as_mut().rust_mut().press_from_mic = from_mic;
                 // The token is for the window a tap opens: kept until the release.
                 self.as_mut().rust_mut().token = activation_token.unwrap_or_default();
                 let qt = self.qt_thread();
@@ -299,6 +312,9 @@ impl qobject::Desktop {
             self.as_mut().listening_changed();
         }
         match talk {
+            // A tap on the popover's own mic button is no toggle: only a
+            // hold means something there.
+            Some(Talk::Toggle) if self.press_from_mic => {}
             Some(Talk::Toggle) => {
                 let token = QString::from(std::mem::take(&mut self.as_mut().rust_mut().token).as_str());
                 self.talk_tapped(token);

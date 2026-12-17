@@ -34,9 +34,16 @@ allow = [
 ]
 # zlib License, permissive (OSI, FSF free), for foldhash only (through cxx in the tray app).
 # BSD-3-Clause, permissive (OSI, FSF free), for subtle only (through keyring's Secret Service client in the tray app).
+# Build time only, for the tray app's Wayland capture (freefall-linux's pipewire
+# feature reads PipeWire's C headers with bindgen; nothing of them is in the
+# binary): bindgen BSD-3-Clause, libloading ISC, target-lexicon Apache-2.0
+# with the LLVM exception, all permissive (OSI, FSF free).
 exceptions = [
   { crate = "foldhash", allow = ["Zlib"] },
   { crate = "subtle", allow = ["BSD-3-Clause"] },
+  { crate = "bindgen", allow = ["BSD-3-Clause"] },
+  { crate = "libloading", allow = ["ISC"] },
+  { crate = "target-lexicon", allow = ["Apache-2.0 WITH LLVM-exception"] },
 ]
 # r-efi is offered as MIT OR Apache-2.0 OR LGPL-2.1-or-later; we take MIT or Apache-2.0.
 

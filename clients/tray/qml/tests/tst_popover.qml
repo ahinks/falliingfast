@@ -43,6 +43,24 @@ Item {
         signalName: "pillAnswered"
     }
 
+    SignalSpy {
+        id: pillApproved
+        target: popover
+        signalName: "pillApproved"
+    }
+
+    SignalSpy {
+        id: pillCancelled
+        target: popover
+        signalName: "pillCancelled"
+    }
+
+    SignalSpy {
+        id: dismissed
+        target: popover
+        signalName: "dismissed"
+    }
+
     function card(aid, status, queued) {
         return {
             aid: aid,
@@ -75,6 +93,9 @@ Item {
             popover.drops = [];
             popover.pills = [];
             pillAnswered.clear();
+            pillApproved.clear();
+            pillCancelled.clear();
+            dismissed.clear();
             findChild(popover, "field").text = "";
             // Cards removed above go at the next turn of the event loop.
             wait(0);
@@ -215,6 +236,37 @@ Item {
             popover.listening = true;
             compare(findChild(popover, "placeholder").text, "Listening");
             compare(findChild(popover, "mic").Accessible.name, "Listening");
+        }
+
+        function test_the_keyboard_answers_the_oldest_pill() {
+            const asking = (aid, id) => ({
+                    aid: aid,
+                    number: aid + 1,
+                    numbered: true,
+                    confirm_id: id,
+                    summary: "Delete 12 files",
+                    countdown_s: 30
+                });
+            const field = findChild(popover, "field");
+            field.forceActiveFocus();
+            field.text = "open files";
+            keyClick(Qt.Key_Escape);
+            compare(dismissed.count, 1, "nothing asks: Esc closes");
+            compare(pillCancelled.count, 0);
+
+            popover.pills = [asking(2, "c2"), asking(1, "c1")];
+            compare(popover.askingAid, 1);
+            keyClick(Qt.Key_Return, Qt.ControlModifier);
+            compare(pillApproved.count, 1, "Ctrl+Enter approves");
+            compare(pillApproved.signalArguments[0][0], 1, "the oldest");
+            compare(submitted.count, 0, "and sends nothing");
+            compare(field.text, "open files");
+            keyClick(Qt.Key_Escape);
+            compare(pillCancelled.count, 1, "Esc cancels");
+            compare(pillCancelled.signalArguments[0][0], 1);
+            compare(dismissed.count, 1);
+            keyClick(Qt.Key_Return);
+            compare(submitted.count, 1, "Enter alone still sends");
         }
     }
 }

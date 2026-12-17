@@ -48,6 +48,15 @@ Item {
     signal talkReleased
     // A pill shown here was answered; running out answers No.
     signal pillAnswered(int aid, string confirmId, bool approved)
+    // The keyboard answered the oldest pill, wherever it shows: Ctrl+Enter
+    // approves, Esc cancels.
+    signal pillApproved(int aid)
+    signal pillCancelled(int aid)
+    // Esc with nothing asking: close the popover.
+    signal dismissed
+
+    // The oldest assistant whose pill waits for an answer, or -1.
+    readonly property int askingAid: (pills || []).length > 0 ? Math.min(...pills.map(p => p.aid)) : -1
 
     readonly property var captions: ({
             "dry-run": "Plans every click and key. Posts nothing.",
@@ -114,6 +123,18 @@ Item {
 
     ListModel {
         id: cardModel
+    }
+
+    // Before the field sees the key: Ctrl+Enter must approve, not send.
+    Shortcut {
+        sequences: ["Ctrl+Return", "Ctrl+Enter"]
+        enabled: popover.askingAid >= 0
+        onActivated: popover.pillApproved(popover.askingAid)
+    }
+
+    Shortcut {
+        sequence: "Escape"
+        onActivated: popover.askingAid >= 0 ? popover.pillCancelled(popover.askingAid) : popover.dismissed()
     }
 
     ListModel {

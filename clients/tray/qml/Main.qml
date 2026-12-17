@@ -25,11 +25,6 @@ Window {
     // Some assistant is acting: Esc twice is watched, and the popover hides
     // (when the companion floats).
     readonly property bool acting: overlayView.acting || false
-    // The oldest assistant whose pill waits for an answer, or -1.
-    readonly property int askingAid: {
-        const pills = overlayView.pills || [];
-        return pills.length > 0 ? Math.min(...pills.map(p => p.aid)) : -1;
-    }
 
     // A toggle (tray icon, a tap of the push to talk key). The tray click
     // that first took the focus from an open popover closes it, so it does
@@ -65,6 +60,7 @@ Window {
     AssistantsModel {
         id: backend
         onSettingsNeeded: popoverWindow.open("")
+        onAppsListed: json => targetMenu.offer(json)
     }
 
     OverlayHost {
@@ -151,7 +147,7 @@ Window {
         onModePicked: mode => backend.setMode(mode)
         onDriveLockedPicked: backend.driveLocked()
         onPrivateToggled: on => backend.setPrivate(on)
-        onChooseTarget: targetMenu.offer()
+        onChooseTarget: backend.listApps()
         onStopRequested: aid => backend.stop(aid)
         onCloseRequested: aid => backend.close(aid)
         onCardHovered: (aid, hovered) => backend.hover(aid, hovered)
@@ -165,6 +161,9 @@ Window {
         onTalkPressed: desktop.talkPressed()
         onTalkReleased: desktop.talkReleased()
         onPillAnswered: (aid, confirmId, approved) => backend.answer(aid, confirmId, approved)
+        onPillApproved: aid => backend.approve(aid)
+        onPillCancelled: aid => backend.cancel(aid)
+        onDismissed: popoverWindow.hide()
 
         // Clicks on the glass stay on the glass.
         MouseArea {
@@ -173,27 +172,14 @@ Window {
         }
     }
 
-    // The keyboard's answer to the oldest pill: Ctrl+Enter approves, Esc
-    // cancels (Esc closes the popover when nothing asks).
-    Shortcut {
-        sequences: ["Ctrl+Return", "Ctrl+Enter"]
-        enabled: popoverWindow.askingAid >= 0
-        onActivated: backend.approve(popoverWindow.askingAid)
-    }
-
-    Shortcut {
-        sequence: "Escape"
-        onActivated: popoverWindow.askingAid >= 0 ? backend.cancel(popoverWindow.askingAid) : popoverWindow.hide()
-    }
-
     // The apps to pick from (Background, Private), listed when asked.
     Platform.Menu {
         id: targetMenu
         property var apps: []
 
-        function offer() {
-            apps = JSON.parse(backend.apps() || "[]");
-            open();
+        function offer(json: string) {
+            apps = JSON.parse(json || "[]");
+            open(popover);
         }
 
         Instantiator {
