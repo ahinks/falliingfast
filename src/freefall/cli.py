@@ -571,8 +571,11 @@ def cmd_pointer_time(args) -> int:
             ms = asyncio.run(time_point(spec, cfg))
         else:
             from .point import pointer_url
-            from .point.dexter import time_step
 
+            try:
+                from .point.dexter import time_step
+            except ImportError:
+                return fail("timing a Dexter server is not available in this build yet")
             ms = asyncio.run(time_step(pointer_url(spec, cfg), cfg.api_key("dexter")))
     except Exception as exc:
         return fail(str(exc) or type(exc).__name__)

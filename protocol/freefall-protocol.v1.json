@@ -436,7 +436,7 @@
       ]
     },
     "TaskUsage": {
-      "description": "What one task has used so far, cumulative. Model use for this task from the kinds listed in scope; calls of other kinds are not included. Only numbers the provider reported are present: tokens and cost_usd are omitted when unknown (never estimated, no price tables). partial: true when a counted call did not report its tokens, so the sums are a lower bound. instant: the task ran without a model. pointer: the pointer lane that ran, when one did.",
+      "description": "What one task has used so far, cumulative. Model use for this task from the kinds listed in scope; calls of other kinds are not included. Only numbers the provider reported are present: tokens and cost_usd are omitted when unknown (never estimated, no price tables). partial: true when a counted call did not report its tokens, so the token sums are a lower bound. cost_usd sums only the calls that reported a cost (a local model reports none). instant: the task ran without a model. pointer: the pointer lane that ran, when one did.",
       "type": "object", "required": ["model_calls", "elapsed_ms", "instant", "scope"], "additionalProperties": false,
       "properties": {
         "model_calls": {"type": "integer", "minimum": 0},

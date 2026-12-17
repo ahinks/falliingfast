@@ -417,6 +417,9 @@ pub struct TaskUsage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pointer: Option<String>,
     /// Which kinds of model call the numbers include ("planner", ...).
+    /// Defaults to empty when an older brain leaves it out, so an update
+    /// still parses (an empty scope means: unknown, show no totals).
+    #[serde(default)]
     pub scope: Vec<String>,
     /// True when a counted call did not report its tokens (sums are a lower bound).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

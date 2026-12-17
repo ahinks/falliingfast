@@ -129,6 +129,8 @@ def test_vlm_point_server_error_is_an_error_without_secrets(monkeypatch):
     monkeypatch.setattr(_http, "client", lambda base_url="": client)
     result, lines = asyncio.run(run(pointer()))
     assert lines == [] and result.status == "error" and "500" in result.detail
+    assert result.model_calls == 1  # the request was sent, so it counts
+    assert result.input_tokens is None and result.output_tokens is None
 
 
 def test_vlm_point_a_denied_line_stops(endpoint):
@@ -230,3 +232,19 @@ def test_vlm_call_usage_is_counted_when_reported_and_left_unknown_when_not(endpo
     other = TaskUsage()
     other.add_pointer_result(type("R", (), {})())  # a Dexter result reports no model call
     assert other.model_calls == 0 and not other.pointer_counted
+
+
+def test_pointer_time_dexter_without_timing_support_says_so(monkeypatch, capsys):
+    import builtins
+
+    real_import = builtins.__import__
+
+    def no_time_step(name, globals=None, locals=None, fromlist=(), level=0):
+        if name.endswith("point.dexter") and fromlist and "time_step" in fromlist:
+            raise ImportError("cannot import name 'time_step'")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", no_time_step)
+    assert main(["pointer-time", "--url", "ws://127.0.0.1:8770/ws"]) == 1
+    err = capsys.readouterr().err
+    assert "not available in this build" in err and "cannot import" not in err

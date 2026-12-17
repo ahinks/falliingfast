@@ -152,9 +152,10 @@ class VlmPointer:
         try:
             text, usage = await self.ask(frame, instruction)
         except ProviderError as exc:
-            return PointResult("error", str(exc)[:300])
+            # The request was sent: it counts as a model call (tokens unknown).
+            return PointResult("error", str(exc)[:300], model_calls=1)
         except Exception as exc:
-            return PointResult("error", f"vision model request: {type(exc).__name__}")
+            return PointResult("error", f"vision model request: {type(exc).__name__}", model_calls=1)
         ms = (time.perf_counter() - t0) * 1000
         result = PointResult("error", steps=1, step_ms=[ms], inference_ms=[ms], setup_ms=0.0, model_calls=1)
         result.input_tokens = _number(usage.get("prompt_tokens"))

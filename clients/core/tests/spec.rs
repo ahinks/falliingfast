@@ -256,3 +256,14 @@ fn task_update_without_usage_still_parses() {
     assert_eq!(t.usage, None);
     assert!(serde_json::to_value(&t).unwrap().get("usage").is_none());
 }
+
+#[test]
+fn usage_from_an_older_brain_without_scope_still_parses() {
+    let env = json!({"type": "task.updated", "id": "e", "session": "s", "ts": 1.0, "data": {
+        "task_id": 3, "state": "done", "title": "t",
+        "usage": {"model_calls": 1, "elapsed_ms": 5, "instant": false}}});
+    let Ok(BrainEvent::TaskUpdated(t)) = BrainEvent::parse(&env.to_string()) else {
+        panic!("not a task update")
+    };
+    assert!(t.usage.expect("usage").scope.is_empty());
+}
