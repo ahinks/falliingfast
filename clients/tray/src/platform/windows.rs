@@ -11,8 +11,9 @@ use freefall_client_core::privacy::{ProcessProbe, TargetBinding};
 use freefall_windows::hotkey::HotkeyEvent;
 use freefall_windows::win::{glass, hotkey, tray};
 
-use super::{App, Key, OnKey};
+use super::{App, ByMode, Key, OnKey};
 use crate::desktop::qobject;
+use crate::platform_flags;
 
 pub struct Hotkeys(hotkey::Hotkeys);
 
@@ -87,10 +88,14 @@ pub fn process_probe() -> Box<dyn ProcessProbe> {
     tray::process_probe()
 }
 
-/// Drive is never granted while it is locked (the mode switch refuses it),
-/// so the one backend serves Background's messages and patterns.
+/// Background's window messages and patterns always; SendInput for Drive
+/// only while Drive is unlocked on Windows.
 pub fn input() -> Box<dyn Input + Send> {
-    tray::input()
+    let drive = platform_flags::drive_enabled_here().then(tray::input);
+    Box::new(ByMode {
+        drive,
+        other: tray::input(),
+    })
 }
 
 pub fn apps() -> Result<Vec<App>, String> {

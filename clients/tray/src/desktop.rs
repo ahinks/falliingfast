@@ -10,7 +10,9 @@ use std::time::Instant;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QRectF, QString};
 
-use crate::platform::{self, COMPANION_INSIDE_NOTE, HotkeyGuard, Key, OnKey, PushToTalk, TAP, Talk};
+use crate::platform::{
+    self, COMPANION_INSIDE_NOTE, HotkeyGuard, KEYS_UNAVAILABLE, Key, OnKey, PushToTalk, TAP, Talk, Tap,
+};
 
 #[cxx_qt::bridge]
 pub mod qobject {
@@ -67,7 +69,17 @@ pub mod qobject {
         #[qml_element]
         #[qproperty(bool, reduce_motion, READ, NOTIFY)]
         #[qproperty(bool, listening, READ, NOTIFY)]
+        /// A confirm pill floats on screen (QML sets it): a tap then hands
+        /// it the keyboard instead of toggling the popover.
+        #[qproperty(bool, pill_floating, READ, WRITE, NOTIFY)]
+        /// Why the global keys could not be bound, in plain words, or "".
+        #[qproperty(QString, keys_problem, READ, NOTIFY)]
         type Desktop = super::DesktopRust;
+
+        /// Push to talk was tapped while a pill floats: the lowest-numbered
+        /// pill takes the keyboard. `token` as for `talk_tapped`.
+        #[qsignal]
+        fn pill_focus_requested(self: Pin<&mut Desktop>, token: QString);
 
         /// Push to talk was tapped: open or close the popover. `token` is
         /// the compositor's activation token, or "".
@@ -142,6 +154,8 @@ pub mod qobject {
 pub struct DesktopRust {
     reduce_motion: bool,
     listening: bool,
+    pill_floating: bool,
+    keys_problem: QString,
     talk: PushToTalk,
     clock: Instant,
     focus_hidden_at: Option<Instant>,
@@ -161,6 +175,8 @@ impl Default for DesktopRust {
         DesktopRust {
             reduce_motion: false,
             listening: false,
+            pill_floating: false,
+            keys_problem: QString::default(),
             talk: PushToTalk::default(),
             clock: Instant::now(),
             focus_hidden_at: None,
@@ -223,7 +239,13 @@ impl qobject::Desktop {
                         desktop.apply_watch(on);
                     });
                 }
-                Err(e) => eprintln!("freefall-tray: no global keys: {e}"),
+                Err(e) => {
+                    eprintln!("freefall-tray: no global keys: {e}");
+                    let _ = ready.queue(|mut desktop| {
+                        desktop.as_mut().rust_mut().keys_problem = QString::from(KEYS_UNAVAILABLE);
+                        desktop.as_mut().keys_problem_changed();
+                    });
+                }
             }
         });
     }
@@ -317,7 +339,10 @@ impl qobject::Desktop {
             Some(Talk::Toggle) if self.press_from_mic => {}
             Some(Talk::Toggle) => {
                 let token = QString::from(std::mem::take(&mut self.as_mut().rust_mut().token).as_str());
-                self.talk_tapped(token);
+                match platform::tap_action(self.pill_floating) {
+                    Tap::FocusPill => self.pill_focus_requested(token),
+                    Tap::TogglePopover => self.talk_tapped(token),
+                }
             }
             Some(Talk::Listen) => self.talk_started(),
             Some(Talk::EndListening) => self.talk_ended(),

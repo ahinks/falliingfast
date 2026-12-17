@@ -69,7 +69,13 @@ Window {
 
     Desktop {
         id: desktop
+        // A tap then hands the keyboard to the lowest-numbered pill.
+        pillFloating: overlay.pillShowing
         onTalkTapped: token => popoverWindow.toggle(token)
+        onPillFocusRequested: token => {
+            if (!overlay.focusLowestPill(token))
+                popoverWindow.toggle(token);
+        }
         // Listening shows in the popover (Task 13 sends the voice).
         onTalkStarted: if (!popoverWindow.visible)
             popoverWindow.open("")
@@ -94,6 +100,7 @@ Window {
         onAnswered: (aid, confirmId, approved) => backend.answer(aid, confirmId, approved)
         onWindowCreated: (window, kind) => host.prepare(window, kind)
         onPillPlaced: (window, x, y) => host.place(window, x, y)
+        onPillFocusRequested: (window, token) => host.focus(window, token)
         onScreensJsonChanged: backend.setScreens(screensJson, Qt.platform.pluginName)
     }
 
@@ -137,6 +144,7 @@ Window {
         headline: backend.headline
         headlineTone: backend.headlineTone
         listening: desktop.listening
+        keysProblem: desktop.keysProblem
         companionInside: !overlay.available
         companionNote: desktop.companionNote()
         drops: popoverWindow.overlayView.drops || []

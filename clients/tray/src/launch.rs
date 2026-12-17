@@ -6,9 +6,12 @@
 //!
 //! The backends are made once per kind and shared: one capture stream for
 //! the full screen and one per bound app (`capture::Captures`), each on a
-//! thread of its own; one OS input behind the input lease. Accessibility and
+//! thread of its own and opened only when a task first needs it (Wayland's
+//! screen sharing dialog never shows at start; a session starts with Qt's
+//! screens); one OS input behind the input lease. Accessibility and
 //! the process probe are each session's own, made on its thread.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
@@ -22,7 +25,7 @@ use freefall_client_core::safety::ConfirmPolicy;
 
 use crate::assistant::{AssistantHandle, Notify, leased_backends};
 use crate::brain::BrainSupervisor;
-use crate::capture::{self, Captures, OpenSource};
+use crate::capture::{self, Captures, KnownDisplays, OpenSource};
 use crate::lease::{Lease, shared_input};
 use crate::platform::{self, App, NoInput};
 use crate::secrets::Secrets;
@@ -67,10 +70,21 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// How many fake captures opened, process-wide (tests: connecting opens
+/// none, a task opens one).
+static FAKE_OPENS: AtomicUsize = AtomicUsize::new(0);
+
+pub fn fake_capture_opens() -> usize {
+    FAKE_OPENS.load(Ordering::SeqCst)
+}
+
 fn open_source(backends: Backends, app: Option<TargetBinding>) -> OpenSource {
     match backends {
         Backends::Real => Box::new(move || platform::open_capture(app)),
-        Backends::Fake => Box::new(|| Ok(Box::new(FakeCapture::new()) as Box<dyn Capture>)),
+        Backends::Fake => Box::new(|| {
+            FAKE_OPENS.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(FakeCapture::new()) as Box<dyn Capture>)
+        }),
     }
 }
 
@@ -130,8 +144,11 @@ fn start(
         Backends::Real => platform::input(),
         Backends::Fake => Box::new(NoInput),
     });
+    // Qt's screens until a task opens a capture (the model fills them in).
+    let displays = KnownDisplays::default();
+    let known = displays.clone();
     let mut captures = Captures::new(Box::new(move |app| {
-        Ok(capture::on_own_thread(open_source(backends, app)))
+        Ok(capture::on_own_thread(open_source(backends, app), known.clone()))
     }));
     let consent = Arc::new(Mutex::new(settings.drive_consent));
     let (spawn_lease, spawn_consent) = (lease.clone(), consent.clone());
@@ -165,6 +182,7 @@ fn start(
             });
         }),
         apps: Box::new(move || apps(backends)),
+        displays,
     })
 }
 

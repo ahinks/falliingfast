@@ -26,7 +26,7 @@ use freefall_client_core::protocol::{ConfirmRequest, DisplayInfo, Mode, Target a
 use serde::Serialize;
 
 use crate::assistant::{AssistantEvent, AssistantHandle, Notify, Outcome, on_event, stop_everything};
-use crate::capture::SharedCapture;
+use crate::capture::{KnownDisplays, SharedCapture};
 use crate::coordinator::{AssistantId, AssistantState, Coordinator, ModeChange, Route};
 use crate::lease::{Lease, LeaseDecision};
 use crate::overlay::{self, Mark, QtScreen};
@@ -477,12 +477,12 @@ impl Assistants {
         self.settle();
     }
 
-    /// The last refusal, until the next request.
     /// Show `why` where refusals show (until the next request).
     pub fn refuse(&mut self, why: &str) {
         self.refusal = Some(why.into());
     }
 
+    /// The last refusal, until the next request.
     pub fn refusal(&self) -> Option<&str> {
         self.refusal.as_deref()
     }
@@ -880,6 +880,9 @@ pub struct Started {
     pub assistants: Assistants,
     pub settings_changed: SettingsChanged,
     pub apps: Apps,
+    /// Qt's screens for a session's start, before its capture opens; the
+    /// model keeps them up to date.
+    pub displays: KnownDisplays,
 }
 
 /// Why the assistants did not start, in plain words, and whether Settings
@@ -1048,6 +1051,8 @@ pub struct AssistantsModelRust {
     /// From the start: applies changed Settings, lists apps.
     settings_changed: Option<SettingsChanged>,
     apps: Option<Arc<Mutex<Apps>>>,
+    /// Qt's screens for sessions whose capture has not opened yet.
+    displays: Option<KnownDisplays>,
     /// The Settings last read.
     settings: Settings,
     /// Kept for the assistants when they start.
@@ -1081,6 +1086,7 @@ impl Default for AssistantsModelRust {
             ui: None,
             settings_changed: None,
             apps: None,
+            displays: None,
             settings,
             screens: Vec::new(),
             primary: 0,
@@ -1139,9 +1145,12 @@ impl qobject::AssistantsModel {
                         mut assistants,
                         settings_changed,
                         apps,
+                        displays,
                     }) => {
                         assistants.set_screens(model.screens.clone(), model.primary);
+                        *displays.lock().unwrap_or_else(PoisonError::into_inner) = model.screens.clone();
                         let mut rust = model.as_mut().rust_mut();
+                        rust.displays = Some(displays);
                         rust.ui = Some(assistants);
                         rust.settings_changed = Some(settings_changed);
                         rust.apps = Some(Arc::new(Mutex::new(apps)));
@@ -1365,6 +1374,9 @@ impl qobject::AssistantsModel {
         let screens = overlay::screens(&qt, &platform.to_string());
         if let Some(ui) = self.as_mut().rust_mut().ui.as_mut() {
             ui.set_screens(screens.clone(), primary);
+        }
+        if let Some(known) = &self.displays {
+            *known.lock().unwrap_or_else(PoisonError::into_inner) = screens.clone();
         }
         let mut model = self.as_mut().rust_mut();
         model.screens = screens;

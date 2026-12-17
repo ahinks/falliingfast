@@ -23,4 +23,8 @@ bool overlayAccessibilityActive();
 // The primary screen's name ("" when there is none).
 QString overlayPrimaryScreen();
 
+// Lets a pill window take the keyboard and activates it (with the
+// compositor's activation token, or "").
+void overlayFocus(QObject* window, const QString& token);
+
 }

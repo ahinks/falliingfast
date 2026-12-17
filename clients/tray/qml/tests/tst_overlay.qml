@@ -193,5 +193,34 @@ Item {
             compare(answered.signalArguments[0][1], "k1");
             compare(answered.signalArguments[0][2], false);
         }
+
+        function test_a_tap_hands_the_keyboard_to_the_lowest_numbered_pill() {
+            overlay.view = {
+                drops: [],
+                pills: [],
+                ink: [],
+                acting: false
+            };
+            verify(!overlay.pillShowing);
+            verify(!overlay.focusLowestPill(""), "no pill: the tap opens the popover");
+            const asks = []
+            const record = (window, token) => asks.push([window, token]);
+            overlay.pillFocusRequested.connect(record);
+            overlay.view = {
+                drops: [],
+                pills: [root.pill(2, "k2"), root.pill(1, "k1")],
+                ink: [],
+                acting: false
+            };
+            const lowest = overlay.pillWindow("k1");
+            tryVerify(() => lowest.visible && overlay.pillWindow("k2").visible, 1000);
+            verify(overlay.pillShowing);
+            verify(overlay.focusLowestPill("tok"));
+            compare(asks.length, 1);
+            verify(asks[0][0] === lowest, "the lowest-numbered pill's window");
+            compare(asks[0][1], "tok");
+            verify(findChild(lowest.contentItem, "approve").focus, "Approve has the focus");
+            overlay.pillFocusRequested.disconnect(record);
+        }
     }
 }

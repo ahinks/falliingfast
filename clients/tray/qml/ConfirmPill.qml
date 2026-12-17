@@ -5,6 +5,10 @@
 // assistive technology is on, the pill waits for the answer instead of
 // counting down. The question is never cut short: it wraps to three lines,
 // and "Show all" opens the rest.
+//
+// The pill never takes the keyboard by itself. Given it (`takeKeys`, after
+// a tap of push to talk), Approve has the focus: Enter or Space presses the
+// focused button, Tab moves between Cancel and Approve, Esc cancels.
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Shapes
@@ -62,6 +66,13 @@ Glass {
     Accessible.role: Accessible.AlertMessage
     Accessible.name: (numbered ? "Assistant " + number + " asks: " : "Freefall asks: ") + summary
     Accessible.description: assistiveTech ? "Waiting for your answer. Approve or Cancel." : "Approve or Cancel. No answer in " + Math.ceil(seconds) + " seconds means Cancel."
+
+    // The keyboard is the pill's now: Approve has the focus.
+    function takeKeys() {
+        approveButton.forceActiveFocus(Qt.OtherFocusReason);
+    }
+
+    Keys.onEscapePressed: answer(false)
 
     function checkAssistiveTech() {
         const ask = assistiveCheck;
@@ -222,19 +233,27 @@ Glass {
             spacing: 12
 
             PillButton {
+                id: cancelButton
                 objectName: "cancel"
+                KeyNavigation.tab: approveButton
+                KeyNavigation.backtab: approveButton
                 label: "Cancel"
                 fill: pill.theme.button
                 rim: pill.theme.buttonRim
+                focusRim: pill.theme.focus
                 textColor: pill.theme.text
                 onActivated: pill.answer(false)
             }
 
             PillButton {
+                id: approveButton
                 objectName: "approve"
+                KeyNavigation.tab: cancelButton
+                KeyNavigation.backtab: cancelButton
                 label: "Approve"
                 fill: pill.theme.approve
                 rim: "transparent"
+                focusRim: pill.theme.focus
                 textColor: pill.theme.approveText
                 onActivated: pill.answer(true)
             }
@@ -247,17 +266,22 @@ Glass {
         property color fill
         property color rim
         property color textColor
+        property color focusRim: "transparent"
         signal activated
 
         implicitWidth: caption.implicitWidth + 28
         implicitHeight: 36
         radius: 18
         color: fill
-        border.color: rim
-        border.width: 1
+        border.color: activeFocus ? focusRim : rim
+        border.width: activeFocus ? 2 : 1
+        activeFocusOnTab: true
         Accessible.role: Accessible.Button
         Accessible.name: label
         Accessible.onPressAction: activated()
+        Keys.onReturnPressed: activated()
+        Keys.onEnterPressed: activated()
+        Keys.onSpacePressed: activated()
 
         Text {
             id: caption

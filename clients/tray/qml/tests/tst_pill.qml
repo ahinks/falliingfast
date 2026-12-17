@@ -196,6 +196,41 @@ Item {
             verify(top > summary.mapToItem(p, 0, 0).y + summary.height - 1, "under the words");
         }
 
+        function test_given_the_keyboard_enter_approves_tab_moves_and_esc_cancels() {
+            const p = pill(30, 30);
+            const approved = createTemporaryObject(spyComponent, root, {
+                target: p
+            });
+            verify(!findChild(p, "approve").activeFocus, "never takes the keyboard by itself");
+            p.takeKeys();
+            verify(findChild(p, "approve").activeFocus);
+            keyClick(Qt.Key_Return);
+            compare(approved.count, 1);
+            compare(approved.signalArguments[0][0], true, "Enter approves");
+
+            const q = pill(30, 30);
+            const moved = createTemporaryObject(spyComponent, root, {
+                target: q
+            });
+            q.takeKeys();
+            keyClick(Qt.Key_Tab);
+            verify(findChild(q, "cancel").activeFocus, "Tab moves to Cancel");
+            keyClick(Qt.Key_Tab);
+            verify(findChild(q, "approve").activeFocus, "and back");
+            keyClick(Qt.Key_Tab);
+            keyClick(Qt.Key_Return);
+            compare(moved.signalArguments[0][0], false, "Enter on Cancel cancels");
+
+            const r = pill(30, 30);
+            const cancelled = createTemporaryObject(spyComponent, root, {
+                target: r
+            });
+            r.takeKeys();
+            keyClick(Qt.Key_Escape);
+            compare(cancelled.count, 1);
+            compare(cancelled.signalArguments[0][0], false, "Esc cancels");
+        }
+
         function test_screen_readers_hear_the_question() {
             const p = pill(10, 8);
             compare(p.Accessible.role, Accessible.AlertMessage);

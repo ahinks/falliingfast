@@ -25,6 +25,8 @@ Item {
     property string headlineTone: "idle"
     // Push to talk is listening.
     property bool listening: false
+    // The global keys could not be bound: said under the header, or "".
+    property string keysProblem: ""
     // Without a floating companion (Wayland without the layer shell), the
     // drops' words and the confirm pills show here, under this note. Drops
     // and pills as in ui.rs OverlayView.
@@ -48,15 +50,15 @@ Item {
     signal talkReleased
     // A pill shown here was answered; running out answers No.
     signal pillAnswered(int aid, string confirmId, bool approved)
-    // The keyboard answered the oldest pill, wherever it shows: Ctrl+Enter
+    // The keyboard answered the lowest-numbered pill, wherever it shows: Ctrl+Enter
     // approves, Esc cancels.
     signal pillApproved(int aid)
     signal pillCancelled(int aid)
     // Esc with nothing asking: close the popover.
     signal dismissed
 
-    // The oldest assistant whose pill waits for an answer, or -1.
-    readonly property int askingAid: (pills || []).length > 0 ? Math.min(...pills.map(p => p.aid)) : -1
+    // The lowest-numbered assistant whose pill waits for an answer, or -1.
+    readonly property int lowestAskingAid: (pills || []).length > 0 ? Math.min(...pills.map(p => p.aid)) : -1
 
     readonly property var captions: ({
             "dry-run": "Plans every click and key. Posts nothing.",
@@ -128,13 +130,13 @@ Item {
     // Before the field sees the key: Ctrl+Enter must approve, not send.
     Shortcut {
         sequences: ["Ctrl+Return", "Ctrl+Enter"]
-        enabled: popover.askingAid >= 0
-        onActivated: popover.pillApproved(popover.askingAid)
+        enabled: popover.lowestAskingAid >= 0
+        onActivated: popover.pillApproved(popover.lowestAskingAid)
     }
 
     Shortcut {
         sequence: "Escape"
-        onActivated: popover.askingAid >= 0 ? popover.pillCancelled(popover.askingAid) : popover.dismissed()
+        onActivated: popover.lowestAskingAid >= 0 ? popover.pillCancelled(popover.lowestAskingAid) : popover.dismissed()
     }
 
     ListModel {
@@ -246,6 +248,17 @@ Item {
                         onTapped: popover.settingsRequested()
                     }
                 }
+            }
+
+            Text {
+                objectName: "keysProblem"
+                Layout.fillWidth: true
+                Layout.topMargin: -6
+                visible: popover.keysProblem !== ""
+                text: popover.keysProblem
+                color: popover.theme.textSecondary
+                font.pixelSize: 12
+                wrapMode: Text.WordWrap
             }
 
             // The task field.

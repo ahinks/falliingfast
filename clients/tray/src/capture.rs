@@ -191,20 +191,37 @@ enum Ask {
     Grab(u32, CapturePlan, Sender<Result<Frame, String>>),
 }
 
+/// The desktop's displays as the app already knows them (Qt's screens), so a
+/// session can start before its capture has opened.
+pub type KnownDisplays = Arc<Mutex<Vec<DisplayInfo>>>;
+
 /// A capture source that lives on a thread of its own: the platform's
 /// sources may hold objects that must stay on the thread that made them
 /// (COM on Windows), and opening one may wait for the user (the screen
-/// sharing portal on Wayland). It opens on that thread at once; whoever asks
-/// meanwhile waits for it, and a source that failed to open answers every
-/// grab with its error. The thread sleeps between asks and ends with the
-/// last handle.
-pub fn on_own_thread(open: OpenSource) -> Box<dyn Capture + Send> {
+/// sharing portal on Wayland). It opens on that thread only when a task
+/// first needs it (a grab, the windows, a display's bounds); until then a
+/// session's start gets the `known` displays, so connecting an assistant
+/// never opens it. Whoever asks while it opens waits; a source that failed
+/// to open answers every grab with its error. The thread sleeps between
+/// asks and ends with the last handle.
+pub fn on_own_thread(open: OpenSource, known: KnownDisplays) -> Box<dyn Capture + Send> {
     let (tx, rx) = channel::<Ask>();
     let serve = move || {
-        let mut source = open();
+        let mut open = Some(open);
+        let mut source: Option<Result<Box<dyn Capture>, String>> = None;
         for ask in rx {
+            if let Ask::Displays(reply) = &ask
+                && source.is_none()
+            {
+                let _ = reply.send(known.lock().unwrap_or_else(PoisonError::into_inner).clone());
+                continue;
+            }
+            let source = source.get_or_insert_with(|| match open.take() {
+                Some(open) => open(),
+                None => Err("the capture could not open".into()),
+            });
             // A closed reply channel is an asker that gave up: nothing to do.
-            match (&mut source, ask) {
+            match (source, ask) {
                 (Ok(s), Ask::Displays(reply)) => drop(reply.send(s.displays())),
                 (Ok(s), Ask::Bounds(display, reply)) => drop(reply.send(s.display_bounds(display))),
                 (Ok(s), Ask::Windows(reply)) => drop(reply.send(s.windows())),
@@ -465,27 +482,55 @@ mod tests {
         }
     }
 
+    fn known() -> KnownDisplays {
+        Arc::new(Mutex::new(vec![DisplayInfo {
+            id: 1,
+            width_pt: 1920.0,
+            height_pt: 1080.0,
+            scale: 1.0,
+            origin: [0.0, 0.0],
+        }]))
+    }
+
     #[test]
     fn a_source_on_its_own_thread_stays_there_and_a_failed_open_answers_every_grab() {
         let open: OpenSource =
             Box::new(|| Ok(Box::new(Pinned(std::rc::Rc::new(thread::current().id()))) as Box<dyn Capture>));
-        let mut source = on_own_thread(open);
+        let mut source = on_own_thread(open, known());
         let asked_from = thread::spawn(move || {
-            assert_eq!(source.displays().len(), 1);
             assert_eq!(source.display_bounds(1), Some([0.0, 0.0, 1280.0, 800.0]));
+            assert_eq!(source.displays()[0].width_pt, 1280.0, "the source's own, once open");
             source.grab(1, &plan(0.0))
         });
         assert_eq!(asked_from.join().expect("asker").map(|f| f.jpeg), Ok(vec![1]));
 
-        let mut broken = on_own_thread(Box::new(|| Err("the user said no".to_string())));
-        assert!(broken.displays().is_empty());
-        assert_eq!(
-            broken.grab(1, &plan(0.0)).map(|f| f.jpeg),
-            Err("the user said no".to_string())
-        );
-        assert_eq!(
-            broken.grab(1, &plan(0.0)).map(|f| f.jpeg),
-            Err("the user said no".to_string())
-        );
+        let mut broken = on_own_thread(Box::new(|| Err("the user said no".to_string())), known());
+        assert_eq!(broken.displays().len(), 1, "known until a task needs the capture");
+        assert!(broken.windows().is_empty());
+        assert!(broken.displays().is_empty(), "failed to open");
+        for _ in 0..2 {
+            assert_eq!(
+                broken.grab(1, &plan(0.0)).map(|f| f.jpeg),
+                Err("the user said no".to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn a_source_opens_only_when_a_task_needs_it() {
+        let opens = Arc::new(AtomicUsize::new(0));
+        let counted = opens.clone();
+        let open: OpenSource = Box::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(Pinned(std::rc::Rc::new(thread::current().id()))) as Box<dyn Capture>)
+        });
+        let mut source = on_own_thread(open, known());
+        // A session's start asks for the displays: the known ones, no open.
+        assert_eq!(source.displays()[0].width_pt, 1920.0);
+        assert_eq!(source.displays()[0].width_pt, 1920.0);
+        assert_eq!(opens.load(Ordering::SeqCst), 0, "connecting opens nothing");
+        assert!(source.grab(1, &plan(0.0)).is_ok());
+        assert!(source.grab(1, &plan(0.0)).is_ok());
+        assert_eq!(opens.load(Ordering::SeqCst), 1, "the first task opens it, once");
     }
 }

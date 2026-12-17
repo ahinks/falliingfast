@@ -10,15 +10,13 @@ use std::sync::mpsc::channel;
 use std::thread;
 
 use freefall_client_core::backend::{Accessibility, Capture, Input};
-use freefall_client_core::plan::PlannedEvent;
 use freefall_client_core::privacy::{ProcessProbe, TargetBinding};
-use freefall_client_core::protocol::Mode;
 use freefall_client_core::safety::{KillSwitch, UserEventKind};
 use freefall_linux::display::DisplayServer;
 use freefall_linux::monitor::{Shortcut, ShortcutEvent, Signal};
 use freefall_linux::{portal_dbus, tray, x11};
 
-use super::{App, Key, OnKey};
+use super::{App, ByMode, Key, OnKey};
 use crate::desktop::qobject;
 use crate::platform_flags;
 
@@ -172,38 +170,8 @@ pub fn input() -> Box<dyn Input + Send> {
     };
     Box::new(ByMode {
         drive,
-        elements: tray::elements_only(),
+        other: tray::elements_only(),
     })
-}
-
-/// Drive's backend for Drive, the elements-only one for the rest.
-struct ByMode {
-    drive: Option<Box<dyn Input + Send>>,
-    elements: Box<dyn Input + Send>,
-}
-
-impl Input for ByMode {
-    fn name(&self) -> &'static str {
-        self.drive.as_ref().map_or_else(|| self.elements.name(), |d| d.name())
-    }
-    fn post(
-        &mut self,
-        events: &[PlannedEvent],
-        mode: Mode,
-        target: Option<TargetBinding>,
-    ) -> Result<&'static str, String> {
-        match (mode, &mut self.drive) {
-            (Mode::Drive, Some(drive)) => drive.post(events, mode, target),
-            (Mode::Drive, None) => Err("bad_command: Drive is locked on this desktop".into()),
-            _ => self.elements.post(events, mode, target),
-        }
-    }
-    fn held(&self) -> Vec<String> {
-        self.drive.as_ref().map(|d| d.held()).unwrap_or_default()
-    }
-    fn release_all(&mut self) -> Result<Vec<String>, String> {
-        self.drive.as_mut().map_or(Ok(Vec::new()), |d| d.release_all())
-    }
 }
 
 pub fn apps() -> Result<Vec<App>, String> {
@@ -239,24 +207,5 @@ mod tests {
         assert_eq!(to_key(event(Shortcut::Talk, false, None)), Some(Key::TalkUp));
         assert_eq!(to_key(event(Shortcut::Stop, true, None)), Some(Key::Stop));
         assert_eq!(to_key(event(Shortcut::Stop, false, None)), None, "a stop is its press");
-    }
-
-    #[test]
-    fn drive_is_refused_while_locked_and_the_rest_acts_on_elements() {
-        let mut input = ByMode {
-            drive: None,
-            elements: tray::elements_only(),
-        };
-        let move_to = [PlannedEvent::MouseMove { x: 1.0, y: 1.0 }];
-        assert_eq!(
-            input.post(&move_to, Mode::Drive, None),
-            Err("bad_command: Drive is locked on this desktop".into())
-        );
-        assert!(
-            input.post(&move_to, Mode::Background, None).is_err(),
-            "never the pointer"
-        );
-        assert!(input.held().is_empty());
-        assert_eq!(input.release_all(), Ok(Vec::new()));
     }
 }

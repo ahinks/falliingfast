@@ -319,3 +319,17 @@ fn a_broken_keyring_is_not_reported_as_a_missing_key() {
         other => panic!("expected the keyring's message, got {other:?}"),
     }
 }
+
+#[test]
+fn a_running_brain_is_used_without_reading_the_keyring() {
+    let r = rig("reuse-no-keyring");
+    let listener = TcpListener::bind(("127.0.0.1", r.port)).unwrap();
+    let mut sup = BrainSupervisor::new(Secrets::failing())
+        .with_command(vec!["/nonexistent/brain".into()])
+        .with_port(r.port);
+    let url = sup
+        .ensure(&Settings::default())
+        .expect("someone else's brain needs no key of ours");
+    assert_eq!(url.as_str(), format!("ws://127.0.0.1:{}/v1/session", r.port));
+    drop(listener);
+}

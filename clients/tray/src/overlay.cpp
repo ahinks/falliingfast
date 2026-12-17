@@ -1,4 +1,5 @@
 #include "freefall-tray/src/overlay.h"
+#include "freefall-tray/src/desktop.h"
 
 #include <QtCore/QMargins>
 #include <QtGui/QAccessible>
@@ -153,6 +154,26 @@ void overlayPlace(QObject* object, int x, int y)
   Q_UNUSED(x);
   Q_UNUSED(y);
 #endif
+}
+
+// The pill never takes the keyboard when it appears; a tap of push to talk
+// hands it over: it may take focus now (Wayland: on demand), and is
+// activated with the compositor's token when there is one.
+void overlayFocus(QObject* object, const QString& token)
+{
+  auto* window = qobject_cast<QWindow*>(object);
+  if (!window) {
+    return;
+  }
+  window->setFlag(Qt::WindowDoesNotAcceptFocus, false);
+#ifdef FREEFALL_LAYER_SHELL
+  if (onWayland()) {
+    if (auto* layer = LayerShellQt::Window::get(window)) {
+      layer->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityOnDemand);
+    }
+  }
+#endif
+  desktopActivate(window, token);
 }
 
 }

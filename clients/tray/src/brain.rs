@@ -129,6 +129,11 @@ impl BrainSupervisor {
     /// a key or the pointer changed), one already listening (left alone), or
     /// a new one.
     pub fn ensure(&mut self, settings: &Settings) -> Result<BrainUrl, BrainError> {
+        // A brain someone else started is used as it is: its keys are its
+        // own, so the keyring is not even read (it may be locked or absent).
+        if self.own.is_none() && self.listening() {
+            return Ok(self.url());
+        }
         let provider = settings::provider(&settings.provider);
         let env = settings::brain_env(settings, &self.secrets).map_err(BrainError::DidNotStart)?;
         let serve = self.serve_args(settings);

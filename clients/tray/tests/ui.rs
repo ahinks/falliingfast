@@ -770,10 +770,26 @@ fn the_app_starts_its_assistants_on_a_running_brain_with_the_fake_backends() {
         }
     };
     until(&mut ui, "connected", &connected);
+    let deadline = Instant::now() + WAIT;
+    while brain.got("session.create").is_empty() {
+        assert!(Instant::now() < deadline, "no session.create");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        launch::fake_capture_opens(),
+        0,
+        "connecting opens no capture (no screen sharing dialog at start)"
+    );
+    let create = &brain.got("session.create")[0]["data"];
+    assert!(
+        create["displays"].as_array().is_some(),
+        "the session started all the same"
+    );
     // A drawing ends at the next frame: the fake capture, on its own
-    // thread, sent one.
+    // thread, opened for the task and sent one.
     ui.submit("draw here", begin.elapsed().as_secs_f64());
     until(&mut ui, "done", &|c| c[0].status == "Done");
+    assert_eq!(launch::fake_capture_opens(), 1, "the task opened it");
     assert!(!brain.got("media.frame.meta").is_empty(), "a frame went out");
     let create = &brain.got("session.create")[0]["data"];
     assert_eq!(create["client"], format!("freefall-tray/{}", env!("CARGO_PKG_VERSION")));

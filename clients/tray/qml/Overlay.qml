@@ -66,6 +66,31 @@ Item {
     signal windowCreated(Window window, int kind)
     // A pill's place on its screen (OverlayHost.place, for Wayland).
     signal pillPlaced(Window window, int x, int y)
+    // This pill window is to take the keyboard (OverlayHost.focus) with the
+    // compositor's activation token, or "".
+    signal pillFocusRequested(Window window, string token)
+
+    readonly property bool pillShowing: available && pillModel.count > 0
+
+    // A tap of push to talk while pills float: the lowest-numbered takes
+    // the keyboard. False when no pill shows.
+    function focusLowestPill(token: string): bool {
+        let at = -1;
+        let lowestAid = 0;
+        for (let i = 0; i < pillWindows.count; ++i) {
+            const w = pillWindows.objectAt(i) as PillWindow;
+            if (w && w.visible && (at < 0 || w.aid < lowestAid)) {
+                at = i;
+                lowestAid = w.aid;
+            }
+        }
+        if (at < 0)
+            return false;
+        const lowest = pillWindows.objectAt(at) as PillWindow;
+        pillFocusRequested(lowest, token);
+        lowest.takeKeys();
+        return true;
+    }
 
     function screenWindow(index: int): Window {
         return screenWindows.objectAt(index) as Window;
@@ -274,6 +299,10 @@ Item {
         // Shown only once Main has prepared and placed it.
         property bool prepared: false
         visible: prepared && overlay.available
+
+        function takeKeys() {
+            pill.takeKeys();
+        }
 
         onLocalXChanged: overlay.pillPlaced(pillWindow, localX, localY)
         onLocalYChanged: overlay.pillPlaced(pillWindow, localX, localY)

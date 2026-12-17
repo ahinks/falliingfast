@@ -206,6 +206,13 @@ pub mod qobject {
         #[namespace = "freefall"]
         #[cxx_name = "overlayPrimaryScreen"]
         fn overlay_primary_screen() -> QString;
+        /// See `OverlayHost::focus`.
+        ///
+        /// # Safety
+        /// `window` is a live QObject.
+        #[namespace = "freefall"]
+        #[cxx_name = "overlayFocus"]
+        unsafe fn overlay_focus(window: *mut QObject, token: &QString);
     }
 
     #[auto_cxx_name]
@@ -250,6 +257,15 @@ pub mod qobject {
         /// The primary screen's name, where drops without a place rest.
         #[qinvokable]
         fn primary_screen(self: &OverlayHost) -> QString;
+
+        /// A pill window takes the keyboard now (a tap of push to talk
+        /// while it shows): it may take focus and is activated, with the
+        /// compositor's activation token or "". It never does by itself.
+        ///
+        /// # Safety
+        /// `window` is null or a live QObject prepared as a pill.
+        #[qinvokable]
+        unsafe fn focus(self: &OverlayHost, window: *mut QObject, token: &QString);
     }
 }
 
@@ -284,6 +300,16 @@ impl qobject::OverlayHost {
 
     fn primary_screen(&self) -> qobject::QString {
         qobject::overlay_primary_screen()
+    }
+
+    /// # Safety
+    /// `window` is null or a live QObject.
+    unsafe fn focus(&self, window: *mut qobject::QObject, token: &qobject::QString) {
+        if !window.is_null() {
+            // SAFETY: the caller passes a live QObject; the C++ side checks
+            // that it is a window.
+            unsafe { qobject::overlay_focus(window, token) }
+        }
     }
 }
 

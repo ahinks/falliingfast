@@ -238,7 +238,7 @@ Item {
             compare(findChild(popover, "mic").Accessible.name, "Listening");
         }
 
-        function test_the_keyboard_answers_the_oldest_pill() {
+        function test_the_keyboard_answers_the_lowest_numbered_pill() {
             const asking = (aid, id) => ({
                     aid: aid,
                     number: aid + 1,
@@ -255,10 +255,10 @@ Item {
             compare(pillCancelled.count, 0);
 
             popover.pills = [asking(2, "c2"), asking(1, "c1")];
-            compare(popover.askingAid, 1);
+            compare(popover.lowestAskingAid, 1);
             keyClick(Qt.Key_Return, Qt.ControlModifier);
             compare(pillApproved.count, 1, "Ctrl+Enter approves");
-            compare(pillApproved.signalArguments[0][0], 1, "the oldest");
+            compare(pillApproved.signalArguments[0][0], 1, "the lowest-numbered");
             compare(submitted.count, 0, "and sends nothing");
             compare(field.text, "open files");
             keyClick(Qt.Key_Escape);
@@ -267,6 +267,15 @@ Item {
             compare(dismissed.count, 1);
             keyClick(Qt.Key_Return);
             compare(submitted.count, 1, "Enter alone still sends");
+        }
+
+        function test_unbound_global_keys_are_said_under_the_header() {
+            const note = findChild(popover, "keysProblem");
+            verify(!note.visible);
+            popover.keysProblem = "Ctrl+Space and Super+Esc are not available on this desktop.";
+            verify(note.visible);
+            compare(note.text, "Ctrl+Space and Super+Esc are not available on this desktop.");
+            popover.keysProblem = "";
         }
     }
 }

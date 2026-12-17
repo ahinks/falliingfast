@@ -58,11 +58,8 @@ fn main() -> ExitCode {
             platform::go_live();
             (false, None)
         }
-        Some(other) if other.starts_with("--") => {
-            eprintln!("freefall-tray: unknown argument {other} (--fake, --self-test, --version, --render)");
-            return ExitCode::FAILURE;
-        }
-        // No arguments, or Qt's own (such as -platform).
+        // No arguments, or Qt's own (such as -platform or --platform):
+        // QApplication takes those it knows.
         _ => {
             ui::install(launch::launch(Backends::Real));
             platform::go_live();

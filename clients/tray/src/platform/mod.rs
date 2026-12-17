@@ -81,6 +81,40 @@ impl Accessibility for NoAccessibility {
     }
 }
 
+/// Drive's input for Drive, only while Drive is unlocked on this desktop
+/// (`drive` is None otherwise, and Drive is refused); `other` for the rest.
+pub struct ByMode {
+    pub drive: Option<Box<dyn Input + Send>>,
+    pub other: Box<dyn Input + Send>,
+}
+
+impl Input for ByMode {
+    fn name(&self) -> &'static str {
+        self.drive.as_ref().map_or_else(|| self.other.name(), |d| d.name())
+    }
+    fn post(
+        &mut self,
+        events: &[PlannedEvent],
+        mode: Mode,
+        target: Option<TargetBinding>,
+    ) -> Result<&'static str, String> {
+        match (mode, &mut self.drive) {
+            (Mode::Drive, Some(drive)) => drive.post(events, mode, target),
+            (Mode::Drive, None) => Err(DRIVE_LOCKED.into()),
+            _ => self.other.post(events, mode, target),
+        }
+    }
+    fn held(&self) -> Vec<String> {
+        self.drive.as_ref().map(|d| d.held()).unwrap_or_default()
+    }
+    fn release_all(&mut self) -> Result<Vec<String>, String> {
+        self.drive.as_mut().map_or(Ok(Vec::new()), |d| d.release_all())
+    }
+}
+
+/// What a Drive post gets while Drive is locked here.
+pub const DRIVE_LOCKED: &str = "bad_command: Drive is locked on this desktop";
+
 /// Input that posts nothing (`--fake`, and systems without a backend).
 pub struct NoInput;
 
@@ -234,6 +268,29 @@ impl PushToTalk {
     }
 }
 
+// ------------------------------------------------------------------ what a tap does
+
+/// What a tap of push to talk does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tap {
+    /// Open or close the popover.
+    TogglePopover,
+    /// A confirm pill floats on screen: the lowest-numbered one takes the
+    /// keyboard (Enter approves, Esc cancels) instead. A pill never takes
+    /// it by itself.
+    FocusPill,
+}
+
+/// `pill_floating`: a confirm pill shows in its own window (not inside the
+/// popover, where the popover's keys answer it).
+pub fn tap_action(pill_floating: bool) -> Tap {
+    if pill_floating {
+        Tap::FocusPill
+    } else {
+        Tap::TogglePopover
+    }
+}
+
 // ------------------------------------------------------------------ the popover's toggle
 
 /// A click on the tray icon while the popover is open first takes the focus
@@ -267,6 +324,14 @@ pub fn kde_reduce_motion(kdeglobals: &str) -> bool {
 }
 
 // ------------------------------------------------------------------ the global keys
+
+/// Shown at the top of the popover when the global keys could not be bound
+/// (the details go to the log).
+pub const KEYS_UNAVAILABLE: &str = if cfg!(windows) {
+    "Ctrl+Space and Win+Esc are not available on this desktop."
+} else {
+    "Ctrl+Space and Super+Esc are not available on this desktop."
+};
 
 /// A global key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -415,6 +480,43 @@ mod tests {
         late.press(0.0);
         assert_eq!(late.release(0.5), None);
         assert_eq!(late.release(0.6), None, "a release without a press");
+    }
+
+    /// Posts and remembers what it got.
+    struct Posts(&'static str);
+
+    impl Input for Posts {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+        fn post(&mut self, _e: &[PlannedEvent], _m: Mode, _t: Option<TargetBinding>) -> Result<&'static str, String> {
+            Ok(self.0)
+        }
+    }
+
+    #[test]
+    fn drive_is_refused_while_locked_and_the_rest_goes_to_the_other_backend() {
+        let move_to = [PlannedEvent::MouseMove { x: 1.0, y: 1.0 }];
+        let mut locked = ByMode {
+            drive: None,
+            other: Box::new(Posts("elements")),
+        };
+        assert_eq!(locked.post(&move_to, Mode::Drive, None), Err(DRIVE_LOCKED.into()));
+        assert_eq!(locked.post(&move_to, Mode::Background, None), Ok("elements"));
+        assert!(locked.held().is_empty());
+        assert_eq!(locked.release_all(), Ok(Vec::new()));
+        let mut unlocked = ByMode {
+            drive: Some(Box::new(Posts("drive"))),
+            other: Box::new(Posts("elements")),
+        };
+        assert_eq!(unlocked.post(&move_to, Mode::Drive, None), Ok("drive"));
+        assert_eq!(unlocked.post(&move_to, Mode::Background, None), Ok("elements"));
+    }
+
+    #[test]
+    fn a_tap_with_a_pill_up_focuses_the_pill() {
+        assert_eq!(tap_action(true), Tap::FocusPill);
+        assert_eq!(tap_action(false), Tap::TogglePopover);
     }
 
     #[test]
