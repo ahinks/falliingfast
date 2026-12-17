@@ -86,6 +86,11 @@ impl SharedCapture {
         self.state().latest = None;
     }
 
+    /// A frame is kept for the handles asking in this tick.
+    pub fn holds_frame(&self) -> bool {
+        self.state().latest.is_some()
+    }
+
     /// One assistant's view of the stream, for its session's backends.
     pub fn handle(self: &Arc<Self>) -> Box<dyn Capture> {
         Box::new(Handle(Arc::clone(self)))

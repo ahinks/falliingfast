@@ -141,15 +141,23 @@ build-clients:
 # left out of $(CLIENTS) so the jobs above never need Qt. It finds Qt through
 # qmake6 (or qmake) on PATH, or the QMAKE variable (clients/tray/README.md).
 TRAY := clients/tray/Cargo.toml
-# qmllint from the same Qt, warnings are errors (override with QMLLINT=...).
-QMLLINT ?= $(shell $${QMAKE:-qmake6} -query QT_HOST_BINS 2>/dev/null || qmake -query QT_HOST_BINS 2>/dev/null)/qmllint
+# qmllint and the Qt Quick Test runner from the same Qt; lint warnings are
+# errors (override with QMLLINT=... and QMLTESTRUNNER=...).
+QT_HOST_BINS := $(shell $${QMAKE:-qmake6} -query QT_HOST_BINS 2>/dev/null || qmake -query QT_HOST_BINS 2>/dev/null)
+QMLLINT ?= $(QT_HOST_BINS)/qmllint
+QMLTESTRUNNER ?= $(QT_HOST_BINS)/qmltestrunner
 
 build-tray:
 	cargo build --locked --release --manifest-path $(TRAY)
 
 # The assistant tests use a real brain when FREEFALL_PYTHON is set (or .venv exists).
+# The build comes first: qmllint reads the app's own C++ types (ui.rs) from the
+# QML module it writes. The QML tests (qml/tests/tst_*.qml) and the contrast
+# check (tests/looks.rs) run offscreen.
 test-tray:
-	$(QMLLINT) --max-warnings 0 $(shell find clients/tray/qml -name '*.qml')
+	cargo build --locked --manifest-path $(TRAY)
+	$(QMLLINT) --max-warnings 0 -I "$${CARGO_TARGET_DIR:-clients/tray/target}/cxxqt/qml_modules" $(shell find clients/tray/qml -name '*.qml')
+	QT_QPA_PLATFORM=offscreen $(QMLTESTRUNNER) -input clients/tray/qml/tests
 	FREEFALL_PYTHON="$${FREEFALL_PYTHON:-$(shell test -x $(PY) && echo $(abspath $(PY)))}" cargo test --locked --manifest-path $(TRAY)
 
 clippy-tray:

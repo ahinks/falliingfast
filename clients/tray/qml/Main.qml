@@ -1,13 +1,17 @@
-// The tray icon and an empty glass popover. The Look tokens (Liquid Glass,
-// Smoked glass) and the popover's content replace this placeholder glass.
+// The tray icon and the glass popover. The assistants' side (ui.rs) holds
+// the state; this window only shows it and passes requests on.
 import QtQuick
 import Qt.labs.platform as Platform
+// The module's own C++ types (AssistantsModel); qmllint finds them in the
+// build's module folder (make test-tray).
+import org.freefall.tray
 
 Window {
-    id: popover
+    id: popoverWindow
     title: "Freefall"
-    width: 360
-    height: 480
+    // The glass plus the room its shadow takes around it.
+    width: popover.width + theme.shadowMargins[0] + theme.shadowMargins[2]
+    height: popover.implicitHeight + theme.shadowMargins[1] + theme.shadowMargins[3]
     visible: false
     color: "transparent"
     flags: Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
@@ -22,17 +26,64 @@ Window {
         }
     }
 
-    onActiveChanged: if (!active) hide()
+    onActiveChanged: if (!active)
+        hide()
 
-    Rectangle {
-        anchors.fill: parent
-        radius: 18
-        color: Qt.rgba(22 / 255, 23 / 255, 31 / 255, 0.58)
-        border.width: 1
-        border.color: Qt.rgba(1, 1, 1, 0.1)
-        Accessible.role: Accessible.Pane
-        Accessible.name: "Freefall"
+    AssistantsModel {
+        id: backend
     }
+
+    Theme {
+        id: theme
+        look: backend.look
+        systemDark: Application.styleHints.colorScheme === Qt.ColorScheme.Dark
+    }
+
+    // A click on the shadow, outside the glass, closes the popover.
+    MouseArea {
+        anchors.fill: parent
+        onClicked: popoverWindow.hide()
+    }
+
+    Popover {
+        id: popover
+        x: theme.shadowMargins[0]
+        y: theme.shadowMargins[1]
+        width: 360
+        height: implicitHeight
+        theme: theme
+        cards: JSON.parse(backend.cards || "[]")
+        mode: backend.mode
+        privateMode: backend.privateMode
+        targetName: backend.targetName
+        driveConsent: backend.driveConsent
+        drivePlatform: backend.drivePlatform
+        refusal: backend.refusal
+        headline: backend.headline
+        headlineTone: backend.headlineTone
+        onSubmitted: text => backend.submit(text)
+        onModePicked: mode => backend.setMode(mode)
+        onPrivateToggled: on => backend.setPrivate(on)
+        onStopRequested: aid => backend.stop(aid)
+        onCloseRequested: aid => backend.close(aid)
+        onCardHovered: (aid, hovered) => backend.hover(aid, hovered)
+
+        // Clicks on the glass stay on the glass.
+        MouseArea {
+            z: -1
+            anchors.fill: parent
+        }
+    }
+
+    // Runs only while an extra assistant counts down to its automatic close.
+    Timer {
+        interval: Math.max(1, backend.nextCloseMs)
+        running: backend.nextCloseMs >= 0
+        repeat: true
+        onTriggered: backend.tick()
+    }
+
+    Component.onCompleted: backend.start()
 
     Platform.SystemTrayIcon {
         visible: available
@@ -40,13 +91,13 @@ Window {
         tooltip: "Freefall"
         onActivated: reason => {
             if (reason === Platform.SystemTrayIcon.Trigger)
-                popover.toggle();
+                popoverWindow.toggle();
         }
 
         menu: Platform.Menu {
             Platform.MenuItem {
                 text: "Open Freefall"
-                onTriggered: popover.toggle()
+                onTriggered: popoverWindow.toggle()
             }
             Platform.MenuItem {
                 text: "Quit Freefall"

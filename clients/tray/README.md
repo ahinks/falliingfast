@@ -8,7 +8,8 @@ left out of `clients/Cargo.toml`, so the other client builds never need Qt.
 ## Build and test
 
 Needs Qt 6.8 or newer with Qt Quick, Qt Quick Controls, Qt Widgets, Qt Svg,
-Qt TextToSpeech and Qt Multimedia, plus a C++17 compiler. On Linux also
+Qt TextToSpeech and Qt Multimedia, plus a C++17 compiler; the build runs Qt
+Shader Tools' `qsb` for the glass's sheen. On Linux also
 LayerShellQt and KF6 WindowSystem, and `lld` (cxx-qt-build links with lld,
 gold or mold and warns that GNU ld.bfd will likely fail). cxx-qt finds Qt through `qmake6` or `qmake` on
 `PATH`, or the `QMAKE` environment variable.
@@ -17,7 +18,7 @@ From the repo root:
 
 ```
 make build-tray    # release build: clients/tray/target/release/freefall-tray
-make test-tray     # qmllint (warnings are errors), then the tests, offscreen
+make test-tray     # build, qmllint (warnings are errors), the QML tests, then the tests, offscreen
 make clippy-tray   # clippy, warnings are errors
 ```
 
@@ -33,7 +34,23 @@ with the brain installed; `make test-tray` passes `.venv/bin/python` when
 `make venv` made one. Without it those tests are skipped and say so.
 
 `freefall-tray --self-test` loads the UI offscreen, prints `ok` and exits 0.
-`freefall-tray --version` prints the version.
+`freefall-tray --version` prints the version. `freefall-tray --render popover
+<light|dark> <background.png> <out.png>` renders the popover offscreen in one
+look over a background (used by the contrast check below).
+
+The QML tests (`qml/tests/tst_*.qml`) run with Qt's `qmltestrunner`. The
+contrast check (`tests/looks.rs`, `scripts/contrast.py`, Python standard
+library only) renders the popover in both looks over
+`tests/backgrounds/busy.png` (pure white, pure black, saturated tiles,
+stripes) and `plain.png`, and fails if any text run is under 4.5:1 against
+any pixel behind it. `scripts/contrast.py --bin <freefall-tray> --keep DIR`
+keeps the renders. Text needs a font: offscreen runs use the system's
+(Arch `ttf-dejavu` in CI).
+
+The glass's drop shadows are pictures drawn ahead of time by
+`scripts/shadows.py` from the look's shadow values (`qml/shadows/`); run it
+after changing a shadow and copy the numbers it prints into `Theme.qml`
+(the tests check both).
 
 Local runs for this repo used an Ubuntu 26.04 chroot (Qt 6.10.2), since
 Ubuntu 24.04 ships Qt 6.4. CI builds on Arch Linux and Windows
@@ -50,8 +67,18 @@ Ubuntu 24.04 ships Qt 6.4. CI builds on Arch Linux and Windows
 - `src/app.rs`, `src/app.cpp`: the application object, a `QApplication`, so
   the QML tray icon and its menu fall back to `QSystemTrayIcon` and `QMenu`
   where the platform has no native ones.
+- `src/ui.rs`: the popover's side of the core (`Assistants`: routing to
+  cards, sessions per mode, the input lease, refusals) and the QObject QML
+  binds to (`AssistantsModel`). It starts its assistants through
+  `ui::install`, which the platform wiring calls; until then the popover
+  shows "Brain disconnected".
 - `src/platform_flags.rs`: Drive stays locked per platform until its
   real-desktop checks pass.
 - `qml/`: the UI, compiled into the binary as the `org.freefall.tray` module.
+  `Theme.qml` holds both looks (Liquid Glass, Smoked glass) as tokens;
+  `Glass.qml` is the slab (shadow, tint, sheen in `shaders/sheen.frag`,
+  rim); `Popover.qml`, `ModeSwitch.qml`, `TargetPicker.qml`,
+  `AssistantCard.qml` and `CardButton.qml` build the popover from it.
+  `Render.qml` is the `--render` scene.
 
 Ported code from Airglide keeps its MIT notice in `THIRD_PARTY_NOTICES.md`.

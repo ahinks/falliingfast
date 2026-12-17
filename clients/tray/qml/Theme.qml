@@ -1,0 +1,98 @@
+// The two looks as tokens. Every glass piece reads its colours, rim, shadow
+// and motion from one Theme, so switching the look restyles everything at
+// once, without a restart.
+//
+// Liquid Glass (mockup A): clear frosted glass, bright rim, slow sheen.
+// Smoked glass (mockup C): dark tint, hairline rim, deep shadow, warm accent.
+// Values from the mockups and the spec's token table. The readability floor
+// is the one addition: the least extra shade under the text that keeps every
+// text run at 4.5:1 over a white or a black wallpaper, with or without blur
+// (scripts/contrast.py checks it on every test run).
+import QtQuick
+
+QtObject {
+    // Settings' Look: "FollowSystem", "LiquidGlass" or "SmokedGlass".
+    property string look: "FollowSystem"
+    // The desktop is in dark mode (Follow system picks Smoked glass then).
+    property bool systemDark: false
+    // The system asks for less motion: no sheen, no breathing, short fades.
+    property bool reduceMotion: false
+
+    readonly property bool smoked: look === "SmokedGlass" || (look === "FollowSystem" && systemDark)
+    readonly property string name: smoked ? "Smoked glass" : "Liquid Glass"
+
+    // Glass
+    readonly property real radius: smoked ? 26 : 28
+    readonly property color tint: smoked ? Qt.rgba(24 / 255, 25 / 255, 33 / 255, 0.58) : Qt.rgba(1, 1, 1, 0.30)
+    readonly property color floor: smoked ? Qt.rgba(14 / 255, 15 / 255, 20 / 255, 0.56) : Qt.rgba(1, 1, 1, 0.56)
+    readonly property color rim: smoked ? Qt.rgba(1, 1, 1, 0.13) : Qt.rgba(1, 1, 1, 0.70)
+    // The rim is brighter at the top, where the light comes from.
+    readonly property color rimTop: smoked ? Qt.rgba(1, 1, 1, 0.24) : Qt.rgba(1, 1, 1, 0.98)
+    // The drop shadow, drawn ahead of time by scripts/shadows.py from these
+    // values (re-run it after a change; it prints the margins and slices).
+    // Margins: the room it takes around the glass; slices: its nine-slice
+    // borders. Both left, top, right, bottom.
+    readonly property color shadow: smoked ? Qt.rgba(0, 0, 0, 0.55) : Qt.rgba(50 / 255, 30 / 255, 110 / 255, 0.28)
+    readonly property real shadowY: smoked ? 24 : 30
+    readonly property real shadowBlur: smoked ? 60 : 70
+    readonly property url shadowSource: smoked ? "shadows/smoked.png" : "shadows/liquid.png"
+    readonly property var shadowMargins: smoked ? [68, 44, 68, 92] : [78, 48, 78, 108]
+    readonly property var shadowSlices: smoked ? [199, 199, 199, 223] : [229, 229, 229, 259]
+    // The sheen's band (Liquid Glass) or shimmer (Smoked glass).
+    readonly property color sheen: smoked ? Qt.rgba(1, 176 / 255, 138 / 255, 0.10) : Qt.rgba(1, 1, 1, 0.50)
+    // One pass about every 8 s.
+    readonly property int sheenPeriod: 8000
+
+    // Text
+    readonly property color text: smoked ? "#f4f4f7" : "#15161c"
+    readonly property color textSecondary: smoked ? "#b9bbc8" : "#33343f"
+    readonly property color placeholder: smoked ? "#b9bbc8" : "#3d3f4b"
+    readonly property color alert: smoked ? "#ffc2a6" : "#7a2408"
+
+    // Accent: warm orange in Smoked glass, a cool highlight in Liquid Glass.
+    readonly property color accent: smoked ? "#ff7a44" : "#2f6bdf"
+    readonly property color mark: smoked ? "#ff7a44" : "#f2683c"
+    readonly property color focus: smoked ? "#ff9a6c" : "#2f6bdf"
+
+    // Surfaces on the glass
+    readonly property color field: smoked ? Qt.rgba(0, 0, 0, 0.28) : Qt.rgba(1, 1, 1, 0.55)
+    readonly property color fieldRim: smoked ? Qt.rgba(1, 1, 1, 0.08) : Qt.rgba(1, 1, 1, 0.85)
+    readonly property color chip: smoked ? Qt.rgba(1, 1, 1, 0.07) : Qt.rgba(1, 1, 1, 0.70)
+    readonly property color chipRim: smoked ? Qt.rgba(1, 1, 1, 0.14) : Qt.rgba(21 / 255, 22 / 255, 28 / 255, 0.10)
+    readonly property color chipText: smoked ? "#d2d4de" : "#33343f"
+    readonly property color track: smoked ? Qt.rgba(0, 0, 0, 0.25) : Qt.rgba(1, 1, 1, 0.35)
+    readonly property color segment: smoked ? Qt.rgba(1, 1, 1, 0.14) : Qt.rgba(1, 1, 1, 0.92)
+    readonly property color segmentText: smoked ? "#ffffff" : "#15161c"
+    readonly property color segmentIdleText: smoked ? "#c3c5d1" : "#33343f"
+    readonly property color segmentShadow: smoked ? Qt.rgba(0, 0, 0, 0.35) : Qt.rgba(40 / 255, 30 / 255, 90 / 255, 0.15)
+    readonly property color card: smoked ? Qt.rgba(1, 1, 1, 0.05) : Qt.rgba(1, 1, 1, 0.50)
+    readonly property color cardRim: smoked ? Qt.rgba(1, 1, 1, 0.07) : Qt.rgba(1, 1, 1, 0.90)
+    readonly property color button: smoked ? Qt.rgba(1, 1, 1, 0.08) : Qt.rgba(1, 1, 1, 0.80)
+    readonly property color buttonRim: smoked ? Qt.rgba(1, 1, 1, 0.14) : Qt.rgba(21 / 255, 22 / 255, 28 / 255, 0.08)
+    readonly property color divider: smoked ? Qt.rgba(1, 1, 1, 0.08) : Qt.rgba(21 / 255, 22 / 255, 28 / 255, 0.08)
+    readonly property color mic: smoked ? Qt.rgba(1, 122 / 255, 68 / 255, 0.12) : Qt.rgba(1, 1, 1, 0.60)
+    readonly property color micRing: smoked ? "#ff7a44" : "#f2683c"
+    readonly property color micIcon: smoked ? "#ff8a57" : "#e0542c"
+
+    // Status dots, by a card's tone.
+    function toneColor(tone: string): color {
+        switch (tone) {
+        case "running":
+            return smoked ? "#ff7a44" : "#f2683c";
+        case "approval":
+        case "waiting":
+            return smoked ? "#f5b446" : "#e8962a";
+        case "done":
+            return smoked ? "#5fd39a" : "#1f9d62";
+        case "failed":
+        case "disconnected":
+            return smoked ? "#ff5a7e" : "#e0446a";
+        default:
+            return smoked ? "#8d8f9c" : "#8a8c98";
+        }
+    }
+    // A card's number, as on its drop.
+    readonly property color badge: smoked ? "#ff7a44" : "#c2410c"
+    readonly property color badgeText: smoked ? "#1a1b22" : "#ffffff"
+    readonly property color stopDot: smoked ? "#ff5a7e" : "#e0446a"
+}

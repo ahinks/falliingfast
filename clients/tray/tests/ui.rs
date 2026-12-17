@@ -1,0 +1,470 @@
+//! The popover's controller (`ui::Assistants`) with real assistant threads
+//! against a small scripted brain on the wire: routing to cards, refusals,
+//! "Brain disconnected", modes, the input lease, automatic close and the
+//! shared capture letting go of its last frame. No Qt here: the QObject in
+//! `ui.rs` only forwards to this controller.
+
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use freefall_client_core::ClientConfig;
+use freefall_client_core::backend::{Accessibility, Capture, Frame};
+use freefall_client_core::fakes::{FIXTURE_JPEG, FIXTURE_SIZE, FakeAccessibility, FakeProbe};
+use freefall_client_core::privacy::{CapturePlan, CaptureScope, ProcessProbe, TargetBinding, WindowInfo};
+use freefall_client_core::protocol::{DisplayInfo, Mode};
+use freefall_client_core::safety::ConfirmPolicy;
+use freefall_tray::assistant::{AssistantHandle, leased_backends};
+use freefall_tray::capture::SharedCapture;
+use freefall_tray::coordinator::{ALL_BUSY, AUTO_CLOSE_S, AssistantId, QUEUE_FULL};
+use freefall_tray::lease::{Lease, shared_input};
+use freefall_tray::ui::{Assistants, BRAIN_DISCONNECTED, Card, NO_APP_CHOSEN, SessionSpec, Spawn, Target};
+use serde_json::{Value, json};
+
+const WAIT: Duration = Duration::from_secs(20);
+const APP: TargetBinding = TargetBinding {
+    pid: 4242,
+    start_time: 1,
+};
+
+// ------------------------------------------------------------------ a brain on the wire
+
+/// Opens sessions and runs requests by their first word: `hold` starts a
+/// task that runs until stopped, `finish` starts one that is done at once.
+/// Records each session's messages.
+struct Brain {
+    url: String,
+    log: Arc<Mutex<Vec<Vec<Value>>>>,
+}
+
+impl Brain {
+    fn start() -> Brain {
+        Self::listen(TcpListener::bind("127.0.0.1:0").expect("bind"))
+    }
+
+    fn listen(listener: TcpListener) -> Brain {
+        let url = format!("ws://{}/v1/session", listener.local_addr().expect("addr"));
+        let log: Arc<Mutex<Vec<Vec<Value>>>> = Arc::default();
+        let sessions = log.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let log = sessions.clone();
+                thread::spawn(move || serve(stream, log));
+            }
+        });
+        Brain { url, log }
+    }
+
+    /// The mode of the session that got `request`.
+    fn mode_of(&self, request: &str) -> Option<String> {
+        self.log
+            .lock()
+            .expect("log")
+            .iter()
+            .find(|s| s.iter().any(|e| e["data"]["text"] == request))
+            .and_then(|s| s.first())
+            .map(|create| create["data"]["mode"].as_str().unwrap_or("").to_string())
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.log
+            .lock()
+            .expect("log")
+            .iter()
+            .flatten()
+            .filter(|e| e["type"] == "input.text.append")
+            .map(|e| e["data"]["text"].as_str().unwrap_or("").to_string())
+            .collect()
+    }
+}
+
+fn serve(stream: TcpStream, log: Arc<Mutex<Vec<Vec<Value>>>>) {
+    let Ok(mut ws) = tungstenite::accept(stream) else {
+        return;
+    };
+    let n = {
+        let mut sessions = log.lock().expect("log");
+        sessions.push(Vec::new());
+        sessions.len()
+    };
+    let mut task = 0;
+    let send = |ws: &mut tungstenite::WebSocket<TcpStream>, kind: &str, data: Value| {
+        let env = json!({"type": kind, "id": "e", "session": format!("s_{n}"), "ts": 1.0, "data": data});
+        ws.send(tungstenite::Message::text(env.to_string()))
+    };
+    loop {
+        let text = match ws.read() {
+            Ok(tungstenite::Message::Text(t)) => t.as_str().to_string(),
+            Ok(_) => continue,
+            Err(_) => return,
+        };
+        let Ok(event) = serde_json::from_str::<Value>(&text) else {
+            return;
+        };
+        log.lock().expect("log")[n - 1].push(event.clone());
+        let reply = match event["type"].as_str() {
+            Some("session.create") => send(
+                &mut ws,
+                "session.created",
+                json!({"session": format!("s_{n}"), "brain": "wire"}),
+            ),
+            Some("input.text.append") => {
+                task += 1;
+                let title = event["data"]["text"].as_str().unwrap_or("").to_string();
+                let active = json!({"task_id": task, "state": "active", "title": title});
+                let done = json!({"task_id": task, "state": "done", "title": title});
+                send(&mut ws, "task.updated", active).and_then(|()| {
+                    if title.starts_with("finish") {
+                        send(&mut ws, "task.updated", done)
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+            Some("computer.input.nack") => {
+                let stopped = json!({"task_id": task, "state": "stopped", "title": ""});
+                send(&mut ws, "task.updated", stopped)
+            }
+            _ => Ok(()),
+        };
+        if reply.is_err() {
+            return;
+        }
+    }
+}
+
+// ------------------------------------------------------------------ the controller
+
+/// A capture source with a fixture frame (core's fake is not `Send`).
+struct Fixture;
+
+impl Capture for Fixture {
+    fn displays(&self) -> Vec<DisplayInfo> {
+        vec![DisplayInfo {
+            id: 1,
+            width_pt: FIXTURE_SIZE[0] as f64,
+            height_pt: FIXTURE_SIZE[1] as f64,
+            scale: 1.0,
+            origin: [0.0, 0.0],
+        }]
+    }
+    fn display_bounds(&self, _display: u32) -> Option<[f64; 4]> {
+        Some([0.0, 0.0, FIXTURE_SIZE[0] as f64, FIXTURE_SIZE[1] as f64])
+    }
+    fn windows(&self) -> Vec<WindowInfo> {
+        Vec::new()
+    }
+    fn grab(&mut self, _display: u32, _plan: &CapturePlan) -> Result<Frame, String> {
+        Ok(Frame {
+            jpeg: FIXTURE_JPEG.to_vec(),
+            width: FIXTURE_SIZE[0],
+            height: FIXTURE_SIZE[1],
+            owner: None,
+        })
+    }
+}
+
+struct Harness {
+    ui: Assistants,
+    /// Sessions opened, per assistant id.
+    opened: Arc<Mutex<Vec<(AssistantId, SessionSpec)>>>,
+    screen: Arc<SharedCapture>,
+    start: Instant,
+}
+
+impl Harness {
+    fn new(url: &str, mode: Mode) -> Harness {
+        let lease = Arc::new(Mutex::new(Lease::new()));
+        let input = shared_input(Box::new(SendInput));
+        let screen = SharedCapture::full_screen(Box::new(Fixture));
+        let opened: Arc<Mutex<Vec<(AssistantId, SessionSpec)>>> = Arc::default();
+        let (url, log, stream, spawn_lease) = (url.to_string(), opened.clone(), screen.clone(), lease.clone());
+        let spawn: Spawn = Box::new(move |id, spec| {
+            log.lock().expect("log").push((id, spec.clone()));
+            let mut cfg = ClientConfig::new(&format!("freefall-tray/{}", env!("CARGO_PKG_VERSION")));
+            cfg.platform = Some("linux".into());
+            cfg.confirm = ConfirmPolicy::Ask;
+            cfg.mode = spec.mode;
+            if let Some(target) = &spec.target {
+                cfg.scope = CaptureScope::Private {
+                    display: 1,
+                    binding: target.binding,
+                    name: target.name.clone(),
+                };
+            }
+            let backends = leased_backends(id, stream.clone(), input.clone(), spawn_lease.clone(), own);
+            Ok((AssistantHandle::spawn(id, cfg, &url, backends), stream.clone()))
+        });
+        let ui = Assistants::new(mode, lease, spawn).expect("first assistant");
+        Harness {
+            ui,
+            opened,
+            screen,
+            start: Instant::now(),
+        }
+    }
+
+    fn now(&self) -> f64 {
+        self.start.elapsed().as_secs_f64()
+    }
+
+    fn submit(&mut self, text: &str) {
+        let now = self.now();
+        self.ui.submit(text, now);
+    }
+
+    /// Apply events until `ok` holds for the cards.
+    fn until(&mut self, what: &str, mut ok: impl FnMut(&[Card]) -> bool) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let now = self.now();
+            self.ui.drain(now);
+            let cards = self.ui.cards();
+            if ok(&cards) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what}: {cards:#?}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn opened(&self) -> Vec<(AssistantId, SessionSpec)> {
+        self.opened.lock().expect("opened").clone()
+    }
+}
+
+fn own() -> (Box<dyn Accessibility>, Box<dyn ProcessProbe>) {
+    let probe = FakeProbe::default();
+    probe.alive.borrow_mut().insert(APP.pid, APP.start_time);
+    (Box::new(FakeAccessibility::default()), Box::new(probe))
+}
+
+/// Core's fake input is not `Send`. Nothing here posts input that matters.
+struct SendInput;
+
+impl freefall_client_core::backend::Input for SendInput {
+    fn name(&self) -> &'static str {
+        "test"
+    }
+    fn post(
+        &mut self,
+        _events: &[freefall_client_core::plan::PlannedEvent],
+        _mode: Mode,
+        _target: Option<TargetBinding>,
+    ) -> Result<&'static str, String> {
+        Ok("test")
+    }
+}
+
+fn card(cards: &[Card], aid: u8) -> &Card {
+    cards
+        .iter()
+        .find(|c| c.aid == aid)
+        .unwrap_or_else(|| panic!("no card {aid}: {cards:#?}"))
+}
+
+fn connected(cards: &[Card]) -> bool {
+    cards.iter().all(|c| c.status != BRAIN_DISCONNECTED)
+}
+
+fn ids(cards: &[Card]) -> Vec<u8> {
+    cards.iter().map(|c| c.aid).collect()
+}
+
+// ------------------------------------------------------------------ tests
+
+#[test]
+fn requests_fill_cards_sorted_by_id_with_queue_counts() {
+    let brain = Brain::start();
+    let mut h = Harness::new(&brain.url, Mode::DryRun);
+    h.submit("hold one");
+    h.submit("meanwhile hold two");
+    h.until("two running", |c| {
+        c.len() == 2 && c.iter().all(|c| c.status == "Working")
+    });
+    // The second is selected now: more requests queue behind it.
+    h.submit("hold three");
+    h.submit("hold four");
+    let cards = h.ui.cards();
+    assert_eq!(ids(&cards), [0, 1]);
+    assert_eq!((card(&cards, 0).queued, card(&cards, 1).queued), (0, 2));
+    assert_eq!(card(&cards, 0).title, "hold one");
+    assert_eq!(card(&cards, 1).number, 2);
+    assert!(!card(&cards, 0).closable && card(&cards, 1).closable);
+
+    // Open 2, close 1, open 1 again: the coordinator holds [0, 2, 1]; cards go by id.
+    h.submit("meanwhile hold five");
+    h.ui.close(AssistantId(1));
+    h.submit("meanwhile hold six");
+    h.until("three", |c| c.len() == 3);
+    assert_eq!(ids(&h.ui.cards()), [0, 1, 2]);
+    assert_eq!(card(&h.ui.cards(), 2).title, "hold five");
+    assert_eq!(card(&h.ui.cards(), 1).title, "hold six");
+}
+
+#[test]
+fn refusals_use_the_exact_copy() {
+    let brain = Brain::start();
+    let mut h = Harness::new(&brain.url, Mode::DryRun);
+    h.submit("hold one");
+    for n in 0..3 {
+        h.submit(&format!("hold queued {n}"));
+    }
+    assert_eq!(h.ui.refusal(), None);
+    h.submit("hold one more");
+    assert_eq!(h.ui.refusal(), Some(QUEUE_FULL));
+    h.submit("meanwhile hold two");
+    assert_eq!(h.ui.refusal(), None, "a new request clears the last refusal");
+    h.submit("meanwhile hold three");
+    h.submit("meanwhile hold four");
+    assert_eq!(h.ui.refusal(), Some(ALL_BUSY));
+}
+
+#[test]
+fn every_card_shows_brain_disconnected_while_the_brain_is_away() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    drop(listener);
+    let mut h = Harness::new(&format!("ws://127.0.0.1:{port}/v1/session"), Mode::DryRun);
+    h.submit("meanwhile hold two");
+    h.until("both disconnected", |c| {
+        c.len() == 2
+            && c.iter()
+                .all(|c| c.status == BRAIN_DISCONNECTED && c.tone == "disconnected")
+    });
+    assert_eq!(h.ui.headline(), BRAIN_DISCONNECTED);
+    assert!(
+        !h.ui.cards().iter().any(|c| c.busy),
+        "no card stays working on a dead brain"
+    );
+
+    let _brain = Brain::listen(TcpListener::bind(("127.0.0.1", port)).expect("bind"));
+    h.until("both back", connected);
+}
+
+#[test]
+fn a_mode_change_reopens_only_an_idle_assistant() {
+    let brain = Brain::start();
+    let mut h = Harness::new(&brain.url, Mode::DryRun);
+    h.until("connected", connected);
+    assert!(h.ui.set_mode(Mode::Guide, false));
+    assert_eq!(h.ui.mode(), Mode::Guide);
+    h.submit("hold one");
+    h.until("running", |c| c[0].status == "Working");
+    assert!(h.ui.set_mode(Mode::DryRun, false));
+    let opened = h.opened();
+    assert_eq!(
+        opened.iter().map(|(_, s)| s.mode).collect::<Vec<_>>(),
+        [Mode::DryRun, Mode::Guide],
+        "reopened when idle, not while busy"
+    );
+    // The busy one keeps its mode until its task ends; the next task reopens it.
+    let now = h.now();
+    h.ui.stop(AssistantId(0), now);
+    h.submit("finish two");
+    h.until("done", |c| c[0].status == "Done");
+    assert_eq!(h.opened().last().map(|(_, s)| s.mode), Some(Mode::DryRun));
+    assert_eq!(brain.mode_of("finish two").as_deref(), Some("dry-run"));
+}
+
+#[test]
+fn drive_needs_consent_and_the_platform_flag() {
+    let brain = Brain::start();
+    let mut h = Harness::new(&brain.url, Mode::DryRun);
+    assert!(!h.ui.set_mode(Mode::Drive, false));
+    assert_eq!(h.ui.mode(), Mode::DryRun);
+    assert_eq!(h.opened().len(), 1, "nothing reopened");
+}
+
+#[test]
+fn private_mode_without_an_app_is_refused() {
+    let brain = Brain::start();
+    let mut h = Harness::new(&brain.url, Mode::DryRun);
+    h.ui.set_private(true);
+    h.submit("hold one");
+    assert_eq!(h.ui.refusal(), Some(NO_APP_CHOSEN));
+    assert!(brain.requests().is_empty(), "nothing went out with the full screen");
+    h.ui.set_target(Some(Target {
+        binding: APP,
+        name: "Files".into(),
+    }));
+    h.submit("finish one");
+    h.until("done", |c| c[0].status == "Done");
+    let (_, spec) = h.opened().last().cloned().expect("opened");
+    assert_eq!(
+        spec.target.map(|t| t.binding),
+        Some(APP),
+        "a Private session on the app"
+    );
+}
+
+#[test]
+fn a_second_task_on_the_same_app_waits_for_the_first() {
+    let brain = Brain::start();
+    let mut h = Harness::new(&brain.url, Mode::Background);
+    h.ui.set_target(Some(Target {
+        binding: APP,
+        name: "Files".into(),
+    }));
+    h.submit("hold one");
+    h.submit("meanwhile hold two");
+    h.until("second waits", |c| c.len() == 2 && c[1].status == "Waiting");
+    assert_eq!(card(&h.ui.cards(), 1).detail, "Waiting for the other assistant");
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(brain.requests(), ["hold one"], "the second waits for the input");
+    let now = h.now();
+    h.ui.stop(AssistantId(0), now);
+    h.until("second runs", |c| c[1].status == "Working");
+    // Sessions are listed in the order they connected, so look for it.
+    let deadline = Instant::now() + WAIT;
+    while !brain.requests().contains(&"hold two".to_string()) {
+        assert!(Instant::now() < deadline, "{:?}", brain.requests());
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn the_last_frame_goes_when_the_last_task_ends() {
+    let brain = Brain::start();
+    let mut h = Harness::new(&brain.url, Mode::DryRun);
+    h.submit("hold one");
+    h.until("running", |c| c[0].status == "Working");
+    let deadline = Instant::now() + WAIT;
+    while !h.screen.holds_frame() {
+        assert!(Instant::now() < deadline, "a running task gets frames");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let now = h.now();
+    h.ui.stop(AssistantId(0), now);
+    // A frame grabbed just before the thread saw the stop goes with the
+    // next event (its fresh session's Connected).
+    let screen = h.screen.clone();
+    h.until("stopped, frame gone", |c| {
+        c[0].status == "Stopped" && !screen.holds_frame()
+    });
+}
+
+#[test]
+fn extra_assistants_close_after_their_countdown_and_the_x_closes_at_once() {
+    let brain = Brain::start();
+    let mut h = Harness::new(&brain.url, Mode::DryRun);
+    h.submit("meanwhile finish two");
+    h.submit("meanwhile hold three");
+    h.until("two done, three running", |c| {
+        c.len() == 3 && c[1].status == "Done" && c[2].status == "Working"
+    });
+    let closes = h.ui.next_close_at().expect("a countdown runs");
+    // Hovering pauses it.
+    h.ui.hover(AssistantId(1), true, closes - 1.0);
+    h.ui.tick(closes + 1.0);
+    assert_eq!(ids(&h.ui.cards()), [0, 1, 2]);
+    assert_eq!(h.ui.next_close_at(), None);
+    h.ui.hover(AssistantId(1), false, closes + 1.0);
+    h.ui.tick(closes + 1.0 + AUTO_CLOSE_S);
+    assert_eq!(ids(&h.ui.cards()), [0, 2]);
+    // The × closes a busy one now; never the first.
+    h.ui.close(AssistantId(2));
+    h.ui.close(AssistantId(0));
+    assert_eq!(ids(&h.ui.cards()), [0]);
+}

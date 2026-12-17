@@ -1,29 +1,48 @@
 //! Freefall tray app: a tray icon and a glass popover (QML), Rust underneath.
 //!
 //! `--self-test` loads the UI offscreen, prints `ok` and exits; `--version`
-//! prints the version. Anything else runs the app until Quit.
+//! prints the version; `--render popover <light|dark> <background.png>
+//! <out.png>` renders the popover offscreen in one look (for
+//! `scripts/contrast.py`). Anything else runs the app until Quit.
 
 use freefall_tray::app;
 
 use std::env;
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use cxx_qt_lib::{QQmlApplicationEngine, QString, QUrl};
+use cxx_qt_lib::{QMap, QMapPair_QString_QVariant, QQmlApplicationEngine, QString, QUrl, QVariant};
 
 const MAIN_QML: &str = "qrc:/qt/qml/org/freefall/tray/qml/Main.qml";
+const RENDER_QML: &str = "qrc:/qt/qml/org/freefall/tray/qml/Render.qml";
+
+/// What `--render` draws.
+struct Render {
+    look: &'static str,
+    background: String,
+    out: String,
+}
 
 fn main() -> ExitCode {
-    let self_test = match env::args().nth(1).as_deref() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let (self_test, render) = match args.first().map(String::as_str) {
         Some("--version") => {
             println!("freefall-tray {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
-        Some("--self-test") => true,
-        _ => false,
+        Some("--self-test") => (true, None),
+        Some("--render") => match render_args(&args[1..]) {
+            Ok(render) => (false, Some(render)),
+            Err(usage) => {
+                eprintln!("freefall-tray: {usage}");
+                return ExitCode::FAILURE;
+            }
+        },
+        _ => (false, None),
     };
-    if self_test && env::var_os("QT_QPA_PLATFORM").is_none() {
+    if (self_test || render.is_some()) && env::var_os("QT_QPA_PLATFORM").is_none() {
         // SAFETY: no other thread exists yet; Qt reads this when the app is created.
         unsafe { env::set_var("QT_QPA_PLATFORM", "offscreen") };
     }
@@ -39,16 +58,33 @@ fn main() -> ExitCode {
         .as_mut()
         .set_application_version(&QString::from(env!("CARGO_PKG_VERSION")));
 
+    let url = match &render {
+        Some(render) => {
+            let mut properties = QMap::<QMapPair_QString_QVariant>::default();
+            let background = QUrl::from_local_file(&QString::from(render.background.as_str()));
+            for (name, value) in [
+                ("look", QString::from(render.look)),
+                ("background", background.to_qstring()),
+                ("out", QString::from(render.out.as_str())),
+            ] {
+                properties.insert(QString::from(name), QVariant::from(&value));
+            }
+            engine_ref.as_mut().set_initial_properties(&properties);
+            RENDER_QML
+        }
+        None => MAIN_QML,
+    };
+
     // Loading a local file is synchronous: the signal has fired when load returns.
     let loaded = Arc::new(AtomicBool::new(false));
     let seen = Arc::clone(&loaded);
     let _created = QQmlApplicationEngine::on_object_created(engine_ref.as_mut(), move |_, object, _| {
         seen.store(!object.is_null(), Ordering::Relaxed)
     });
-    engine_ref.as_mut().load(&QUrl::from(MAIN_QML));
+    engine_ref.as_mut().load(&QUrl::from(url));
 
     if !loaded.load(Ordering::Relaxed) {
-        eprintln!("freefall-tray: the UI did not load ({MAIN_QML})");
+        eprintln!("freefall-tray: the UI did not load ({url})");
         return ExitCode::FAILURE;
     }
     if self_test {
@@ -59,4 +95,29 @@ fn main() -> ExitCode {
         0 => ExitCode::SUCCESS,
         _ => ExitCode::FAILURE,
     }
+}
+
+fn render_args(args: &[String]) -> Result<Render, String> {
+    const USAGE: &str = "usage: --render popover <light|dark> <background.png> <out.png>";
+    let [component, look, background, out] = args else {
+        return Err(USAGE.into());
+    };
+    if component != "popover" {
+        return Err(USAGE.into());
+    }
+    let look = match look.as_str() {
+        "light" => "LiquidGlass",
+        "dark" => "SmokedGlass",
+        _ => return Err(USAGE.into()),
+    };
+    let absolute = |p: &str| {
+        std::path::absolute(Path::new(p))
+            .map(|p| p.display().to_string())
+            .map_err(|e| format!("{p}: {e}"))
+    };
+    Ok(Render {
+        look,
+        background: absolute(background)?,
+        out: absolute(out)?,
+    })
 }

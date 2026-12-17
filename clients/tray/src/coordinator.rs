@@ -34,7 +34,7 @@ pub enum AssistantState {
     Failed,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AssistantId(pub u8);
 
 /// Where a request goes.
@@ -300,6 +300,20 @@ impl Coordinator {
         if a.is_busy() {
             a.end(AssistantState::Cancelled, !first, now);
         }
+    }
+
+    /// The × on an extra assistant's card: it closes now, busy or not, with
+    /// its queue (the caller stops its session). The first one never closes;
+    /// false then, and for an id that is not open.
+    pub fn close(&mut self, id: AssistantId) -> bool {
+        if self.assistants[0].id == id || self.assistant(id).is_none() {
+            return false;
+        }
+        self.assistants.retain(|a| a.id != id);
+        if self.selected == id {
+            self.selected = self.assistants[0].id;
+        }
+        true
     }
 
     /// Extra assistants whose close time has come; they are removed.
@@ -614,6 +628,22 @@ mod tests {
     }
 
     #[test]
+    fn the_x_closes_an_extra_at_once_and_never_the_first() {
+        let mut c = coordinator();
+        c.route("a", None, 0.0);
+        c.route("meanwhile b", None, 1.0);
+        c.route("c", None, 2.0);
+        assert_eq!(queued(&c, SECOND), 1);
+        assert!(!c.close(FIRST));
+        assert!(c.close(SECOND), "busy, with a queue: closes anyway");
+        assert!(!c.close(SECOND));
+        assert_eq!(ids(&c), [FIRST]);
+        assert_eq!(c.selected(), FIRST);
+        assert_eq!(c.finished(SECOND, 3.0), None, "its late end starts nothing");
+        assert_eq!(c.route("meanwhile d", None, 4.0), Route::Open(SECOND, "d".into()));
+    }
+
+    #[test]
     fn first_never_auto_closes() {
         let mut c = coordinator();
         c.route("a", None, 0.0);
@@ -830,6 +860,7 @@ mod tests {
             Draft(u8, bool),
             Showing(u8, bool),
             SetMode(u8, u8),
+            Close(u8),
         }
 
         fn op() -> impl Strategy<Value = Op> {
@@ -843,7 +874,8 @@ mod tests {
                 1 => (id.clone(), any::<bool>()).prop_map(|(i, on)| Op::Hover(i, on)),
                 1 => (id.clone(), any::<bool>()).prop_map(|(i, on)| Op::Draft(i, on)),
                 1 => (id.clone(), any::<bool>()).prop_map(|(i, on)| Op::Showing(i, on)),
-                1 => (id, 0u8..4).prop_map(|(i, m)| Op::SetMode(i, m)),
+                1 => (id.clone(), 0u8..4).prop_map(|(i, m)| Op::SetMode(i, m)),
+                1 => id.prop_map(Op::Close),
             ]
         }
 
@@ -1035,6 +1067,14 @@ mod tests {
                         }
                         Op::SetMode(i, m) => {
                             c.set_mode(AssistantId(i), MODES[usize::from(m)]);
+                        }
+                        Op::Close(i) => {
+                            let closed = c.close(AssistantId(i));
+                            let at = open.iter().position(|s| s.id.0 == i);
+                            prop_assert_eq!(closed, at.is_some_and(|at| at > 0), "only an open extra closes");
+                            if closed {
+                                open.remove(at.expect("open"));
+                            }
                         }
                     }
                     prop_assert!(c.assistants().len() <= MAX_ASSISTANTS);

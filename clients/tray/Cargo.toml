@@ -24,12 +24,13 @@ freefall-client-core = { path = "../core" }
 # Keys live in the OS keyring (Secret Service, Windows Credential Manager); settings are TOML.
 keyring = "=4.2.0"
 serde = { version = "=1.0.230", features = ["derive"] }
+# The popover's cards go to QML as JSON.
+serde_json = "=1.0.157"
 toml = "=1.2.3"
 
 [dev-dependencies]
 # std only: no forking test runner, no timeouts, fewer crates.
 proptest = { version = "=1.11.0", default-features = false, features = ["std"] }
-serde_json = "=1.0.157"
 # Server side of a scripted brain in tests/assistants.rs; core's version.
 tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
 

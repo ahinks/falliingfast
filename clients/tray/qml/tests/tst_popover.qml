@@ -1,0 +1,166 @@
+// The popover: the task field, refusals, the target picker and the cards.
+import QtQuick
+import QtTest
+import ".."
+
+Item {
+    id: root
+    width: 520
+    height: 900
+
+    Theme {
+        id: theme
+    }
+
+    Popover {
+        id: popover
+        theme: theme
+        width: 360
+    }
+
+    SignalSpy {
+        id: submitted
+        target: popover
+        signalName: "submitted"
+    }
+
+    SignalSpy {
+        id: stopped
+        target: popover
+        signalName: "stopRequested"
+    }
+
+    SignalSpy {
+        id: closed
+        target: popover
+        signalName: "closeRequested"
+    }
+
+    function card(aid, status, queued) {
+        return {
+            aid: aid,
+            number: aid + 1,
+            title: "Task " + (aid + 1),
+            status: status,
+            tone: "running",
+            detail: "",
+            queued: queued,
+            busy: true,
+            closable: aid > 0
+        };
+    }
+
+    TestCase {
+        name: "Popover"
+        when: windowShown
+
+        function init() {
+            submitted.clear();
+            stopped.clear();
+            closed.clear();
+            popover.cards = [];
+            popover.refusal = "";
+            popover.mode = "dry-run";
+            popover.privateMode = false;
+            theme.reduceMotion = false;
+            findChild(popover, "field").text = "";
+            // Cards removed above go at the next turn of the event loop.
+            wait(0);
+        }
+
+        function test_placeholder_is_ask_freefall_anything() {
+            const placeholder = findChild(popover, "placeholder");
+            compare(placeholder.text, "Ask Freefall anything");
+            verify(placeholder.visible);
+            const field = findChild(popover, "field");
+            field.forceActiveFocus();
+            keyClick(Qt.Key_O);
+            verify(!placeholder.visible);
+        }
+
+        function test_enter_sends_the_request_and_clears_the_field() {
+            const field = findChild(popover, "field");
+            field.forceActiveFocus();
+            field.text = "open files";
+            keyClick(Qt.Key_Return);
+            compare(submitted.count, 1);
+            compare(submitted.signalArguments[0][0], "open files");
+            compare(field.text, "");
+            keyClick(Qt.Key_Return);
+            compare(submitted.count, 1, "an empty field sends nothing");
+        }
+
+        function test_three_cards_max_with_queue_counts() {
+            popover.cards = [root.card(0, "Working", 2), root.card(1, "Working", 3), root.card(2, "Working", 0), root.card(3, "Working", 1)];
+            const cards = findChild(popover, "cards");
+            compare(cards.count, 3);
+            compare(findChild(popover, "queued-0").text, "2 waiting");
+            compare(findChild(popover, "queued-1").text, "3 waiting");
+            verify(!findChild(popover, "queued-2").visible, "nothing waiting, nothing shown");
+            compare(findChild(popover, "queued-3"), null);
+        }
+
+        function test_cards_keep_their_place_when_one_closes() {
+            popover.cards = [root.card(0, "Working", 0), root.card(1, "Done", 0), root.card(2, "Working", 0)];
+            const third = findChild(popover, "card-2");
+            popover.cards = [root.card(0, "Working", 0), root.card(2, "Working", 0)];
+            compare(findChild(popover, "cards").count, 2);
+            compare(findChild(popover, "card-2"), third, "the same card, not a new one");
+            compare(findChild(popover, "card-1"), null);
+        }
+
+        function test_refusal_copy_appears() {
+            const refusal = findChild(popover, "refusal");
+            verify(!refusal.visible);
+            popover.refusal = "Already 3 requests waiting. Wait or say stop.";
+            verify(refusal.visible);
+            compare(refusal.text, "Already 3 requests waiting. Wait or say stop.");
+            popover.refusal = "Three assistants are already working. Wait for one to finish or stop one.";
+            compare(refusal.text, "Three assistants are already working. Wait for one to finish or stop one.");
+        }
+
+        function test_every_card_shows_brain_disconnected() {
+            const gone = [root.card(0, "Brain disconnected", 0), root.card(1, "Brain disconnected", 0)];
+            gone[0].tone = gone[1].tone = "disconnected";
+            popover.cards = gone;
+            compare(findChild(popover, "status-0").text, "Brain disconnected");
+            compare(findChild(popover, "status-1").text, "Brain disconnected");
+        }
+
+        function test_stop_and_close_name_their_card() {
+            popover.cards = [root.card(0, "Working", 0), root.card(1, "Working", 0)];
+            // Laid out (until then both cards sit at the top, one over the other).
+            waitForRendering(popover);
+            verify(!findChild(popover, "close-0").visible, "the first assistant has no close");
+            mouseClick(findChild(popover, "stop-1"));
+            compare(stopped.count, 1);
+            compare(stopped.signalArguments[0][0], 1);
+            mouseClick(findChild(popover, "close-1"));
+            compare(closed.count, 1);
+            compare(closed.signalArguments[0][0], 1);
+        }
+
+        function test_target_picker_for_background_and_private() {
+            const picker = findChild(popover, "targetPicker");
+            popover.mode = "dry-run";
+            verify(!picker.visible);
+            popover.mode = "background";
+            verify(picker.visible);
+            popover.mode = "guide";
+            verify(!picker.visible);
+            popover.privateMode = true;
+            verify(picker.visible);
+        }
+
+        function test_reduce_motion_stops_the_sheen_and_breathing() {
+            popover.cards = [root.card(0, "Waiting for you", 0)];
+            const glass = findChild(popover, "glass");
+            const dot = findChild(popover, "dot-0");
+            verify(glass.animated);
+            verify(dot.breathing);
+            theme.reduceMotion = true;
+            verify(!glass.animated);
+            verify(!dot.breathing);
+        }
+    }
+}

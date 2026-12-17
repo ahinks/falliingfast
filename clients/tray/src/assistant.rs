@@ -88,6 +88,10 @@ pub struct Event {
 /// connection; a session is reopened after a stop or a lost brain).
 pub type MakeBackends = Box<dyn FnMut() -> Backends + Send>;
 
+/// Called on the assistant's thread after each event is sent, so the GUI
+/// thread can be woken to read it (it never polls).
+pub type Notify = Arc<dyn Fn() + Send + Sync>;
+
 /// The usual backends: the shared capture stream, the shared OS input behind
 /// the lease, and the assistant's own accessibility and process probe.
 pub fn leased_backends(
@@ -151,6 +155,17 @@ pub struct AssistantHandle {
 
 impl AssistantHandle {
     pub fn spawn(id: AssistantId, cfg: ClientConfig, url: &str, backends: MakeBackends) -> AssistantHandle {
+        Self::spawn_notifying(id, cfg, url, backends, Arc::new(|| {}))
+    }
+
+    /// As `spawn`; `notify` runs after each event is sent.
+    pub fn spawn_notifying(
+        id: AssistantId,
+        cfg: ClientConfig,
+        url: &str,
+        backends: MakeBackends,
+        notify: Notify,
+    ) -> AssistantHandle {
         let (tx, rx) = channel();
         let (events_tx, events) = channel();
         let generation = next_generation();
@@ -163,6 +178,7 @@ impl AssistantHandle {
             rx,
             wake: tx.clone(),
             events: events_tx.clone(),
+            notify: notify.clone(),
             stop: stop.clone(),
             connected: connected.clone(),
             serial: 0,
@@ -175,6 +191,7 @@ impl AssistantHandle {
                 generation,
                 event: AssistantEvent::Error(format!("the assistant could not start: {e}")),
             });
+            notify();
         }
         AssistantHandle {
             id,
@@ -361,6 +378,7 @@ struct Worker {
     /// For the socket watchers.
     wake: Sender<Msg>,
     events: Sender<Event>,
+    notify: Notify,
     stop: Arc<AtomicBool>,
     connected: Arc<AtomicBool>,
     /// Numbers connections, so a watcher of an old one wakes nothing.
@@ -452,10 +470,16 @@ impl Worker {
 
     fn emit(&self, generation: &Cell<u64>, event: AssistantEvent) {
         // The handle is gone: its Close is queued and ends the thread.
-        let _ = self.events.send(Event {
-            generation: generation.get(),
-            event,
-        });
+        if self
+            .events
+            .send(Event {
+                generation: generation.get(),
+                event,
+            })
+            .is_ok()
+        {
+            (self.notify)();
+        }
     }
 
     fn disconnected(&self, generation: &Cell<u64>) {
@@ -503,14 +527,18 @@ impl Worker {
         let socket = transport.socket().try_clone().map_err(|e| e.to_string())?;
         let watched = transport.socket().try_clone().map_err(|e| e.to_string())?;
         let mut client = Client::new(self.cfg.clone(), transport, (self.make)());
-        let (events, ink_generation) = (self.events.clone(), generation.clone());
+        let (events, notify, ink_generation) = (self.events.clone(), self.notify.clone(), generation.clone());
         client.set_overlay(Box::new(move |ink, target| {
-            events
+            let sent = events
                 .send(Event {
                     generation: ink_generation.get(),
                     event: AssistantEvent::Ink(*ink, target),
                 })
-                .is_ok()
+                .is_ok();
+            if sent {
+                notify();
+            }
+            sent
         }));
         let stop = self.stop.clone();
         client.set_user_monitor(Box::new(move || {

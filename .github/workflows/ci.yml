@@ -169,10 +169,10 @@ jobs:
     container:
       image: archlinux:base-devel
     steps:
-      - name: System packages (Qt 6, LayerShellQt, KF6 WindowSystem, rustup, lld, Python for the brain)
+      - name: System packages (Qt 6, LayerShellQt, KF6 WindowSystem, rustup, lld, Python, a font for offscreen text)
         run: |
           pacman -Syu --noconfirm --needed rustup lld qt6-base qt6-declarative qt6-speech \
-            qt6-multimedia qt6-shadertools qt6-svg layer-shell-qt kwindowsystem python
+            qt6-multimedia qt6-shadertools qt6-svg layer-shell-qt kwindowsystem python ttf-dejavu
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
