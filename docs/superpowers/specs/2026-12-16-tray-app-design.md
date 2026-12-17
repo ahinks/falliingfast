@@ -297,6 +297,17 @@ shadow. They differ in tokens:
 Exact light values for Liquid Glass come from `Main.dc.html`; exact dark
 values from `Smoke.dc.html`. Animations pause when the window is hidden.
 
+Readability floor (owner decision, after the Task 10 renders): AA text
+contrast must hold over any wallpaper, including pure white or black, so a
+separate floor layer sits under the tint. Without blur behind (TintOnly:
+no compositor blur, or the platform refuses it) the floor is strong enough
+on its own (about 0.69 opaque for Liquid Glass and 0.82 for Smoked, as
+rendered in Task 10). **With blur behind (KWin or Acrylic) the glass is
+clearer**: the floor drops to the least value that still passes 4.5:1
+over a blurred worst-case wallpaper, with the sheen at its peak. The
+contrast check measures both cases. Task 12 switches the floor when it
+knows the blur kind.
+
 Choosing the look (Settings, "Look"): **Follow system** (default: light
 mode uses Liquid Glass, dark mode uses Smoked glass), **Liquid Glass**,
 or **Smoked glass**. The change applies at once to the popover, overlay,
