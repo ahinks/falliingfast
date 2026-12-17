@@ -104,8 +104,20 @@ impl Lease {
     }
 }
 
-/// The one OS input backend, shared by the assistants' threads.
-pub type SharedInput = Arc<Mutex<Box<dyn Input + Send>>>;
+/// The one OS input backend and who posted to it last. A backend keeps one
+/// set of held keys and buttons, filled only by Drive (Background posts hold
+/// nothing in the real backends), so what it holds is its last poster's.
+pub struct OsInput {
+    backend: Box<dyn Input + Send>,
+    owner: Option<Holder>,
+}
+
+/// The OS input backend, shared by the assistants' threads.
+pub type SharedInput = Arc<Mutex<OsInput>>;
+
+pub fn shared_input(backend: Box<dyn Input + Send>) -> SharedInput {
+    Arc::new(Mutex::new(OsInput { backend, owner: None }))
+}
 
 /// One assistant's view of the shared input backend: it posts only while the
 /// assistant holds a grant for the mode and target.
@@ -113,31 +125,29 @@ pub struct LeasedInput {
     inner: SharedInput,
     lease: Arc<Mutex<Lease>>,
     id: AssistantId,
-    /// It posted since it last let go, so what the inner backend holds is
-    /// its own. Without this, a refused post (after which core releases
-    /// everything) would let go of the holder's keys mid-drag.
-    posted: bool,
 }
 
 impl LeasedInput {
     pub fn new(inner: SharedInput, lease: Arc<Mutex<Lease>>, id: AssistantId) -> LeasedInput {
-        LeasedInput {
-            inner,
-            lease,
-            id,
-            posted: false,
-        }
+        LeasedInput { inner, lease, id }
     }
 
     /// A panic in another assistant's post must not stop this one letting go.
-    fn inner(&self) -> MutexGuard<'_, Box<dyn Input + Send>> {
+    fn inner(&self) -> MutexGuard<'_, OsInput> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What the backend holds is this assistant's: it posted last. Without
+    /// this check, a refused post (after which core releases everything)
+    /// would let go of another holder's keys mid-drag.
+    fn owns(&self, os: &OsInput) -> bool {
+        os.owner == Some(Holder::Assistant(self.id))
     }
 }
 
 impl Input for LeasedInput {
     fn name(&self) -> &'static str {
-        self.inner().name()
+        self.inner().backend.name()
     }
 
     /// The lease is checked, not held, while posting: a stop during a post
@@ -153,21 +163,24 @@ impl Input for LeasedInput {
         if !granted {
             return Err(REFUSED.into());
         }
-        self.posted = true;
-        self.inner().post(events, mode, target)
+        let mut os = self.inner();
+        os.owner = Some(Holder::Assistant(self.id));
+        os.backend.post(events, mode, target)
     }
 
     fn held(&self) -> Vec<String> {
-        if self.posted { self.inner().held() } else { Vec::new() }
+        let os = self.inner();
+        if self.owns(&os) { os.backend.held() } else { Vec::new() }
     }
 
     /// Lets go of what it holds, with or without a grant now.
     fn release_all(&mut self) -> Result<Vec<String>, String> {
-        if !self.posted {
+        let mut os = self.inner();
+        if !self.owns(&os) {
             return Ok(Vec::new());
         }
-        let released = self.inner().release_all()?;
-        self.posted = false;
+        let released = os.backend.release_all()?;
+        os.owner = None;
         Ok(released)
     }
 }
@@ -178,6 +191,7 @@ mod tests {
 
     use freefall_client_core::backend::Backends;
     use freefall_client_core::fakes;
+    use freefall_client_core::lines::Button;
     use freefall_client_core::plan::Held;
     use freefall_client_core::safety::{ConfirmPolicy, Decision, UserEvent, UserEventKind};
     use freefall_client_core::transport::{Incoming, MemTransport, Transport, mem_pair};
@@ -217,7 +231,7 @@ mod tests {
             self.0.lock().expect("not poisoned")
         }
         fn shared(&self) -> SharedInput {
-            Arc::new(Mutex::new(Box::new(self.clone())))
+            shared_input(Box::new(self.clone()))
         }
     }
 
@@ -413,6 +427,71 @@ mod tests {
             LeaseDecision::Granted,
             "the next task asks afresh"
         );
+    }
+
+    /// A late command after a stop: the former holder's refused post makes
+    /// core release everything, which must not reach the new holder's keys.
+    #[test]
+    fn a_former_holder_never_releases_the_new_holders_keys() {
+        let os = Recorder::default();
+        let inner = os.shared();
+        let lease = Arc::new(Mutex::new(Lease::new()));
+        let mut first = LeasedInput::new(inner.clone(), lease.clone(), FIRST);
+        let mut second = LeasedInput::new(inner, lease.clone(), SECOND);
+        lease.lock().unwrap().request(FIRST, Mode::Drive, None);
+        let click = [
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ];
+        assert!(first.post(&click, Mode::Drive, None).is_ok());
+
+        lease.lock().unwrap().stop_all();
+        assert_eq!(
+            lease.lock().unwrap().request(SECOND, Mode::Drive, None),
+            LeaseDecision::Granted
+        );
+        assert!(second.post(&key_down("shift"), Mode::Drive, None).is_ok());
+
+        assert_eq!(first.post(&key_down("a"), Mode::Drive, None), Err(REFUSED.to_string()));
+        assert!(
+            first.held().is_empty(),
+            "the new holder's keys are not the former one's"
+        );
+        assert_eq!(first.release_all(), Ok(Vec::new()));
+        assert_eq!(os.seen().held.names(), ["shift"], "still held mid-drag");
+        assert_eq!(second.held(), ["shift"]);
+        assert_eq!(second.release_all(), Ok(vec!["shift".to_string()]));
+        assert!(os.seen().held.is_empty());
+    }
+
+    /// Two Background holders on different apps share the one backend.
+    #[test]
+    fn background_holders_keep_each_others_keys() {
+        let os = Recorder::default();
+        let inner = os.shared();
+        let lease = Arc::new(Mutex::new(Lease::new()));
+        let mut first = LeasedInput::new(inner.clone(), lease.clone(), FIRST);
+        let mut second = LeasedInput::new(inner, lease.clone(), SECOND);
+        {
+            let mut l = lease.lock().unwrap();
+            l.request(FIRST, Mode::Background, Some(MAIL));
+            l.request(SECOND, Mode::Background, Some(NOTES));
+        }
+        assert!(first.post(&key_down("a"), Mode::Background, Some(MAIL)).is_ok());
+        assert!(second.post(&key_down("control"), Mode::Background, Some(NOTES)).is_ok());
+
+        // The first one strays onto the other app: refused, then core releases.
+        assert_eq!(
+            first.post(&key_down("b"), Mode::Background, Some(NOTES)),
+            Err(REFUSED.to_string())
+        );
+        assert!(first.held().is_empty());
+        assert_eq!(first.release_all(), Ok(Vec::new()));
+        assert!(
+            os.seen().held.names().contains(&"control".to_string()),
+            "the other app's keys stay held"
+        );
+        assert!(second.held().contains(&"control".to_string()));
     }
 
     /// The brain's end of an in-memory session.

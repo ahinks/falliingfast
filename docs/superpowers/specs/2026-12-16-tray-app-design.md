@@ -190,7 +190,7 @@ assistant keeps its mode until its task ends; a queued request that needs
 another mode waits for that. Words never change the mode.
 
 Automatic close: an extra assistant (not the first) closes 5 seconds
-after it completes, unless hovered or it still shows something on screen.
+after it completes or is stopped, unless hovered or it still shows something on screen.
 Hovering pauses the timer; the × closes it at once. The first assistant
 never closes by itself.
 
