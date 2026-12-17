@@ -33,8 +33,10 @@ allow = [
   "IJG",
 ]
 # zlib License, permissive (OSI, FSF free), for foldhash only (through cxx in the tray app).
+# BSD-3-Clause, permissive (OSI, FSF free), for subtle only (through keyring's Secret Service client in the tray app).
 exceptions = [
   { crate = "foldhash", allow = ["Zlib"] },
+  { crate = "subtle", allow = ["BSD-3-Clause"] },
 ]
 # r-efi is offered as MIT OR Apache-2.0 OR LGPL-2.1-or-later; we take MIT or Apache-2.0.
 

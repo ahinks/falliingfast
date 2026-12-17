@@ -5,8 +5,11 @@
 
 pub mod app;
 pub mod assistant;
+pub mod brain;
 pub mod capture;
 pub mod coordinator;
 pub mod cue;
 pub mod lease;
 pub mod platform_flags;
+pub mod secrets;
+pub mod settings;

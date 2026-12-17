@@ -1,0 +1,618 @@
+//! The tray's settings: a TOML file in the OS config folder, never a key. Keys
+//! live in the OS keyring (`secrets.rs`); this module also decides which of
+//! them, and which addresses, the brain the app starts gets in its environment.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::secrets::Secrets;
+
+pub const CLEARTEXT_COPY: &str =
+    "Screenshots would cross your network unencrypted. Use https, an SSH tunnel, or allow it below.";
+pub const CREDENTIALS_COPY: &str =
+    "Remove the user name and password from the address. Put keys in Freefall's key settings instead.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Look {
+    #[default]
+    FollowSystem,
+    LiquidGlass,
+    SmokedGlass,
+}
+
+/// Which Dexter server steers clicks. `Auto` follows `Settings::auto_pointer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PointerMode {
+    #[default]
+    Auto,
+    Off,
+    /// Index into `Settings::dexter_servers`.
+    Fixed(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalServer {
+    /// `ollama`, `lmstudio`, `vllm` or `openai-compatible`.
+    pub vendor: String,
+    /// Empty = the brain's default for that vendor.
+    pub address: String,
+    pub allow_cleartext: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DexterServer {
+    pub name: String,
+    /// `ws://host:port/ws` or `wss://...`.
+    pub url: String,
+    pub allow_cleartext: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// A provider name from `PROVIDERS`.
+    pub provider: String,
+    /// Empty = the provider's default model.
+    pub model: String,
+    pub confirm_countdown_s: f64,
+    pub ptt_key: String,
+    pub start_at_login: bool,
+    pub look: Look,
+    pub speak_replies: bool,
+    pub drive_consent: bool,
+    pub local: LocalServer,
+    pub pointer: PointerMode,
+    pub dexter_servers: Vec<DexterServer>,
+    pub mcp_http: bool,
+    /// The server Auto picked (set by the pointer timing check, never saved).
+    #[serde(skip)]
+    pub auto_pointer: Option<usize>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            provider: PROVIDERS[0].name.into(),
+            model: String::new(),
+            confirm_countdown_s: 10.0,
+            ptt_key: "Ctrl+Space".into(),
+            start_at_login: false,
+            look: Look::default(),
+            speak_replies: true,
+            drive_consent: false,
+            local: LocalServer {
+                vendor: "ollama".into(),
+                ..LocalServer::default()
+            },
+            pointer: PointerMode::default(),
+            dexter_servers: Vec::new(),
+            mcp_http: false,
+            auto_pointer: None,
+        }
+    }
+}
+
+/// A provider the app offers: same names, vendors, key names and default
+/// models as `app/Sources/FreefallCore/BrainLaunch.swift`.
+pub struct Provider {
+    pub name: &'static str,
+    /// The brain's spec prefix.
+    pub vendor: &'static str,
+    /// Keyring account = environment variable name; `None` needs no key.
+    pub key_account: Option<&'static str>,
+    pub default_model: &'static str,
+    pub key_hint: &'static str,
+}
+
+pub const PROVIDERS: [Provider; 8] = [
+    Provider {
+        name: "OpenRouter",
+        vendor: "openrouter",
+        key_account: Some("OPENROUTER_API_KEY"),
+        default_model: "google/gemini-3.1-flash-lite",
+        key_hint: "One key for many models: openrouter.ai/keys",
+    },
+    Provider {
+        name: "OpenAI",
+        vendor: "openai",
+        key_account: Some("OPENAI_API_KEY"),
+        default_model: "gpt-6-luna",
+        key_hint: "platform.openai.com/api-keys",
+    },
+    Provider {
+        name: "Anthropic",
+        vendor: "anthropic",
+        key_account: Some("ANTHROPIC_API_KEY"),
+        default_model: "claude-haiku-5-5",
+        key_hint: "console.anthropic.com/settings/keys",
+    },
+    Provider {
+        name: "Gemini",
+        vendor: "gemini",
+        key_account: Some("GEMINI_API_KEY"),
+        default_model: "gemini-3.1-flash-lite",
+        key_hint: "aistudio.google.com/apikey",
+    },
+    Provider {
+        name: "DeepSeek",
+        vendor: "deepseek",
+        key_account: Some("DEEPSEEK_API_KEY"),
+        default_model: "deepseek-flash",
+        key_hint: "platform.deepseek.com/api_keys",
+    },
+    Provider {
+        name: "Local",
+        vendor: "ollama",
+        key_account: None,
+        default_model: "qwen2.5vl:7b",
+        key_hint: "Runs on this computer or your network, no key needed",
+    },
+    Provider {
+        name: "ChatGPT plan",
+        vendor: "chatgpt",
+        key_account: None,
+        default_model: "default",
+        key_hint: "Uses your own Codex CLI (codex login), no API key",
+    },
+    Provider {
+        name: "Demo",
+        vendor: "fake",
+        key_account: None,
+        default_model: "demo",
+        key_hint: "A scripted model for a first look: no key, no network",
+    },
+];
+
+/// Unknown names fall back to the first provider, like the Mac app.
+pub fn provider(name: &str) -> &'static Provider {
+    PROVIDERS
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(name))
+        .unwrap_or(&PROVIDERS[0])
+}
+
+/// Keyring account of one Dexter server's key (the brain reads `FREEFALL_DEXTER_KEY`).
+pub fn dexter_key_account(server_name: &str) -> String {
+    format!("FREEFALL_DEXTER_KEY:{server_name}")
+}
+
+const LOCAL_VENDORS: [&str; 4] = ["ollama", "lmstudio", "vllm", "openai-compatible"];
+
+/// The brain's `--provider` value, e.g. `openrouter:google/gemini-3.1-flash-lite`.
+pub fn spec(s: &Settings) -> String {
+    let p = provider(&s.provider);
+    let vendor = if p.name == "Local" {
+        local_vendor(&s.local)
+    } else {
+        p.vendor
+    };
+    let model = s.model.trim();
+    format!("{vendor}:{}", if model.is_empty() { p.default_model } else { model })
+}
+
+fn local_vendor(local: &LocalServer) -> &'static str {
+    LOCAL_VENDORS
+        .iter()
+        .copied()
+        .find(|v| *v == local.vendor)
+        .unwrap_or("ollama")
+}
+
+/// The Dexter server the brain gets, if any: the fixed one, or Auto's pick.
+pub fn pointer_server(s: &Settings) -> Option<&DexterServer> {
+    let index = match s.pointer {
+        PointerMode::Off => return None,
+        PointerMode::Auto => s.auto_pointer?,
+        PointerMode::Fixed(i) => i,
+    };
+    s.dexter_servers.get(index)
+}
+
+/// What the brain the app starts gets in its environment (on top of the app's
+/// own): keys (child process only, never arguments or files), their names,
+/// the exit-with-app switch, the local address and the pointer lane.
+pub fn brain_env(s: &Settings, secrets: &Secrets) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    let give = |env: &mut Vec<(String, String)>, names: &mut Vec<String>, name: &str, value: String| {
+        if !value.is_empty() {
+            names.push(name.to_owned());
+            env.push((name.to_owned(), value));
+        }
+    };
+    let p = provider(&s.provider);
+    // The OpenAI key also serves push-to-talk speech-to-text and the safety checker.
+    for account in [p.key_account, Some("OPENAI_API_KEY")].into_iter().flatten() {
+        if names.iter().any(|n| n == account) {
+            continue;
+        }
+        if let Ok(Some(v)) = secrets.get(account) {
+            give(&mut env, &mut names, account, v);
+        }
+    }
+
+    if p.name == "Local" && !s.local.address.trim().is_empty() && !address_refused(&s.local.address) {
+        let vendor = local_vendor(&s.local).to_uppercase().replace('-', "_");
+        env.push((format!("FREEFALL_{vendor}_BASE_URL"), s.local.address.trim().to_owned()));
+        if s.local.allow_cleartext {
+            env.push(("FREEFALL_ALLOW_CLEARTEXT_BASE_URL".into(), "1".into()));
+        }
+    }
+    let mut dexter_key = None;
+    if let Some(server) = pointer_server(s).filter(|d| !d.url.trim().is_empty() && !address_refused(&d.url)) {
+        env.push(("FREEFALL_POINTER".into(), "dexter".into()));
+        env.push(("FREEFALL_DEXTER_URL".into(), server.url.trim().to_owned()));
+        if server.allow_cleartext {
+            env.push(("FREEFALL_DEXTER_ALLOW_CLEARTEXT".into(), "1".into()));
+        }
+        if let Ok(Some(k)) = secrets.get(&dexter_key_account(&server.name)) {
+            dexter_key = Some(k);
+        }
+    }
+    if let Some(k) = dexter_key {
+        give(&mut env, &mut names, "FREEFALL_DEXTER_KEY", k);
+    }
+
+    names.sort();
+    env.push(("FREEFALL_APP_KEYS".into(), names.join(",")));
+    env.push(("FREEFALL_EXIT_WITH_APP".into(), "1".into()));
+    env.push(("PYTHONUNBUFFERED".into(), "1".into()));
+    env
+}
+
+/// True for an address with a user name or password: refused, as the brain does.
+pub fn address_refused(url: &str) -> bool {
+    authority(url).is_some_and(|a| a.contains('@'))
+}
+
+/// Copy to show next to an address field, if it needs any: plain `http://` or
+/// `ws://` to a host that is not this computer, or credentials in the address.
+pub fn address_warning(url: &str) -> Option<&'static str> {
+    if address_refused(url) {
+        return Some(CREDENTIALS_COPY);
+    }
+    let scheme = url.trim().split("://").next().unwrap_or("").to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "ws") {
+        return None;
+    }
+    let host = host_of(authority(url)?);
+    (!is_loopback(host)).then_some(CLEARTEXT_COPY)
+}
+
+fn authority(url: &str) -> Option<&str> {
+    let rest = url.trim().split_once("://")?.1;
+    Some(rest.split(['/', '?', '#']).next().unwrap_or(""))
+}
+
+fn host_of(authority: &str) -> &str {
+    if let Some(v6) = authority.strip_prefix('[') {
+        return v6.split(']').next().unwrap_or("");
+    }
+    authority.split(':').next().unwrap_or("")
+}
+
+fn is_loopback(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    host == "localhost" || host == "::1" || host.strip_prefix("127.").is_some_and(|r| r.split('.').count() == 3)
+}
+
+// ---------------------------------------------------------------- files
+
+fn home() -> Option<PathBuf> {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
+}
+
+fn env_dir(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute())
+}
+
+/// `~/.config/freefall/tray.toml`, or `%APPDATA%\Freefall\tray.toml`.
+pub fn settings_path() -> Option<PathBuf> {
+    if cfg!(windows) {
+        env_dir("APPDATA").map(|d| d.join("Freefall").join("tray.toml"))
+    } else {
+        let base = env_dir("XDG_CONFIG_HOME").or_else(|| home().map(|h| h.join(".config")))?;
+        Some(base.join("freefall").join("tray.toml"))
+    }
+}
+
+/// The brain's log (keys scrubbed before they are written).
+pub fn brain_log_path() -> Option<PathBuf> {
+    if cfg!(windows) {
+        env_dir("LOCALAPPDATA").map(|d| d.join("Freefall").join("brain.log"))
+    } else {
+        let base = env_dir("XDG_STATE_HOME").or_else(|| home().map(|h| h.join(".local").join("state")))?;
+        Some(base.join("freefall").join("brain.log"))
+    }
+}
+
+impl Settings {
+    /// A missing file is the defaults; a broken one is an error to show.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => toml::from_str(&text).map_err(|e| format!("Settings file is not valid: {e}")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!("Could not read settings: {e}")),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let text = toml::to_string_pretty(self).map_err(|e| format!("Could not write settings: {e}"))?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+        }
+        std::fs::write(path, text).map_err(|e| format!("Could not write settings: {e}"))
+    }
+}
+
+// ---------------------------------------------------------------- start at login
+
+/// Linux: `~/.config/autostart/freefall-tray.desktop`; Windows: the per-user Run key.
+pub fn apply_start_at_login(on: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows_run_key(on)
+    }
+    #[cfg(not(windows))]
+    {
+        let home = home().ok_or("Could not find your home folder.")?;
+        let exe = std::env::current_exe().map_err(|e| format!("Could not find the app: {e}"))?;
+        write_autostart(&home, on, &exe)
+    }
+}
+
+#[cfg(not(windows))]
+fn write_autostart(home: &Path, on: bool, exe: &Path) -> Result<(), String> {
+    let file = home.join(".config").join("autostart").join("freefall-tray.desktop");
+    if !on {
+        return match std::fs::remove_file(&file) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("Could not turn off start at login: {e}")),
+        };
+    }
+    let exec = exe.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
+    let entry = format!(
+        "[Desktop Entry]\nType=Application\nName=Freefall\nExec=\"{exec}\"\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+    );
+    std::fs::create_dir_all(file.parent().unwrap_or(home))
+        .and_then(|()| std::fs::write(&file, entry))
+        .map_err(|e| format!("Could not turn on start at login: {e}"))
+}
+
+#[cfg(windows)]
+fn windows_run_key(on: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    let exe = std::env::current_exe().map_err(|e| format!("Could not find the app: {e}"))?;
+    let mut cmd = std::process::Command::new("reg");
+    if on {
+        cmd.args(["add", KEY, "/v", "Freefall", "/t", "REG_SZ", "/f", "/d"])
+            .arg(format!("\"{}\"", exe.display()));
+    } else {
+        cmd.args(["delete", KEY, "/v", "Freefall", "/f"]);
+    }
+    let out = cmd
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|e| format!("Could not change start at login: {e}"))?;
+    // Deleting a value that is not there is fine.
+    if out.status.success() || !on {
+        return Ok(());
+    }
+    Err("Could not change start at login.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: &str = "sk-or-v1-0123456789abcdef";
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("freefall-settings-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn get<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        env.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn settings_round_trip() {
+        let dir = temp("round-trip");
+        let path = dir.join("nested").join("tray.toml");
+        let mut s = Settings {
+            provider: "Local".into(),
+            model: "qwen2.5vl:7b".into(),
+            confirm_countdown_s: 6.5,
+            look: Look::SmokedGlass,
+            drive_consent: true,
+            pointer: PointerMode::Fixed(1),
+            mcp_http: true,
+            ..Settings::default()
+        };
+        s.local = LocalServer {
+            vendor: "vllm".into(),
+            address: "https://box.lan:8000/v1".into(),
+            allow_cleartext: false,
+        };
+        s.dexter_servers = vec![
+            DexterServer {
+                name: "home".into(),
+                url: "ws://192.168.1.5:8770/ws".into(),
+                allow_cleartext: true,
+            },
+            DexterServer {
+                name: "here".into(),
+                url: "ws://127.0.0.1:8770/ws".into(),
+                allow_cleartext: false,
+            },
+        ];
+        s.save(&path).unwrap();
+        assert_eq!(Settings::load(&path).unwrap(), s);
+        for mode in [PointerMode::Auto, PointerMode::Off] {
+            s.pointer = mode;
+            s.save(&path).unwrap();
+            assert_eq!(Settings::load(&path).unwrap().pointer, mode);
+        }
+        assert_eq!(Settings::load(&dir.join("missing.toml")).unwrap(), Settings::default());
+        std::fs::write(&path, "look = [").unwrap();
+        assert!(Settings::load(&path).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn local_needs_no_key_and_keys_go_only_to_the_environment() {
+        let secrets = Secrets::in_memory();
+        let local = Settings {
+            provider: "Local".into(),
+            ..Settings::default()
+        };
+        let env = brain_env(&local, &secrets);
+        assert_eq!(get(&env, "FREEFALL_APP_KEYS"), Some(""));
+        assert_eq!(get(&env, "FREEFALL_EXIT_WITH_APP"), Some("1"));
+        assert_eq!(spec(&local), "ollama:qwen2.5vl:7b");
+
+        secrets.set("OPENROUTER_API_KEY", KEY).unwrap();
+        let env = brain_env(&Settings::default(), &secrets);
+        assert_eq!(get(&env, "OPENROUTER_API_KEY"), Some(KEY));
+        assert_eq!(get(&env, "FREEFALL_APP_KEYS"), Some("OPENROUTER_API_KEY"));
+        assert_eq!(spec(&Settings::default()), "openrouter:google/gemini-3.1-flash-lite");
+    }
+
+    #[test]
+    fn remote_http_warns_and_sets_cleartext_only_when_allowed() {
+        for url in [
+            "http://192.168.1.20:11434/v1",
+            "http://box.lan:8000/v1",
+            "ws://10.0.0.2:8770/ws",
+        ] {
+            assert_eq!(address_warning(url), Some(CLEARTEXT_COPY), "{url}");
+        }
+        for url in [
+            "https://box.lan/v1",
+            "http://localhost:11434/v1",
+            "http://127.0.0.1:1234/v1",
+            "http://[::1]:8000/v1",
+            "wss://box.lan/ws",
+        ] {
+            assert_eq!(address_warning(url), None, "{url}");
+        }
+
+        let secrets = Secrets::in_memory();
+        let mut s = Settings {
+            provider: "Local".into(),
+            ..Settings::default()
+        };
+        s.local = LocalServer {
+            vendor: "lmstudio".into(),
+            address: "http://192.168.1.20:1234/v1".into(),
+            allow_cleartext: false,
+        };
+        let env = brain_env(&s, &secrets);
+        assert_eq!(
+            get(&env, "FREEFALL_LMSTUDIO_BASE_URL"),
+            Some("http://192.168.1.20:1234/v1")
+        );
+        assert_eq!(get(&env, "FREEFALL_ALLOW_CLEARTEXT_BASE_URL"), None);
+        s.local.allow_cleartext = true;
+        assert_eq!(
+            get(&brain_env(&s, &secrets), "FREEFALL_ALLOW_CLEARTEXT_BASE_URL"),
+            Some("1")
+        );
+        s.local.vendor = "openai-compatible".into();
+        assert!(get(&brain_env(&s, &secrets), "FREEFALL_OPENAI_COMPATIBLE_BASE_URL").is_some());
+        s.local.address.clear();
+        assert!(brain_env(&s, &secrets).iter().all(|(k, _)| !k.ends_with("_BASE_URL")));
+    }
+
+    #[test]
+    fn credentials_in_an_address_are_refused() {
+        for url in [
+            "https://me:secret@box.lan/v1",
+            "http://token@127.0.0.1:8000/v1",
+            "ws://u:p@host/ws",
+        ] {
+            assert!(address_refused(url), "{url}");
+            assert_eq!(address_warning(url), Some(CREDENTIALS_COPY), "{url}");
+        }
+        assert!(!address_refused("https://box.lan/v1?x=a@b"));
+        let mut s = Settings {
+            provider: "Local".into(),
+            ..Settings::default()
+        };
+        s.local.address = "https://me:secret@box.lan/v1".into();
+        let env = brain_env(&s, &Secrets::in_memory());
+        assert!(env.iter().all(|(_, v)| !v.contains("secret")));
+    }
+
+    #[test]
+    fn dexter_sets_the_pointer_env_for_the_chosen_server_and_nothing_when_off_or_none_chosen() {
+        let secrets = Secrets::in_memory();
+        secrets.set(&dexter_key_account("home"), "dexter-secret-1").unwrap();
+        let mut s = Settings {
+            dexter_servers: vec![
+                DexterServer {
+                    name: "here".into(),
+                    url: "ws://127.0.0.1:8770/ws".into(),
+                    allow_cleartext: false,
+                },
+                DexterServer {
+                    name: "home".into(),
+                    url: "ws://192.168.1.5:8770/ws".into(),
+                    allow_cleartext: true,
+                },
+            ],
+            ..Settings::default()
+        };
+        let none = |env: &[(String, String)]| {
+            env.iter()
+                .all(|(k, _)| !k.starts_with("FREEFALL_DEXTER") && k != "FREEFALL_POINTER")
+        };
+
+        s.pointer = PointerMode::Auto; // Auto chose none
+        assert!(none(&brain_env(&s, &secrets)));
+        s.pointer = PointerMode::Off;
+        s.auto_pointer = Some(1);
+        assert!(none(&brain_env(&s, &secrets)));
+        s.pointer = PointerMode::Fixed(7); // not in the list
+        assert!(none(&brain_env(&s, &secrets)));
+
+        s.pointer = PointerMode::Fixed(1);
+        let env = brain_env(&s, &secrets);
+        assert_eq!(get(&env, "FREEFALL_POINTER"), Some("dexter"));
+        assert_eq!(get(&env, "FREEFALL_DEXTER_URL"), Some("ws://192.168.1.5:8770/ws"));
+        assert_eq!(get(&env, "FREEFALL_DEXTER_KEY"), Some("dexter-secret-1"));
+        assert_eq!(get(&env, "FREEFALL_DEXTER_ALLOW_CLEARTEXT"), Some("1"));
+        assert_eq!(get(&env, "FREEFALL_APP_KEYS"), Some("FREEFALL_DEXTER_KEY"));
+
+        s.pointer = PointerMode::Auto; // Auto chose the loopback one
+        s.auto_pointer = Some(0);
+        let env = brain_env(&s, &secrets);
+        assert_eq!(get(&env, "FREEFALL_DEXTER_URL"), Some("ws://127.0.0.1:8770/ws"));
+        assert_eq!(get(&env, "FREEFALL_DEXTER_ALLOW_CLEARTEXT"), None);
+        assert_eq!(get(&env, "FREEFALL_DEXTER_KEY"), None);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn start_at_login_writes_and_removes_the_entry() {
+        let home = temp("autostart");
+        let file = home.join(".config/autostart/freefall-tray.desktop");
+        let exe = Path::new("/opt/freefall/freefall-tray");
+        write_autostart(&home, true, exe).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("Exec=\"/opt/freefall/freefall-tray\"") && text.contains("[Desktop Entry]"));
+        write_autostart(&home, true, exe).unwrap();
+        write_autostart(&home, false, exe).unwrap();
+        assert!(!file.exists());
+        write_autostart(&home, false, exe).unwrap();
+        let _ = std::fs::remove_dir_all(home);
+    }
+}
