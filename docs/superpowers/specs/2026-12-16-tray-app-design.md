@@ -467,6 +467,74 @@ fades only.
   is in use by another program."
 - The tray stops the child on quit and when the switch goes off.
 
+### Saving tokens (owner request, ideas from OpenDive)
+
+OpenDive (github.com/elreco/opendive, MIT, at 59ac2ae) showed three ideas
+worth having. Freefall reimplements them; no OpenDive code is copied, and
+`clients/tray/THIRD_PARTY_NOTICES.md` credits the ideas.
+
+1. **Instant commands.** The brain already matches a small grammar before
+   any model call (`src/freefall/instant.py`: open, scroll, page, tabs,
+   zoom, press, click, type, again). The tray inherits it. Additions:
+   - Saved workflows (brain change 4): `save workflow <name> [<steps>]`,
+     `run workflow <name> [with <value> | <json>]`, `list workflows`,
+     `delete workflow <name>`. A workflow is a JSON array of at most 8
+     instant steps, plus `wait` (400 ms), `wait for <name>` (an accessible
+     control with that name appears, up to 4 s), `click <name>` (looked up
+     again by accessible name just before the click) and `expect <name>`
+     (checked once). `{{field}}` fills typed values, which stay literal.
+     A failed check stops the rest; completed steps stay. Every step runs
+     through the safety gate and the session's mode like any model line.
+     Stored as `~/.freefall/workflows.json` (names and step templates only).
+   - The tray marks a request that ran without a model with an "Instant"
+     badge.
+2. **Activity and cost.** The brain adds an optional `usage` object to
+   `task.updated` (brain change 5): `model_calls`, `input_tokens`,
+   `output_tokens`, `cost_usd` (only when the provider reports it, as
+   OpenRouter does; never estimated from a price table), `elapsed_ms`,
+   `instant` (true when no model ran) and `pointer` (`dexter`, `vlm` or
+   absent). Missing numbers stay missing. The popover's Activity view keeps
+   the last 50 requests in memory: title, steps, time, tokens, cost if
+   known, and the badges Instant, Dexter or Local pointer. Clear and quit
+   discard it.
+3. **One-shot local pointer** (brain change 6): a second pointer kind,
+   `pointer = "vlm:<vendor>:<model>"`, for example
+   `vlm:ollama:qwen3-vl:2b-instruct`. For `point "<instruction>"` it sends
+   the target app's newest frame to that local vision model once, asks for
+   one coordinate pair as JSON, and returns a single click (or move) line
+   through the safety gate. Same privacy rules as Dexter (Private mode
+   only, loopback or https, the unencrypted-network switch). Unlike Dexter
+   it needs no 133 ms loop, so 1 to 3 s per click on a CPU, NPU or
+   integrated GPU is usable. OpenDive's own test put Qwen3-VL 2B on Ollama
+   at about 1.1 s with 7 of 7 targets hit (their hardware, not measured
+   here).
+
+Auto pointer tiers (extends Pointer model): (1) a Dexter candidate under
+700 ms per step; else (2) the local one-shot pointer if a vision model is
+set up and one point takes under 3 s; else (3) off, and the planner aims
+its own clicks. `freefall pointer-time` times both kinds.
+
+### Local engines from the tray (owner request)
+
+Settings, "Local engines", installs and removes engines the owner picks;
+nothing is downloaded without that click.
+- **Dexter-1 (download):** a managed environment under the app's data
+  folder: dexter-server at a pinned commit, the PyTorch build that matches
+  the hardware (CUDA on NVIDIA, ROCm on AMD Linux, CPU otherwise) and the
+  weights at a pinned revision (4.4 GB, sha256 checked). The tray starts it
+  on `ws://127.0.0.1:8770/ws` only when Auto chooses it and stops it on
+  quit. Right after install it times one step and says plainly if this PC
+  is too slow (measured here: 9 to 11 s per step on a 4-core CPU), offering
+  removal. Running Dexter on Intel or AMD NPUs is the separate OpenVINO
+  project.
+- **Small pointer model:** if Ollama is installed, one click runs
+  `ollama pull qwen3-vl:2b-instruct` and sets the pointer to it; without
+  Ollama, Settings links to its download page.
+- Local planners (Ollama, LM Studio, vLLM, OpenAI-compatible) stay as in
+  "Providers and local models".
+- Every download shows its size first, can be cancelled, and is verified
+  before use. Telemetry of bundled third-party runtimes is switched off.
+
 ## Brain changes
 
 1. `src/freefall/server/__init__.py` `Hub.control`: with several sessions
@@ -476,6 +544,10 @@ fades only.
 3. `freefall pointer-time --url URL`: times one Dexter step with a
    synthetic blank frame for the tray's Auto pointer mode (see Pointer
    model).
+4. Saved workflows in the instant grammar (see Saving tokens).
+5. Optional `usage` on `task.updated` (protocol spec, Rust core and the
+   Swift text check updated together).
+6. The one-shot `vlm:` pointer, and `pointer-time` for it.
 
 All with tests.
 
