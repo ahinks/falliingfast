@@ -123,12 +123,14 @@ impl BrainSupervisor {
         TcpStream::connect_timeout(&([127, 0, 0, 1], self.port).into(), Duration::from_millis(250)).is_ok()
     }
 
+    /// Blocks (polls up to the start timeout, 20 s by default): call it off the GUI thread.
+    ///
     /// A brain to connect to: the one we started (restarted when the model,
     /// a key or the pointer changed), one already listening (left alone), or
     /// a new one.
     pub fn ensure(&mut self, settings: &Settings) -> Result<BrainUrl, BrainError> {
         let provider = settings::provider(&settings.provider);
-        let env = settings::brain_env(settings, &self.secrets);
+        let env = settings::brain_env(settings, &self.secrets).map_err(BrainError::DidNotStart)?;
         let serve = self.serve_args(settings);
         let fingerprint = fingerprint(&self.command, &serve, &env);
 
@@ -154,13 +156,14 @@ impl BrainSupervisor {
         self.start(&serve, env, fingerprint)
     }
 
-    /// Stop our own brain (if any) and start it again.
+    /// Stop our own brain (if any) and start it again. Blocks like `ensure`.
     pub fn restart(&mut self, settings: &Settings) -> Result<BrainUrl, BrainError> {
         self.stop();
         self.ensure(settings)
     }
 
     /// Stop the brain this app started; a brain someone else started stays.
+    /// Blocks up to about 3 s (grace period, then kill): off the GUI thread.
     pub fn stop(&mut self) {
         let Some(mut own) = self.own.take() else { return };
         drop(own.stdin.take());
@@ -172,9 +175,7 @@ impl BrainSupervisor {
             let _ = own.child.kill();
             let _ = own.child.wait();
         }
-        for reader in own.readers.drain(..) {
-            let _ = reader.join();
-        }
+        join_briefly(&mut own.readers);
     }
 
     fn serve_args(&self, settings: &Settings) -> Vec<String> {
@@ -199,8 +200,7 @@ impl BrainSupervisor {
             .filter(|(k, _)| k.ends_with("_KEY") || k.ends_with("_TOKEN"))
             .map(|(_, v)| v.clone())
             .collect();
-        let mut cmd = Command::new(program);
-        cmd.args(leading).args(serve).envs(env);
+        let mut cmd = launch_command(program, leading, serve, env);
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
@@ -268,9 +268,7 @@ impl BrainSupervisor {
 
     fn failure_text(&mut self, exited: bool) -> String {
         if exited && let Some(own) = &mut self.own {
-            for reader in own.readers.drain(..) {
-                let _ = reader.join();
-            }
+            join_briefly(&mut own.readers);
         }
         let tail = self
             .own
@@ -305,6 +303,30 @@ impl Drop for BrainSupervisor {
     }
 }
 
+fn launch_command(program: &str, leading: &[String], serve: &[String], env: Vec<(String, String)>) -> Command {
+    let mut cmd = Command::new(program);
+    // The user's shell must not turn a setting off or on behind the app's back.
+    for name in settings::MANAGED_ENV {
+        cmd.env_remove(name);
+    }
+    cmd.args(leading).args(serve).envs(env);
+    cmd
+}
+
+/// Wait for the log readers, but not forever: a killed brain's grandchild may
+/// still hold the pipes. Stragglers are left to end on their own.
+fn join_briefly(readers: &mut Vec<JoinHandle<()>>) {
+    let end = Instant::now() + Duration::from_secs(1);
+    while readers.iter().any(|r| !r.is_finished()) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for reader in readers.drain(..) {
+        if reader.is_finished() {
+            let _ = reader.join();
+        }
+    }
+}
+
 const NOT_INSTALLED: &str = "Freefall could not find its brain. Reinstall Freefall.";
 
 fn bundled_command() -> Vec<String> {
@@ -316,7 +338,8 @@ fn bundled_command() -> Vec<String> {
     } else {
         "/opt/freefall/python/bin/python3".into()
     };
-    // -I: ignore the user's Python setup; -B: no bytecode files; -u: unbuffered log.
+    // -I: ignore the user's Python setup (it implies -E, so PYTHONUNBUFFERED is ignored too);
+    // -B: no bytecode files; -u: keeps the log lines coming without delay.
     [python.as_str(), "-I", "-B", "-u", "-m", "freefall.cli"]
         .map(str::to_owned)
         .to_vec()
@@ -348,6 +371,8 @@ fn explain(tail: &str, port: u16) -> String {
 }
 
 /// Scrub key values and common token shapes from text that is logged or shown.
+/// Values shorter than 8 characters are not scrubbed (they would mangle ordinary
+/// words); real provider keys are far longer.
 pub fn redact_text(text: &str, secrets: &[String]) -> String {
     let mut t = text.to_owned();
     for s in secrets.iter().filter(|s| s.len() >= 8) {
@@ -385,6 +410,22 @@ mod tests {
         );
         assert_eq!(redact_text("using sk-or-v1-0123456789", &[]), "using [redacted]");
         assert_eq!(redact_text("nothing to hide here", &[]), "nothing to hide here");
+    }
+
+    #[test]
+    fn the_shells_managed_variables_are_removed_unless_the_app_sets_them() {
+        let env = vec![("FREEFALL_POINTER".to_owned(), "dexter".to_owned())];
+        let cmd = launch_command("x", &[], &[], env);
+        let set: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        let value = |n: &str| set.get(std::ffi::OsStr::new(n)).copied();
+        assert_eq!(value("FREEFALL_POINTER"), Some(Some(std::ffi::OsStr::new("dexter"))));
+        for gone in [
+            "FREEFALL_DEXTER_URL",
+            "FREEFALL_OLLAMA_BASE_URL",
+            "FREEFALL_ALLOW_CLEARTEXT_BASE_URL",
+        ] {
+            assert_eq!(value(gone), Some(None), "{gone} must be removed from the child");
+        }
     }
 
     #[test]

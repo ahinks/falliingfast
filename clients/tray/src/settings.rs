@@ -213,8 +213,10 @@ pub fn pointer_server(s: &Settings) -> Option<&DexterServer> {
 
 /// What the brain the app starts gets in its environment (on top of the app's
 /// own): keys (child process only, never arguments or files), their names,
-/// the exit-with-app switch, the local address and the pointer lane.
-pub fn brain_env(s: &Settings, secrets: &Secrets) -> Vec<(String, String)> {
+/// the exit-with-app switch, the local address and the pointer lane. An `Err`
+/// is the keyring's plain message (locked, or no Secret Service running): it
+/// must never be taken for a missing key.
+pub fn brain_env(s: &Settings, secrets: &Secrets) -> Result<Vec<(String, String)>, String> {
     let mut env: Vec<(String, String)> = Vec::new();
     let mut names: Vec<String> = Vec::new();
     let give = |env: &mut Vec<(String, String)>, names: &mut Vec<String>, name: &str, value: String| {
@@ -229,7 +231,7 @@ pub fn brain_env(s: &Settings, secrets: &Secrets) -> Vec<(String, String)> {
         if names.iter().any(|n| n == account) {
             continue;
         }
-        if let Ok(Some(v)) = secrets.get(account) {
+        if let Some(v) = secrets.get(account)? {
             give(&mut env, &mut names, account, v);
         }
     }
@@ -248,9 +250,7 @@ pub fn brain_env(s: &Settings, secrets: &Secrets) -> Vec<(String, String)> {
         if server.allow_cleartext {
             env.push(("FREEFALL_DEXTER_ALLOW_CLEARTEXT".into(), "1".into()));
         }
-        if let Ok(Some(k)) = secrets.get(&dexter_key_account(&server.name)) {
-            dexter_key = Some(k);
-        }
+        dexter_key = secrets.get(&dexter_key_account(&server.name))?;
     }
     if let Some(k) = dexter_key {
         give(&mut env, &mut names, "FREEFALL_DEXTER_KEY", k);
@@ -260,8 +260,22 @@ pub fn brain_env(s: &Settings, secrets: &Secrets) -> Vec<(String, String)> {
     env.push(("FREEFALL_APP_KEYS".into(), names.join(",")));
     env.push(("FREEFALL_EXIT_WITH_APP".into(), "1".into()));
     env.push(("PYTHONUNBUFFERED".into(), "1".into()));
-    env
+    Ok(env)
 }
+
+/// Variables `brain_env` may set for settings the user controls; the brain the
+/// app starts must not inherit them from the user's shell (Pointer Off stays off).
+pub const MANAGED_ENV: [&str; 9] = [
+    "FREEFALL_POINTER",
+    "FREEFALL_DEXTER_URL",
+    "FREEFALL_DEXTER_ALLOW_CLEARTEXT",
+    "FREEFALL_ALLOW_CLEARTEXT_BASE_URL",
+    "FREEFALL_OLLAMA_BASE_URL",
+    "FREEFALL_LMSTUDIO_BASE_URL",
+    "FREEFALL_VLLM_BASE_URL",
+    "FREEFALL_OPENAI_COMPATIBLE_BASE_URL",
+    "FREEFALL_DEXTER_KEY",
+];
 
 /// True for an address with a user name or password: refused, as the brain does.
 pub fn address_refused(url: &str) -> bool {
@@ -419,6 +433,28 @@ mod tests {
         dir
     }
 
+    fn env_of(s: &Settings, secrets: &Secrets) -> Vec<(String, String)> {
+        brain_env(s, secrets).unwrap()
+    }
+
+    #[test]
+    fn a_keyring_error_is_an_error_not_a_missing_key() {
+        let failing = Secrets::failing();
+        let err = brain_env(&Settings::default(), &failing).unwrap_err();
+        assert!(err.contains("keyring"), "{err}");
+        let s = Settings {
+            provider: "Demo".into(),
+            pointer: PointerMode::Fixed(0),
+            dexter_servers: vec![DexterServer {
+                name: "a".into(),
+                url: "ws://127.0.0.1:8770/ws".into(),
+                allow_cleartext: false,
+            }],
+            ..Settings::default()
+        };
+        assert!(brain_env(&s, &failing).is_err(), "the Dexter key lookup too");
+    }
+
     fn get<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
         env.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
     }
@@ -474,13 +510,13 @@ mod tests {
             provider: "Local".into(),
             ..Settings::default()
         };
-        let env = brain_env(&local, &secrets);
+        let env = env_of(&local, &secrets);
         assert_eq!(get(&env, "FREEFALL_APP_KEYS"), Some(""));
         assert_eq!(get(&env, "FREEFALL_EXIT_WITH_APP"), Some("1"));
         assert_eq!(spec(&local), "ollama:qwen2.5vl:7b");
 
         secrets.set("OPENROUTER_API_KEY", KEY).unwrap();
-        let env = brain_env(&Settings::default(), &secrets);
+        let env = env_of(&Settings::default(), &secrets);
         assert_eq!(get(&env, "OPENROUTER_API_KEY"), Some(KEY));
         assert_eq!(get(&env, "FREEFALL_APP_KEYS"), Some("OPENROUTER_API_KEY"));
         assert_eq!(spec(&Settings::default()), "openrouter:google/gemini-3.1-flash-lite");
@@ -515,7 +551,7 @@ mod tests {
             address: "http://192.168.1.20:1234/v1".into(),
             allow_cleartext: false,
         };
-        let env = brain_env(&s, &secrets);
+        let env = env_of(&s, &secrets);
         assert_eq!(
             get(&env, "FREEFALL_LMSTUDIO_BASE_URL"),
             Some("http://192.168.1.20:1234/v1")
@@ -523,13 +559,13 @@ mod tests {
         assert_eq!(get(&env, "FREEFALL_ALLOW_CLEARTEXT_BASE_URL"), None);
         s.local.allow_cleartext = true;
         assert_eq!(
-            get(&brain_env(&s, &secrets), "FREEFALL_ALLOW_CLEARTEXT_BASE_URL"),
+            get(&env_of(&s, &secrets), "FREEFALL_ALLOW_CLEARTEXT_BASE_URL"),
             Some("1")
         );
         s.local.vendor = "openai-compatible".into();
-        assert!(get(&brain_env(&s, &secrets), "FREEFALL_OPENAI_COMPATIBLE_BASE_URL").is_some());
+        assert!(get(&env_of(&s, &secrets), "FREEFALL_OPENAI_COMPATIBLE_BASE_URL").is_some());
         s.local.address.clear();
-        assert!(brain_env(&s, &secrets).iter().all(|(k, _)| !k.ends_with("_BASE_URL")));
+        assert!(env_of(&s, &secrets).iter().all(|(k, _)| !k.ends_with("_BASE_URL")));
     }
 
     #[test]
@@ -548,7 +584,7 @@ mod tests {
             ..Settings::default()
         };
         s.local.address = "https://me:secret@box.lan/v1".into();
-        let env = brain_env(&s, &Secrets::in_memory());
+        let env = env_of(&s, &Secrets::in_memory());
         assert!(env.iter().all(|(_, v)| !v.contains("secret")));
     }
 
@@ -577,15 +613,15 @@ mod tests {
         };
 
         s.pointer = PointerMode::Auto; // Auto chose none
-        assert!(none(&brain_env(&s, &secrets)));
+        assert!(none(&env_of(&s, &secrets)));
         s.pointer = PointerMode::Off;
         s.auto_pointer = Some(1);
-        assert!(none(&brain_env(&s, &secrets)));
+        assert!(none(&env_of(&s, &secrets)));
         s.pointer = PointerMode::Fixed(7); // not in the list
-        assert!(none(&brain_env(&s, &secrets)));
+        assert!(none(&env_of(&s, &secrets)));
 
         s.pointer = PointerMode::Fixed(1);
-        let env = brain_env(&s, &secrets);
+        let env = env_of(&s, &secrets);
         assert_eq!(get(&env, "FREEFALL_POINTER"), Some("dexter"));
         assert_eq!(get(&env, "FREEFALL_DEXTER_URL"), Some("ws://192.168.1.5:8770/ws"));
         assert_eq!(get(&env, "FREEFALL_DEXTER_KEY"), Some("dexter-secret-1"));
@@ -594,7 +630,7 @@ mod tests {
 
         s.pointer = PointerMode::Auto; // Auto chose the loopback one
         s.auto_pointer = Some(0);
-        let env = brain_env(&s, &secrets);
+        let env = env_of(&s, &secrets);
         assert_eq!(get(&env, "FREEFALL_DEXTER_URL"), Some("ws://127.0.0.1:8770/ws"));
         assert_eq!(get(&env, "FREEFALL_DEXTER_ALLOW_CLEARTEXT"), None);
         assert_eq!(get(&env, "FREEFALL_DEXTER_KEY"), None);

@@ -12,12 +12,18 @@ enum Store {
     Keyring,
     /// Tests only: nothing touches the real keyring.
     Memory(Arc<Mutex<HashMap<String, String>>>),
+    /// Tests only: a keyring that is locked or has no Secret Service.
+    Failing,
 }
 
 #[derive(Clone)]
 pub struct Secrets(Store);
 
 impl Secrets {
+    pub fn failing() -> Self {
+        Self(Store::Failing)
+    }
+
     pub fn os() -> Self {
         Self(Store::Keyring)
     }
@@ -30,6 +36,7 @@ impl Secrets {
     pub fn get(&self, account: &str) -> Result<Option<String>, String> {
         match &self.0 {
             Store::Memory(map) => Ok(lock(map).get(account).cloned()),
+            Store::Failing => Err(UNAVAILABLE.into()),
             Store::Keyring => match entry(account)?.get_password() {
                 Ok(v) => Ok(Some(v)),
                 Err(keyring::Error::NoEntry) => Ok(None),
@@ -44,6 +51,7 @@ impl Secrets {
                 lock(map).insert(account.to_owned(), value.to_owned());
                 Ok(())
             }
+            Store::Failing => Err(UNAVAILABLE.into()),
             Store::Keyring => entry(account)?.set_password(value).map_err(|e| describe(&e)),
         }
     }
@@ -55,6 +63,7 @@ impl Secrets {
                 lock(map).remove(account);
                 Ok(())
             }
+            Store::Failing => Err(UNAVAILABLE.into()),
             Store::Keyring => match entry(account)?.delete_credential() {
                 Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
                 Err(e) => Err(describe(&e)),
@@ -67,6 +76,9 @@ impl Secrets {
         matches!(self.get(account), Ok(Some(v)) if !v.is_empty())
     }
 }
+
+const UNAVAILABLE: &str =
+    "The system keyring is not available (locked or not running). Freefall cannot save or read keys without it.";
 
 fn lock(map: &Mutex<HashMap<String, String>>) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
     map.lock().unwrap_or_else(|poisoned| poisoned.into_inner())

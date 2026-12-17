@@ -17,6 +17,7 @@ use brain::{BrainError, BrainSupervisor};
 use secrets::Secrets;
 use settings::{DexterServer, PointerMode, Settings};
 
+const DEXTER_KEY: &str = "dexter-secret-key-4242";
 const KEY: &str = "sk-or-v1-0123456789abcdef";
 
 const FAKE_BRAIN: &str = r#"
@@ -114,7 +115,7 @@ fn all_files_text(dir: &Path, skip: &str) -> String {
 
 #[test]
 fn reuses_a_running_brain() {
-    let mut r = rig("reuse");
+    let r = rig("reuse");
     // Someone else's brain on the port; spawning anything would fail loudly.
     let listener = TcpListener::bind(("127.0.0.1", r.port)).unwrap();
     let mut sup = BrainSupervisor::new(r.secrets.clone())
@@ -124,7 +125,6 @@ fn reuses_a_running_brain() {
     assert_eq!(url.as_str(), format!("ws://127.0.0.1:{}/v1/session", r.port));
     assert!(!r.dir.join("seen.json").exists());
     drop(listener);
-    let _ = &mut r;
 }
 
 #[test]
@@ -240,7 +240,18 @@ fn missing_key_opens_settings_and_nothing_hits_disk() {
 
     // With a key: save settings, start the brain, which prints its key to stderr.
     r.secrets.set("OPENROUTER_API_KEY", KEY).unwrap();
-    let settings = Settings::default();
+    r.secrets
+        .set(&settings::dexter_key_account("here"), DEXTER_KEY)
+        .unwrap();
+    let settings = Settings {
+        pointer: PointerMode::Fixed(0),
+        dexter_servers: vec![DexterServer {
+            name: "here".into(),
+            url: "ws://127.0.0.1:8770/ws".into(),
+            allow_cleartext: false,
+        }],
+        ..Settings::default()
+    };
     settings.save(&r.dir.join("tray.toml")).unwrap();
     r.sup.ensure(&settings).unwrap();
     wait_until("the brain's first log line", || {
@@ -250,7 +261,9 @@ fn missing_key_opens_settings_and_nothing_hits_disk() {
     assert!(log.contains("[redacted]"), "{log}");
     // Every file the app wrote (settings, log) is free of the key; only the
     // fake brain's own dump of its environment may hold it.
-    assert!(!all_files_text(&r.dir, "seen.json").contains(KEY));
+    let written = all_files_text(&r.dir, "seen.json");
+    assert!(!written.contains(KEY) && !written.contains(DEXTER_KEY));
+    assert_eq!(r.seen()["env"]["FREEFALL_DEXTER_KEY"], DEXTER_KEY);
     assert!(!err.to_string().contains(KEY));
 }
 
@@ -292,5 +305,17 @@ fn a_brain_that_dies_at_start_says_why() {
     match r.sup.ensure(&s) {
         Err(BrainError::DidNotStart(why)) => assert!(why.contains("damaged") || why.contains("incomplete"), "{why}"),
         other => panic!("expected DidNotStart, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_broken_keyring_is_not_reported_as_a_missing_key() {
+    let mut r = rig("keyring");
+    r.sup = BrainSupervisor::new(Secrets::failing())
+        .with_command(vec!["/nonexistent/brain".into()])
+        .with_port(r.port);
+    match r.sup.ensure(&Settings::default()) {
+        Err(BrainError::DidNotStart(why)) => assert!(why.contains("keyring"), "{why}"),
+        other => panic!("expected the keyring's message, got {other:?}"),
     }
 }
