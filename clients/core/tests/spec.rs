@@ -220,7 +220,8 @@ fn parses_task_usage() {
     let env = json!({"type": "task.updated", "id": "e", "session": "s", "ts": 1.0, "data": {
         "task_id": 3, "state": "done", "title": "t",
         "usage": {"model_calls": 2, "input_tokens": 350, "output_tokens": 18, "cost_usd": 0.0042,
-                  "elapsed_ms": 1800, "instant": false, "pointer": "dexter"}}});
+                  "elapsed_ms": 1800, "instant": false, "pointer": "dexter",
+                  "scope": ["planner"], "partial": true}}});
     let Ok(BrainEvent::TaskUpdated(t)) = BrainEvent::parse(&env.to_string()) else {
         panic!("not a task update")
     };
@@ -231,15 +232,17 @@ fn parses_task_usage() {
     );
     assert_eq!((u.cost_usd, u.elapsed_ms, u.instant), (Some(0.0042), 1800, false));
     assert_eq!(u.pointer.as_deref(), Some("dexter"));
+    assert_eq!(u.scope, ["planner"]);
+    assert!(u.partial);
     // Only model_calls, elapsed_ms and instant are always there.
     let env = json!({"type": "task.updated", "id": "e", "session": "s", "ts": 1.0, "data": {
         "task_id": "3", "state": "done", "title": "t",
-        "usage": {"model_calls": 0, "elapsed_ms": 4, "instant": true}}});
+        "usage": {"model_calls": 0, "elapsed_ms": 4, "instant": true, "scope": ["planner"]}}});
     let Ok(BrainEvent::TaskUpdated(t)) = BrainEvent::parse(&env.to_string()) else {
         panic!("not a task update")
     };
     let u = t.usage.clone().unwrap();
-    assert!(u.instant && u.input_tokens.is_none() && u.output_tokens.is_none() && u.cost_usd.is_none());
+    assert!(!u.partial && u.instant && u.input_tokens.is_none() && u.output_tokens.is_none() && u.cost_usd.is_none());
     keys_fit(&spec(), "TaskUpdated", &t);
 }
 

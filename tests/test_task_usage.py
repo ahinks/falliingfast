@@ -45,7 +45,8 @@ async def session(monkeypatch, provider=None):
             await until(ws, "computer.label.updated", label="Listening")
             await ws.send(frame())
             await send(ws, "media.frame.meta", seq=17, display=1)
-            await next(iter(hub.sessions)).ring.wait_first()
+            ws.brain_session = next(iter(hub.sessions))
+            await ws.brain_session.ring.wait_first()
             yield ws
 
 
@@ -57,7 +58,7 @@ async def finished(ws):
             if event["type"] == "computer.commands":
                 results = [dict(cmd_id=c["cmd_id"], at=1, ok=True) for c in event["data"]["cmds"]]
                 await send(ws, "computer.command.results", results=results)
-            if event["type"] == "task.updated" and event["data"]["state"] == "done":
+            if event["type"] == "task.updated" and event["data"]["state"] in ("done", "stopped"):
                 return event["data"]
 
 
@@ -69,6 +70,7 @@ def test_instant_task_reports_instant_and_no_tokens(monkeypatch):
 
     usage = asyncio.run(run())["usage"]
     assert usage["instant"] is True and usage["model_calls"] == 0
+    assert usage["scope"] == ["planner"] and "partial" not in usage
     assert isinstance(usage["elapsed_ms"], int) and usage["elapsed_ms"] >= 0
     assert not {"input_tokens", "output_tokens", "cost_usd", "pointer"} & usage.keys()
 
@@ -90,7 +92,8 @@ def test_model_task_sums_tokens_over_calls(monkeypatch):
     assert usage["model_calls"] == len(provider.calls) == 2
     assert usage["input_tokens"] == 350
     assert usage["output_tokens"] == 18
-    assert "cost_usd" not in usage
+    assert usage["scope"] == ["planner"]
+    assert "cost_usd" not in usage and "partial" not in usage  # every call reported its tokens
 
 
 def test_cost_only_when_the_provider_reports_it(monkeypatch):
@@ -115,6 +118,7 @@ def test_missing_numbers_stay_missing(monkeypatch):
     usage = asyncio.run(run())["usage"]
     assert usage["model_calls"] == 1
     assert not {"input_tokens", "output_tokens", "cost_usd"} & usage.keys()
+    assert usage["partial"] is True  # a call went uncounted in the sums
 
 
 def test_openrouter_carries_the_cost_it_reports():
@@ -125,3 +129,83 @@ def test_openrouter_carries_the_cost_it_reports():
     p.timing = StreamTiming()
     p.read_usage({"prompt_tokens": 12, "completion_tokens": 3})
     assert p.timing.cost_usd is None
+
+
+class FailingFake(FakeProvider):
+    """Streams a little, then the connection drops."""
+
+    async def stream(self, messages, **kwargs):
+        self.timing = StreamTiming()
+        self.calls.append({})
+        yield "say "
+        raise RuntimeError("connection dropped")
+
+
+def test_a_call_that_errors_mid_stream_is_still_counted(monkeypatch):
+    async def run():
+        async with session(monkeypatch, FailingFake("boom")) as ws:
+            await send(ws, "input.text.append", text="show me a dry run")
+            return await finished(ws)
+
+    update = asyncio.run(run())
+    assert update["state"] == "stopped"
+    assert update["usage"]["model_calls"] == 1 and update["usage"]["partial"] is True
+
+
+def test_reactivating_a_task_keeps_adding_to_its_usage(monkeypatch):
+    provider = ReportingFake(['done "ok"\n'], [dict(input_tokens=10, output_tokens=2)])
+
+    async def run():
+        async with session(monkeypatch, provider) as ws:
+            await send(ws, "input.text.append", text="show me a dry run")
+            first = await finished(ws)
+            await send(ws, "task.activate", task_id=first["task_id"])
+            return first, await finished(ws)
+
+    first, second = asyncio.run(run())
+    assert first["task_id"] == second["task_id"]
+    assert (first["usage"]["model_calls"], first["usage"]["input_tokens"]) == (1, 10)
+    assert (second["usage"]["model_calls"], second["usage"]["input_tokens"]) == (2, 20)
+    assert second["usage"]["output_tokens"] == 4
+    assert second["usage"]["elapsed_ms"] >= first["usage"]["elapsed_ms"]
+
+
+def test_stopping_a_task_freezes_its_elapsed_time(monkeypatch):
+    slow = ReportingFake(['click 10 10\n'], [dict()])
+    slow.delay_s = 5  # still streaming when the user stops it
+
+    async def run():
+        async with session(monkeypatch, slow) as ws:
+            await send(ws, "input.text.append", text="show me a dry run")
+            async with asyncio.timeout(5):
+                while True:
+                    event = json.loads(await ws.recv())
+                    if event["type"] == "task.updated" and event["data"]["state"] == "active":
+                        break
+            task_id = event["data"]["task_id"]
+            await asyncio.sleep(0.05)
+            await send(ws, "task.dismiss", task_id=task_id)
+            stopped = await finished(ws)
+            s = ws.brain_session
+            before = s.runs[task_id].wire()["elapsed_ms"]
+            await asyncio.sleep(0.15)
+            return stopped, before, s.runs[task_id].wire()["elapsed_ms"]
+
+    stopped, before, after = asyncio.run(run())
+    assert stopped["state"] == "stopped" and stopped["usage"]["elapsed_ms"] >= 50
+    assert before == after
+
+
+def test_pointer_calls_add_pointer_to_scope_and_mark_missing_tokens_partial():
+    from types import SimpleNamespace
+
+    from freefall.usage import TaskUsage
+
+    u = TaskUsage()
+    u.add_call(SimpleNamespace(input_tokens=10, output_tokens=5, cost_usd=None))
+    assert u.wire(1, False)["scope"] == ["planner"]
+    u.add_pointer_result(SimpleNamespace(model_calls=1, input_tokens=7, output_tokens=None, cost_usd=None))
+    wire = u.wire(1, False)
+    assert wire["scope"] == ["planner", "pointer"]
+    assert wire["model_calls"] == 2 and wire["input_tokens"] == 17 and wire["output_tokens"] == 5
+    assert wire["partial"] is True

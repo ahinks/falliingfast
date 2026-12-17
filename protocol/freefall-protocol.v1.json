@@ -432,12 +432,12 @@
       },
       "examples": [
         {"task_id": 1, "state": "active", "title": "show me a dry run", "notes": [], "origin": "user"},
-        {"task_id": 2, "state": "done", "title": "find the invoice", "notes": [], "origin": "user", "usage": {"model_calls": 3, "input_tokens": 5200, "output_tokens": 310, "cost_usd": 0.0042, "elapsed_ms": 8200, "instant": false}}
+        {"task_id": 2, "state": "done", "title": "find the invoice", "notes": [], "origin": "user", "usage": {"model_calls": 3, "input_tokens": 5200, "output_tokens": 310, "cost_usd": 0.0042, "elapsed_ms": 8200, "instant": false, "scope": ["planner"]}}
       ]
     },
     "TaskUsage": {
-      "description": "What one task has used so far, cumulative. Only numbers the provider reported are present: tokens and cost_usd are omitted when unknown (never estimated, no price tables). instant: the task ran without a model. pointer: the pointer lane that ran, when one did.",
-      "type": "object", "required": ["model_calls", "elapsed_ms", "instant"], "additionalProperties": false,
+      "description": "What one task has used so far, cumulative. Model use for this task from the kinds listed in scope; calls of other kinds are not included. Only numbers the provider reported are present: tokens and cost_usd are omitted when unknown (never estimated, no price tables). partial: true when a counted call did not report its tokens, so the sums are a lower bound. instant: the task ran without a model. pointer: the pointer lane that ran, when one did.",
+      "type": "object", "required": ["model_calls", "elapsed_ms", "instant", "scope"], "additionalProperties": false,
       "properties": {
         "model_calls": {"type": "integer", "minimum": 0},
         "input_tokens": {"type": "integer", "minimum": 0},
@@ -445,9 +445,11 @@
         "cost_usd": {"type": "number", "minimum": 0},
         "elapsed_ms": {"type": "integer", "minimum": 0},
         "instant": {"type": "boolean"},
-        "pointer": {"enum": ["dexter", "vlm"]}
+        "pointer": {"enum": ["dexter", "vlm"]},
+        "scope": {"type": "array", "items": {"enum": ["planner", "decider", "grounder", "live", "pointer"]}, "uniqueItems": true, "description": "Which kinds of model call the numbers include."},
+        "partial": {"const": true}
       },
-      "examples": [{"model_calls": 0, "elapsed_ms": 12, "instant": true}]
+      "examples": [{"model_calls": 0, "elapsed_ms": 12, "instant": true, "scope": ["planner"]}]
     },
     "ClockReport": {
       "x-events": ["clock.report"], "x-direction": "brain-to-client", "x-swift": "ClockReport",

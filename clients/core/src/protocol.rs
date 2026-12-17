@@ -416,6 +416,11 @@ pub struct TaskUsage {
     /// "dexter" or "vlm": the pointer lane that ran, if one did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pointer: Option<String>,
+    /// Which kinds of model call the numbers include ("planner", ...).
+    pub scope: Vec<String>,
+    /// True when a counted call did not report its tokens (sums are a lower bound).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
 }
 
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.

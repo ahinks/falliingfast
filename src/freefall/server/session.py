@@ -586,8 +586,8 @@ class Session:
         run.start(instant)
         return run.usage
 
-    def end_run(self, t):
-        if run := self.runs.get(t.id):
+    def end_run(self, task_id):
+        if run := self.runs.get(task_id):
             run.finish()
 
     async def publish_tasks(self):
@@ -791,7 +791,7 @@ class Session:
         except Exception as exc:
             await self.task_crashed(t, exc)
         self.tasks.done(t.id)
-        self.end_run(t)
+        self.end_run(t.id)
         self.current = None
         await self.publish_tasks()
         await self.label("Listening")
@@ -876,7 +876,7 @@ class Session:
         except Exception as exc:
             await self.task_crashed(t, exc)
         self.tasks.done(t.id)
-        self.end_run(t)
+        self.end_run(t.id)
         self.current = None
         await self.publish_tasks()
         await self.label("Listening")
@@ -1038,7 +1038,7 @@ class Session:
         if self.current:
             self.stopped.add(self.current)
             self.tasks.done(self.current)
-            self.end_run(self.tasks.get(self.current))
+            self.end_run(self.current)
             self.current = None
         self.stopping = False
         if notify:

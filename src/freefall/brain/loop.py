@@ -865,6 +865,8 @@ class Brain:
             stopped = True  # close the model stream below
             raise
         finally:
+            # Counted even when the stream failed or was cancelled: the call was made.
+            self.usage.add_call(getattr(self.provider, "timing", None))
             if replan_task:
                 replan_task.cancel()
             aclose = getattr(stream, "aclose", None)
@@ -877,7 +879,6 @@ class Brain:
         ttft = None
         if pt is not None and pt.first_token_at is not None:
             ttft = (pt.first_token_at - pt.request_start) * 1000
-        self.usage.add_call(pt)
         self._log(
             "turn_done",
             turn=turn,
