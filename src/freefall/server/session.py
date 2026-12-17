@@ -720,6 +720,8 @@ class Session:
         # always planned by the model.
         if key is None and provider is None:
             intent = instant.match(text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform)
+            if intent is not None and intent.kind == "workflow" and not self.workflow_exists(intent.text):
+                intent = None  # not one of the user's workflows: "run the CI workflow and email me" is a task
             if intent is not None:
                 return self.start_instant(text, intent, mode, decider, user=user)
         # A scripted planner (fake:demo and friends) replays fixed clicks and
@@ -849,6 +851,22 @@ class Session:
         )
         return self.INSTANT_ERRORS.get(why.split(":")[0], why)
 
+    def workflow_store(self):
+        return Workflows(Path(self.cfg.data_dir).expanduser() / "workflows.json")
+
+    def workflow_exists(self, name):
+        try:
+            return name in self.workflow_store().names()
+        except workflows.WorkflowError:
+            return True  # an unreadable store is reported when the run starts
+
+    async def finish_instant(self, t):
+        self.tasks.done(t.id)
+        self.end_run(t.id)
+        self.current = None
+        await self.publish_tasks()
+        await self.label("Listening")
+
     @staticmethod
     def manage_workflows(store, intent):
         """save, list or delete a workflow; the sentence to say. Runs nothing."""
@@ -867,14 +885,10 @@ class Session:
         try:
             async with asyncio.timeout(self.cfg.max_seconds):
                 await self.fresh()
-                store = Workflows(Path(self.cfg.data_dir).expanduser() / "workflows.json")
+                store = self.workflow_store()
                 if intent.kind in ("wf_save", "wf_list", "wf_delete"):
                     await self.emit("say", text=self.manage_workflows(store, intent))
-                    self.tasks.done(t.id)
-                    self.end_run(t.id)
-                    self.current = None
-                    await self.publish_tasks()
-                    await self.label("Listening")
+                    await self.finish_instant(t)
                     return
                 frame = self.ring.newest() or await self.ring.wait_first()
                 if frame is None:
@@ -905,11 +919,7 @@ class Session:
             await self.emit("error", code="timeout", message=message)
         except Exception as exc:
             await self.task_crashed(t, exc)
-        self.tasks.done(t.id)
-        self.end_run(t.id)
-        self.current = None
-        await self.publish_tasks()
-        await self.label("Listening")
+        await self.finish_instant(t)
 
     # ------------------------------------------------------------- live mode
     async def live_start(self, provider=None):

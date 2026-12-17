@@ -84,7 +84,7 @@ def parse_step(text: str, platform: str | None = None) -> Step:
         if m:
             return _named(kind, s, m.group(1))
     intent = match(s, platform=platform)
-    if intent is not None and intent.kind not in ("repeat", "workflow"):
+    if intent is not None and intent.kind not in ("repeat", "workflow", "wf_save", "wf_list", "wf_delete"):
         if intent.kind == "scroll" and intent.pages == 0 and intent.dy == 0:
             raise WorkflowError(f"Not a usable step: {s[:40]!r}.")
         return Step("instant", s, intent=intent)
@@ -148,6 +148,12 @@ class Workflows:
         return {k: v for k, v in flows.items() if isinstance(k, str) and isinstance(v, list)}
 
     def _store(self, flows: dict[str, list[str]]) -> None:
+        try:
+            self._write(flows)
+        except OSError as exc:
+            raise WorkflowError(f"Could not save the workflows file: {exc.strerror or 'write failed'}.") from None
+
+    def _write(self, flows: dict[str, list[str]]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".workflows-", suffix=".tmp")
         try:
@@ -185,6 +191,13 @@ class Workflows:
         except WorkflowError:
             raise WorkflowError(f"The saved workflow {name} is damaged.") from None
         values = dict(values or {})
+        known = set(_FIELD.findall(" ".join(texts)))
+        unknown = sorted(k for k in values if k and k not in known)
+        if unknown:
+            raise WorkflowError(
+                f"The workflow {name} has no field named {', '.join(unknown)}."
+                + (f" Its fields: {', '.join(sorted(known))}." if known else "")
+            )
         if "" in values:  # `run workflow x with <value>`: the workflow's one field
             fields = sorted(set(_FIELD.findall(" ".join(texts))))
             if len(fields) != 1:

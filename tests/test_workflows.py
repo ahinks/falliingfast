@@ -55,7 +55,17 @@ def test_bad_names_are_refused(tmp_path, name):
 
 @pytest.mark.parametrize(
     "step",
-    ["do the thing", "open settings and turn on dark mode", "again", "run workflow other", "type a reply to Anna", ""],
+    [
+        "do the thing",
+        "open settings and turn on dark mode",
+        "again",
+        "run workflow other",
+        "type a reply to Anna",
+        "",
+        "delete workflow other",
+        "list workflows",
+        'save workflow x ["next tab"]',
+    ],
 )
 def test_steps_must_be_in_the_grammar(tmp_path, step):
     with pytest.raises(WorkflowError):
@@ -363,12 +373,12 @@ def test_every_step_passes_the_safety_gate_and_mode(tmp_path):
 def test_unknown_workflow_and_missing_capability_say_so(tmp_path):
     async def run():
         async with client(tmp_path, capabilities=(), flows={"c": ["click Save"]}) as (fake, s):
-            await fake.say("run workflow nope")
-            await fake.done()
-            assert fake.errors[0] == "No saved workflow named nope."
+            assert instant.match("run workflow nope").kind == "workflow"
+            with pytest.raises(WorkflowError, match="No saved workflow named nope."):
+                s.workflow_store().run("nope")
             await fake.say("run workflow c")
             await fake.done()
-            assert "cannot look up controls by name" in fake.errors[1] and fake.commands == []
+            assert "cannot look up controls by name" in fake.errors[0] and fake.commands == []
 
     asyncio.run(run())
 
@@ -411,3 +421,61 @@ def test_save_by_phrase_refuses_nine_steps_and_bad_names(tmp_path):
             assert Workflows(tmp_path / "workflows.json").list() == [] and fake.commands == []
 
     asyncio.run(run())
+
+
+def test_a_run_phrase_for_an_unsaved_name_goes_to_the_model_but_a_saved_name_runs(tmp_path):
+    async def run():
+        async with client(tmp_path, flows={"ci": ["next tab", 'type "{{what}}"']}) as (fake, s):
+            task = "run the deploy workflow with the latest build and email me"
+            assert instant.match(task).kind == "workflow"  # the grammar alone cannot tell
+            # Not saved: the model gets it (no key here, so it fails there), no workflow error, nothing sent.
+            await fake.say(task)
+            await fake.done()
+            assert fake.commands == [] and fake.errors and "No saved workflow" not in fake.errors[0]
+            # Saved: the user named their own workflow, so even a task-like value is literal text.
+            await fake.say("run the CI workflow with the latest build and email me")
+            await fake.done()
+            assert fake.lines == ["press control+tab", 'type "the latest build and email me"']
+
+    asyncio.run(run())
+
+
+def test_unknown_json_key_refused_and_unwritable_store_answers_plainly(tmp_path):
+    w = store(tmp_path)
+    w.save("one", json.dumps(['type "{{name}}"']))
+    with pytest.raises(WorkflowError, match="no field named nmae.*Its fields: name"):
+        w.run("one", {"nmae": "x"})
+
+    def refuse(flows):
+        raise OSError(28, "No space left on device")
+
+    blocked = Workflows(tmp_path / "other.json")
+    blocked._write = refuse
+    with pytest.raises(WorkflowError, match="Could not save"):
+        blocked.save("a", json.dumps(["next tab"]))
+
+
+def test_polite_save_gets_the_long_allowance():
+    steps = json.dumps(["type " + "x" * 300] * 8)
+    assert len(steps) > 2016
+    assert instant.match("please save workflow big " + steps).kind == "wf_save"
+    assert instant.match("type " + "x" * 2100) is None
+
+
+def test_a_bare_wait_waits_400_ms(tmp_path, monkeypatch):
+    slept = []
+
+    async def sleep(n):
+        slept.append(n)
+
+    monkeypatch.setattr(workflows.asyncio, "sleep", sleep)
+    assert workflows.WAIT_S == 0.4
+
+    class B:
+        interrupted = asyncio.Event()
+
+    class S:
+        capabilities = ()
+
+    assert asyncio.run(workflows.play([workflows.parse_step("wait")], S(), B())) is None
+    assert slept == [0.4]

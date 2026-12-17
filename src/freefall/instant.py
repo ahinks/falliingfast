@@ -164,11 +164,10 @@ def match(
     """
     if not isinstance(text, str) or "\n" in text.strip():
         return None
-    limit = MAX_SAVE_CHARS if text.lstrip()[:5].lower() == "save " else MAX_TYPE_CHARS + 16
-    if len(text) > limit:
+    if len(text) > MAX_SAVE_CHARS:
         return None
     s = _clean(text)
-    if not s:
+    if not s or (len(text) > MAX_TYPE_CHARS + 16 and s[:5].lower() != "save "):
         return None
     low = s.lower()
     verb, _, rest = s.partition(" ")
