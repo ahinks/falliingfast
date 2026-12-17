@@ -16,12 +16,26 @@ class TaskUsage:
     output_tokens: int | None = None
     cost_usd: float | None = None
     pointer: str | None = None  # the pointer lane that ran, if one did
+    pointer_counted: bool = False  # a pointer's own model call is in the numbers (scope gets "pointer")
 
     def add_call(self, timing) -> None:
         """One finished model call; `timing` is the provider's StreamTiming (or None)."""
         self.model_calls += 1
         for field in ("input_tokens", "output_tokens", "cost_usd"):
             value = getattr(timing, field, None)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                setattr(self, field, (getattr(self, field) or 0) + value)
+
+    def add_pointer_result(self, result) -> None:
+        """The pointer lane's own model call (vlm), as its endpoint reported it.
+        Dexter runs on its own server and reports no model_calls."""
+        calls = getattr(result, "model_calls", 0)
+        if not calls:
+            return
+        self.model_calls += calls
+        self.pointer_counted = True
+        for field in ("input_tokens", "output_tokens", "cost_usd"):
+            value = getattr(result, field, None)
             if isinstance(value, (int, float)) and not isinstance(value, bool):
                 setattr(self, field, (getattr(self, field) or 0) + value)
 

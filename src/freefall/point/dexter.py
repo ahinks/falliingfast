@@ -58,6 +58,11 @@ class PointResult:
     setup_ms: float = 0.0  # connect + view + warmup + session
     first_press_ms: float | None = None  # instruction -> first click-like line
     capture: Rect | None = None
+    # What the pointer's own model call used, when the endpoint reported it (None = unknown, never estimated).
+    model_calls: int = 0
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cost_usd: float | None = None
 
     def summary(self) -> str:
         s = f"pointer {self.status}"

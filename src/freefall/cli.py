@@ -454,6 +454,12 @@ def pointer_check(cfg: Config, probe=None) -> tuple[str, str | None]:
         url = pointer_url(cfg.pointer, cfg)
     except PointerError as exc:
         return f"MISCONFIGURED: {exc}", f"The pointer lane is on but {exc}."
+    if cfg.pointer.strip().lower().startswith("vlm:"):
+        vendor, _, model = cfg.pointer.strip()[4:].partition(":")
+        return (
+            f"vision model {model.strip()} at {url} (one request per point; frames flow only from a client with "
+            "a target app; not probed, run `freefall pointer-time --pointer` to time it)"
+        ), None
     try:
         status = asyncio.run((probe or dexter_probe)(url, cfg.api_key("dexter")))
     except PointerError as exc:
@@ -544,6 +550,34 @@ def _port_open(host: str, port: int) -> bool:
     with socket.socket() as s:
         s.settimeout(0.3)
         return s.connect_ex((host, port)) == 0
+
+
+def cmd_pointer_time(args) -> int:
+    """Time one point on a synthetic frame: {"ms": N} on stdout, or one error line and exit 1."""
+    import json as _json
+
+    def fail(message: str) -> int:
+        print(f"error: {message}".splitlines()[0], file=sys.stderr)
+        return 1
+
+    cfg = _config_from_args(args)
+    spec = args.pointer or (f"dexter:{args.url}" if args.url else "")
+    if not spec:
+        return fail("pointer-time needs --pointer SPEC or --url URL")
+    try:
+        if spec.strip().lower().startswith("vlm:"):
+            from .point.vlm import time_point
+
+            ms = asyncio.run(time_point(spec, cfg))
+        else:
+            from .point import pointer_url
+            from .point.dexter import time_step
+
+            ms = asyncio.run(time_step(pointer_url(spec, cfg), cfg.api_key("dexter")))
+    except Exception as exc:
+        return fail(str(exc) or type(exc).__name__)
+    print(_json.dumps({"ms": round(ms, 1)}))
+    return 0
 
 
 def cmd_doctor(args) -> int:
@@ -1115,6 +1149,12 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--stt", help="check this speech-to-text spec instead of the configured one (e.g. whisper-local)")
     d.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
     d.set_defaults(func=cmd_doctor)
+
+    pt = sub.add_parser("pointer-time", help="time one point on a synthetic frame (Dexter or a vision model)")
+    pt.add_argument("--config", help="TOML config path")
+    pt.add_argument("--pointer", help="pointer spec: dexter, dexter:ws://host:port/ws or vlm:<vendor>:<model>")
+    pt.add_argument("--url", help="dexter-server URL (same as --pointer dexter:URL)")
+    pt.set_defaults(func=cmd_pointer_time)
 
     m = sub.add_parser("models", help="list a provider's public models (OpenRouter, Vercel AI Gateway); no key is sent")
     m.add_argument("--config", help="TOML config path")

@@ -598,6 +598,7 @@ class Brain:
             stop_after_press=self.cfg.dry_run,
         )
         timing.dispatched_t = self.clock.now()
+        self.usage.add_pointer_result(result)
         summary = result.summary()
         self.print(f"  {summary}")
         self.confirmed.append(f"{cmd.raw} ({summary})")

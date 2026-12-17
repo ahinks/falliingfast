@@ -8,6 +8,7 @@ scroll). Each line goes through the safety gate and the client like any other.
     pointer = ""                          off (default)
     pointer = "dexter"                    dexter-server at FREEFALL_DEXTER_URL
     pointer = "dexter:ws://host:8765/ws"  dexter-server at that URL
+    pointer = "vlm:ollama:qwen3-vl"       one request to a vision model (vendor's OpenAI-compatible endpoint)
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from collections.abc import Awaitable, Callable
 from typing import Protocol
 
 from ..config import Config, split_spec
+from .vlm import VlmPointer, check_vendor, spec_parts
 from .dexter import DexterPointer, PointerError, PointResult, check_url, cleartext_remote
 
 __all__ = ["Pointer", "PointResult", "PointerError", "get_pointer", "pointer_url", "guard_for"]
@@ -36,8 +38,10 @@ class Pointer(Protocol):
 
 def pointer_url(spec: str, cfg: Config) -> str:
     vendor, rest = split_spec(spec)
+    if vendor == "vlm":
+        return check_vendor(spec_parts(rest)[0], cfg)
     if vendor != "dexter":
-        raise PointerError(f"unknown pointer {spec!r} (use dexter or dexter:ws://host:port/ws)")
+        raise PointerError(f"unknown pointer {spec!r} (use dexter, dexter:ws://host:port/ws or vlm:<vendor>:<model>)")
     url = rest or cfg.dexter_url
     if not url:
         raise PointerError("pointer dexter needs FREEFALL_DEXTER_URL (for example ws://127.0.0.1:8770/ws)")
@@ -68,6 +72,10 @@ def get_pointer(spec: str, cfg: Config) -> Pointer | None:
         return None
     from .. import __version__
 
+    vendor, rest = split_spec(spec)
+    if vendor == "vlm":
+        v, model = spec_parts(rest)
+        return VlmPointer(v, model, cfg, guard=guard_for(cfg), max_seconds=cfg.pointer_max_seconds)
     return DexterPointer(
         pointer_url(spec, cfg),
         key=cfg.api_key("dexter"),
