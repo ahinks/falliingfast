@@ -6,15 +6,16 @@
 //! second thread blocks on the socket (`peek`, which reads nothing) and wakes
 //! it, so an idle assistant runs no timers. While a task runs it sends a
 //! frame on every shared capture tick. A lost brain is reported once and
-//! retried with a backoff of 0.5 s doubling to 8 s.
+//! retried with a backoff of 0.5 s doubling to 8 s; a request sent while it
+//! is away is not kept for later but ends at once, reported as Disconnected.
 //!
 //! Every event carries a generation. Starting a task or stopping one moves
 //! the handle to a new generation, and [`on_event`] ignores events from an
 //! older one: a "done" that arrives after a stop, or from an assistant whose
-//! id was reused after a close, changes nothing.
+//! id was reused after a close, changes nothing. Connected and Disconnected
+//! are about the session, not a task, and always apply.
 
 use std::cell::Cell;
-use std::collections::VecDeque;
 use std::net::{Shutdown, TcpStream};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -55,6 +56,11 @@ pub enum AssistantEvent {
     /// The brain asks before a risky step: show the pill, answer with
     /// [`AssistantHandle::answer_confirm`].
     Confirm(ConfirmRequest),
+    /// The pill's answer reached the brain (an answer to a pill the session
+    /// no longer waits for is dropped and sends nothing).
+    Answered {
+        approved: bool,
+    },
     Ink(Ink, Option<Target>),
     /// Where a command acts, for the drop.
     Point(Target),
@@ -65,8 +71,9 @@ pub enum AssistantEvent {
         failed: bool,
     },
     Error(String),
-    /// The brain is gone: its task and any pill with it. Reported once; the
-    /// assistant reconnects by itself.
+    /// The brain is gone: its task and any pill with it. Reported once per
+    /// outage, and again for each request sent during it (which is dropped);
+    /// the assistant reconnects by itself.
     Disconnected,
 }
 
@@ -138,6 +145,8 @@ pub struct AssistantHandle {
     /// Set by a stop, read by the session before each command, so a stop
     /// lands between two commands of a batch.
     stop: Arc<AtomicBool>,
+    /// A session with the brain is open now.
+    connected: Arc<AtomicBool>,
 }
 
 impl AssistantHandle {
@@ -146,6 +155,7 @@ impl AssistantHandle {
         let (events_tx, events) = channel();
         let generation = next_generation();
         let stop = Arc::new(AtomicBool::new(false));
+        let connected = Arc::new(AtomicBool::new(false));
         let worker = Worker {
             cfg,
             url: url.to_string(),
@@ -154,7 +164,7 @@ impl AssistantHandle {
             wake: tx.clone(),
             events: events_tx.clone(),
             stop: stop.clone(),
-            pending: VecDeque::new(),
+            connected: connected.clone(),
             serial: 0,
         };
         let started = thread::Builder::new()
@@ -172,6 +182,7 @@ impl AssistantHandle {
             events,
             generation: Cell::new(generation),
             stop,
+            connected,
         }
     }
 
@@ -193,6 +204,12 @@ impl AssistantHandle {
         self.generation.get() == generation
     }
 
+    /// A session with the brain is open now. The GUI's view follows the
+    /// Connected and Disconnected events; this answers at once.
+    pub fn connected(&self) -> bool {
+        self.connected.load(Ordering::SeqCst)
+    }
+
     fn new_generation(&self) -> u64 {
         let generation = next_generation();
         self.generation.set(generation);
@@ -205,7 +222,7 @@ impl AssistantHandle {
     }
 
     /// Send a request; its task runs in a new generation. A request sent
-    /// while the brain is away waits for the reconnect.
+    /// while the brain is away is dropped and answered with Disconnected.
     pub fn send_text(&self, text: &str) {
         let generation = self.new_generation();
         self.send(Command::Text(text.to_string(), generation));
@@ -228,10 +245,10 @@ impl AssistantHandle {
     }
 
     /// Answer the pill. The task runs on (or ends, after a No). An answer to
-    /// a pill the session no longer waits for is dropped.
-    pub fn answer_confirm(&self, confirm_id: &str, approved: bool, coordinator: &mut Coordinator) {
+    /// a pill the session no longer waits for is dropped; one that reaches
+    /// the brain comes back as `Answered`, which [`on_event`] applies.
+    pub fn answer_confirm(&self, confirm_id: &str, approved: bool) {
         self.send(Command::Confirm(confirm_id.to_string(), approved));
-        coordinator.set_state(self.id, AssistantState::Running);
     }
 
     /// Stop this assistant: its task is cancelled and its queue cleared
@@ -288,8 +305,9 @@ pub enum Outcome {
 }
 
 /// Apply an assistant's event to the coordinator and the lease, on the GUI
-/// thread: a pill is waiting for approval; a finished or lost task ends (and
-/// frees its input grant), handing over the next queued request.
+/// thread: a pill is waiting for approval, an approved one runs on; a
+/// finished or lost task ends (and frees its input grant), handing over the
+/// next queued request.
 pub fn on_event(
     handle: &AssistantHandle,
     event: &Event,
@@ -297,13 +315,19 @@ pub fn on_event(
     lease: &Mutex<Lease>,
     now: f64,
 ) -> Outcome {
-    if !handle.is_current(event.generation) {
+    // The session's own news applies whatever task it came in.
+    let lifecycle = matches!(event.event, AssistantEvent::Connected | AssistantEvent::Disconnected);
+    if !lifecycle && !handle.is_current(event.generation) {
         return Outcome::Stale;
     }
     let id = handle.id;
     let next = match &event.event {
         AssistantEvent::Confirm(_) => {
             coordinator.set_state(id, AssistantState::WaitingForApproval);
+            None
+        }
+        AssistantEvent::Answered { approved: true } => {
+            coordinator.set_state(id, AssistantState::Running);
             None
         }
         AssistantEvent::Finished { failed } => {
@@ -338,8 +362,7 @@ struct Worker {
     wake: Sender<Msg>,
     events: Sender<Event>,
     stop: Arc<AtomicBool>,
-    /// Requests that came while no session was open.
-    pending: VecDeque<Command>,
+    connected: Arc<AtomicBool>,
     /// Numbers connections, so a watcher of an old one wakes nothing.
     serial: u64,
 }
@@ -400,6 +423,7 @@ impl Worker {
                 Ok(mut session) => {
                     backoff = RECONNECT_FIRST;
                     reported = false;
+                    self.connected.store(true, Ordering::SeqCst);
                     self.emit(&generation, AssistantEvent::Connected);
                     let end = self.serve(&mut session, &generation);
                     // The client lets go of its keys before anyone hears the brain is gone.
@@ -408,13 +432,13 @@ impl Worker {
                         End::Closed => return,
                         End::Reopen => continue,
                         End::Lost => {
-                            self.emit(&generation, AssistantEvent::Disconnected);
+                            self.disconnected(&generation);
                             reported = true;
                         }
                     }
                 }
                 Err(_) if !reported => {
-                    self.emit(&generation, AssistantEvent::Disconnected);
+                    self.disconnected(&generation);
                     reported = true;
                 }
                 Err(_) => {}
@@ -434,8 +458,15 @@ impl Worker {
         });
     }
 
-    /// Wait out a reconnect delay, keeping requests for the next session.
-    /// False when the assistant was closed.
+    fn disconnected(&self, generation: &Cell<u64>) {
+        self.connected.store(false, Ordering::SeqCst);
+        self.emit(generation, AssistantEvent::Disconnected);
+    }
+
+    /// Wait out a reconnect delay. A request that comes meanwhile is not
+    /// kept: its task ends at once as Disconnected, so no card shows it
+    /// running on a brain that is not there. False when the assistant was
+    /// closed.
     fn wait(&mut self, delay: Duration, generation: &Cell<u64>) -> bool {
         let until = Instant::now() + delay;
         loop {
@@ -449,20 +480,19 @@ impl Worker {
                 Msg::Readable(_) => {}
                 Msg::Command(Command::Stop(g)) => {
                     generation.set(g);
-                    self.pending.clear();
                     self.stop.store(false, Ordering::SeqCst);
                 }
-                // No session: no pill to answer.
-                Msg::Command(Command::Confirm(..)) => {}
-                Msg::Command(command) => {
-                    if let Command::Text(_, g)
-                    | Command::EndAudio {
-                        generation: Some(g), ..
-                    } = command
-                    {
+                // No session: no pill to answer, no one to hear the audio.
+                Msg::Command(Command::Confirm(..) | Command::Audio(_)) => {}
+                Msg::Command(Command::Text(_, g)) => {
+                    generation.set(g);
+                    self.disconnected(generation);
+                }
+                Msg::Command(Command::EndAudio { generation: g, .. }) => {
+                    if let Some(g) = g {
                         generation.set(g);
                     }
-                    self.pending.push_back(command);
+                    self.disconnected(generation);
                 }
             }
         }
@@ -487,7 +517,7 @@ impl Worker {
             if stop.swap(false, Ordering::SeqCst) {
                 // A stop reaches the session as Esc twice: the rest of the batch
                 // is refused, keys are let go of, the brain is told.
-                [0.0, 0.1].map(escape).to_vec()
+                esc_twice(0.0).to_vec()
             } else {
                 Vec::new()
             }
@@ -511,11 +541,6 @@ impl Worker {
     }
 
     fn serve(&mut self, s: &mut Session, generation: &Cell<u64>) -> End {
-        while let Some(command) = self.pending.pop_front() {
-            if let Err(end) = self.command(s, command, generation) {
-                return end;
-            }
-        }
         // Messages that came with session.created, then the watcher starts.
         if let Err(end) = self.drain(s, generation) {
             return end;
@@ -581,6 +606,7 @@ impl Worker {
                 let pending = s.client.pending_confirm().is_some_and(|r| r.confirm_id == id);
                 if pending {
                     s.client.answer_confirm(&id, approved).map_err(lost)?;
+                    self.emit(generation, AssistantEvent::Answered { approved });
                 }
                 Ok(())
             }
@@ -621,9 +647,8 @@ impl Worker {
     /// pending pill is answered No.
     fn stop_task(&self, s: &mut Session) {
         if !s.client.stopped() {
-            let t = s.client.now();
-            for at in [t, t + 0.1] {
-                let _ = s.client.on_user_event(escape(at));
+            for event in esc_twice(s.client.now()) {
+                let _ = s.client.on_user_event(event);
             }
         }
         if let Some(id) = s.client.pending_confirm().map(|r| r.confirm_id.clone()) {
@@ -704,12 +729,14 @@ impl Worker {
     }
 }
 
-fn escape(t: f64) -> UserEvent {
-    UserEvent {
+/// Esc pressed twice from `t`: how a stop reaches a session, from the GUI or
+/// mid-batch.
+fn esc_twice(t: f64) -> [UserEvent; 2] {
+    [t, t + 0.1].map(|t| UserEvent {
         kind: UserEventKind::KeyDown { escape: true },
         tag: 0,
         t,
-    }
+    })
 }
 
 /// Blocks on the socket without reading it, and wakes the assistant when

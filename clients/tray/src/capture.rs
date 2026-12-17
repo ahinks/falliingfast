@@ -79,6 +79,13 @@ impl SharedCapture {
         self.app
     }
 
+    /// Let go of the last frame. Called when no task that uses this stream
+    /// runs any more, so no picture of the screen stays in memory between
+    /// tasks; the next ask grabs a new one.
+    pub fn forget(&self) {
+        self.state().latest = None;
+    }
+
     /// One assistant's view of the stream, for its session's backends.
     pub fn handle(self: &Arc<Self>) -> Box<dyn Capture> {
         Box::new(Handle(Arc::clone(self)))
@@ -259,6 +266,22 @@ mod tests {
         start_of_a_tick();
         a.grab(2, &plan(10.0)).expect("grab");
         assert_eq!(grabs.load(Ordering::SeqCst), 4, "the next tick grabs a fresh frame");
+    }
+
+    #[test]
+    fn a_forgotten_frame_is_not_handed_out_again() {
+        let grabs = Arc::new(AtomicUsize::new(0));
+        let shared = SharedCapture::full_screen(Box::new(Counting(grabs.clone())));
+        start_of_a_tick();
+        let mut handle = shared.handle();
+        handle.grab(1, &plan(0.0)).expect("grab");
+        shared.forget();
+        handle.grab(1, &plan(0.0)).expect("grab");
+        assert_eq!(
+            grabs.load(Ordering::SeqCst),
+            2,
+            "the same tick grabs again: the old frame is gone"
+        );
     }
 
     #[test]

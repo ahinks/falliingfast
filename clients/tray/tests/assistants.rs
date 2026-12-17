@@ -503,8 +503,10 @@ impl Capture for Asking {
     }
 }
 
+/// The pill's Yes and No reach the brain; an answer after the pill is gone
+/// (the pill's own expiry, Task 11, answers No) changes nothing.
 #[test]
-fn confirm_round_trip_both_ways_and_expiry() {
+fn confirm_round_trip_both_ways_and_late_answers() {
     let Some(brain) = Brain::start(Some(ASKS)) else { return };
     let mut tray = Tray::new(Mode::Background);
     let (source, _) = TestCapture::source(Some(APP));
@@ -530,8 +532,13 @@ fn confirm_round_trip_both_ways_and_expiry() {
     // Yes: the step runs on the bound app.
     let request = pill(&mut tray);
     assert!(request.summary.contains("shift+del"), "{request:?}");
-    a.answer_confirm(&request.confirm_id, true, &mut tray.coordinator);
-    assert_eq!(tray.state(FIRST), AssistantState::Running);
+    a.answer_confirm(&request.confirm_id, true);
+    tray.until(&a, |e| *e == AssistantEvent::Answered { approved: true });
+    assert_eq!(
+        tray.state(FIRST),
+        AssistantState::Running,
+        "runs on once the brain has the Yes"
+    );
     let (failed, seen) = tray.finish(&a);
     assert!(!failed, "{seen:?}");
     assert_eq!(tray.state(FIRST), AssistantState::Completed);
@@ -547,24 +554,27 @@ fn confirm_round_trip_both_ways_and_expiry() {
 
     // No: nothing runs, the task ends as failed.
     let request = pill(&mut tray);
-    a.answer_confirm(&request.confirm_id, false, &mut tray.coordinator);
-    let (failed, _) = tray.finish(&a);
+    a.answer_confirm(&request.confirm_id, false);
+    let (failed, seen) = tray.finish(&a);
     assert!(failed);
+    assert!(seen.contains(&AssistantEvent::Answered { approved: false }), "{seen:?}");
     assert_eq!(tray.state(FIRST), AssistantState::Failed);
     assert_eq!(tray.recorder.posted(), posted, "a No posts nothing");
 
-    // Expiry: the pill counts down from min(setting, the brain's countdown)
-    // and answers No when it runs out; a Yes after that is dropped.
+    // The pill's No (its expiry sends one), then a late Yes: dropped, and it
+    // does not set the card running again.
     let request = pill(&mut tray);
     assert!(
         request.countdown_s >= 10.0,
         "the default 10 s fits the brain's {}",
         request.countdown_s
     );
-    a.answer_confirm(&request.confirm_id, false, &mut tray.coordinator);
-    a.answer_confirm(&request.confirm_id, true, &mut tray.coordinator);
-    let (failed, _) = tray.finish(&a);
+    a.answer_confirm(&request.confirm_id, false);
+    a.answer_confirm(&request.confirm_id, true);
+    let (failed, seen) = tray.finish(&a);
     assert!(failed);
+    assert!(!seen.contains(&AssistantEvent::Answered { approved: true }), "{seen:?}");
+    assert_eq!(tray.state(FIRST), AssistantState::Failed);
     assert_eq!(tray.recorder.posted(), posted, "the late Yes posted nothing");
 }
 
@@ -665,12 +675,8 @@ fn brain_restart_reconnects_and_clears_pills_and_lease() {
     }
     // The old pill has nothing to answer: a late Yes posts nothing.
     let posted = tray.recorder.posted();
-    first.answer_confirm(&pill.confirm_id, true, &mut tray.coordinator);
-    assert_eq!(
-        tray.state(FIRST),
-        AssistantState::Failed,
-        "a stale answer starts nothing"
-    );
+    first.answer_confirm(&pill.confirm_id, true);
+    assert!(first.connected());
 
     // The new sessions work.
     tray.coordinator.route("meanwhile show me a dry run", None, now());
@@ -679,6 +685,15 @@ fn brain_restart_reconnects_and_clears_pills_and_lease() {
     assert!(!failed, "{seen:?}");
     assert_eq!(tray.recorder.posted(), posted);
     assert!(tray.recorder.held().is_empty());
+    // By now the late answer was read and dropped: nothing came back for it.
+    while let Ok(event) = first.events().try_recv() {
+        assert!(!matches!(event.event, AssistantEvent::Answered { .. }), "{event:?}");
+    }
+    assert_eq!(
+        tray.state(FIRST),
+        AssistantState::Failed,
+        "a stale answer starts nothing"
+    );
 }
 
 #[test]
@@ -718,7 +733,10 @@ struct WireBrain {
 
 impl WireBrain {
     fn start() -> WireBrain {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        Self::listen(TcpListener::bind("127.0.0.1:0").expect("bind"))
+    }
+
+    fn listen(listener: TcpListener) -> WireBrain {
         let url = format!("ws://{}/v1/session", listener.local_addr().expect("addr"));
         let log: Arc<Mutex<Vec<Vec<Value>>>> = Arc::default();
         let sessions = log.clone();
@@ -898,7 +916,7 @@ fn stop_everything_during_a_pill_answers_no_and_clears_queues() {
         "two sessions, then the stopped one's fresh one"
     );
     // A late Yes from the pill goes nowhere.
-    first.answer_confirm(&pill, true, &mut tray.coordinator);
+    first.answer_confirm(&pill, true);
     assert_eq!(tray.state(FIRST), AssistantState::Cancelled);
     thread::sleep(Duration::from_millis(200));
     let replies = all_of(&brain, "confirm.reply");
@@ -968,4 +986,84 @@ fn stale_events_after_a_stop_or_a_reused_id_change_nothing() {
         "ids 1 and 2 are reused after close"
     );
     tray.until(&reused, connected);
+}
+
+// ------------------------------------------------------------------ a brain that is away
+
+/// Waits for an event on `a` and applies it as the GUI thread does.
+fn next_applied(tray: &mut Tray, a: &AssistantHandle) -> (Event, Outcome) {
+    let event = a.events().recv_timeout(WAIT).expect("an event");
+    let outcome = on_event(a, &event, &mut tray.coordinator, &tray.lease, now());
+    (event, outcome)
+}
+
+#[test]
+fn a_request_while_the_brain_is_away_ends_at_once_and_never_runs_later() {
+    let port = free_port();
+    let mut tray = Tray::new(Mode::DryRun);
+    let (source, _) = TestCapture::source(None);
+    let screen = SharedCapture::full_screen(source);
+    let a = tray.spawn(
+        FIRST,
+        config(Mode::DryRun, None),
+        &format!("ws://127.0.0.1:{port}/v1/session"),
+        &screen,
+    );
+    let (event, _) = next_applied(&mut tray, &a);
+    assert_eq!(event.event, AssistantEvent::Disconnected);
+    assert!(!a.connected());
+
+    assert_eq!(
+        tray.coordinator.route("show me a dry run", None, now()),
+        Route::Run(FIRST, "show me a dry run".into())
+    );
+    a.send_text("show me a dry run");
+    let (event, outcome) = next_applied(&mut tray, &a);
+    assert_eq!((event.event, outcome), (AssistantEvent::Disconnected, Outcome::Applied));
+    assert_eq!(event.generation, a.generation(), "said again for the request");
+    assert_eq!(tray.state(FIRST), AssistantState::Failed, "no card stays Running");
+
+    // The brain comes back: the assistant connects, and the dropped request never goes out.
+    let brain = WireBrain::listen(TcpListener::bind(("127.0.0.1", port)).expect("bind"));
+    let (event, _) = next_applied(&mut tray, &a);
+    assert_eq!(event.event, AssistantEvent::Connected);
+    assert!(a.connected());
+    thread::sleep(Duration::from_millis(200));
+    assert!(
+        all_of(&brain, "input.text.append").is_empty(),
+        "{:#?}",
+        brain.sessions()
+    );
+}
+
+#[test]
+fn connected_and_disconnected_apply_whatever_task_they_came_in() {
+    let mut tray = Tray::new(Mode::DryRun);
+    let (source, _) = TestCapture::source(None);
+    let screen = SharedCapture::full_screen(source);
+    let a = tray.spawn(
+        FIRST,
+        config(Mode::DryRun, None),
+        &format!("ws://127.0.0.1:{}/v1/session", free_port()),
+        &screen,
+    );
+    let before = a.generation();
+    tray.coordinator.route("show me a dry run", None, now());
+    a.send_text("show me a dry run");
+    assert!(!a.is_current(before));
+    for event in [AssistantEvent::Connected, AssistantEvent::Disconnected] {
+        let old = Event {
+            generation: before,
+            event,
+        };
+        assert_eq!(
+            on_event(&a, &old, &mut tray.coordinator, &tray.lease, now()),
+            Outcome::Applied
+        );
+    }
+    assert_eq!(
+        tray.state(FIRST),
+        AssistantState::Failed,
+        "a Disconnected from before the request still ends it"
+    );
 }
