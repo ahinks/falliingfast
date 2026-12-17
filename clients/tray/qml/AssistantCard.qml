@@ -73,6 +73,9 @@ Rectangle {
                 color: card.theme.text
                 font.pixelSize: 16
                 font.weight: Font.Bold
+                // Two lines before it elides: Stop and × leave little room.
+                wrapMode: Text.WordWrap
+                maximumLineCount: 2
                 elide: Text.ElideRight
             }
 

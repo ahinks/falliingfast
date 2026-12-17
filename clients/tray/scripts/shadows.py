@@ -11,7 +11,9 @@ down by `y`. The numbers match Theme.qml (shadow, shadowY, shadowBlur,
 radius, shadowMargins, shadowSlices); this script prints the last two.
 
     scripts/shadows.py          write the pictures
-    scripts/shadows.py --check  exit 1 if they differ from what this draws
+    scripts/shadows.py --check  exit 1 if their pixels differ from what this
+                                draws (pixels, not bytes: zlib builds compress
+                                differently), or Theme.qml has other numbers
 """
 
 import math
@@ -19,6 +21,9 @@ import struct
 import sys
 import zlib
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from contrast import read_png  # noqa: E402
 
 # name: (r, g, b, alpha), y, blur, radius
 LOOKS = {
@@ -103,6 +108,11 @@ def png(width, height, rows):
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
 
 
+def pixels(row):
+    """An RGBA row as contrast.read_png gives it."""
+    return [tuple(row[i : i + 4]) for i in range(0, len(row), 4)]
+
+
 def main():
     qml = Path(__file__).resolve().parent.parent / "qml"
     folder = qml / "shadows"
@@ -110,20 +120,20 @@ def main():
     check = "--check" in sys.argv[1:]
     stale = []
     for name, (color, y, blur, radius) in LOOKS.items():
-        data = png(*draw(color, y, blur, radius))
+        width, height, rows = draw(color, y, blur, radius)
         path = folder / f"{name}.png"
         (side, top, bottom), (slice_side, slice_top, slice_bottom) = geometry(y, blur, radius)
         margins = f"[{side}, {top}, {side}, {bottom}]"
         slices = f"[{slice_side}, {slice_top}, {slice_side}, {slice_bottom}]"
         print(f"{name}: margins {margins}, slices {slices}")
         if check:
-            if not path.exists() or path.read_bytes() != data:
+            if not path.exists() or read_png(path) != (width, height, [pixels(row) for row in rows]):
                 stale.append(path.name)
             if margins not in theme or slices not in theme:
                 stale.append(f"Theme.qml's shadowMargins or shadowSlices for {name}")
         else:
             folder.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
+            path.write_bytes(png(width, height, rows))
     if stale:
         print("out of date: " + ", ".join(stale) + " (run scripts/shadows.py, copy its numbers to Theme.qml)")
         return 1

@@ -2,8 +2,9 @@
 //!
 //! `--self-test` loads the UI offscreen, prints `ok` and exits; `--version`
 //! prints the version; `--render popover <light|dark> <background.png>
-//! <out.png>` renders the popover offscreen in one look (for
-//! `scripts/contrast.py`). Anything else runs the app until Quit.
+//! <out.png> [peak] [blur]` renders the popover offscreen in one look, with
+//! the sheen at its peak everywhere and the floor for a blurred desktop when
+//! asked (for `scripts/contrast.py`). Anything else runs the app until Quit.
 
 use freefall_tray::app;
 
@@ -23,6 +24,8 @@ struct Render {
     look: &'static str,
     background: String,
     out: String,
+    sheen_peak: bool,
+    blur_behind: bool,
 }
 
 fn main() -> ExitCode {
@@ -69,6 +72,8 @@ fn main() -> ExitCode {
             ] {
                 properties.insert(QString::from(name), QVariant::from(&value));
             }
+            properties.insert(QString::from("sheenPeak"), QVariant::from(&render.sheen_peak));
+            properties.insert(QString::from("blurBehind"), QVariant::from(&render.blur_behind));
             engine_ref.as_mut().set_initial_properties(&properties);
             RENDER_QML
         }
@@ -98,10 +103,15 @@ fn main() -> ExitCode {
 }
 
 fn render_args(args: &[String]) -> Result<Render, String> {
-    const USAGE: &str = "usage: --render popover <light|dark> <background.png> <out.png>";
-    let [component, look, background, out] = args else {
+    const USAGE: &str = "usage: --render popover <light|dark> <background.png> <out.png> [peak] [blur]";
+    let [component, look, background, out, options @ ..] = args else {
         return Err(USAGE.into());
     };
+    if options.iter().any(|o| o != "peak" && o != "blur") {
+        return Err(USAGE.into());
+    }
+    let sheen_peak = options.iter().any(|o| o == "peak");
+    let blur_behind = options.iter().any(|o| o == "blur");
     if component != "popover" {
         return Err(USAGE.into());
     }
@@ -119,5 +129,7 @@ fn render_args(args: &[String]) -> Result<Render, String> {
         look,
         background: absolute(background)?,
         out: absolute(out)?,
+        sheen_peak,
+        blur_behind,
     })
 }

@@ -49,6 +49,14 @@ Item {
         color: glass.theme.floor
     }
 
+    // The sheen at its peak under every pixel (the contrast check's worst case).
+    Rectangle {
+        anchors.fill: parent
+        radius: glass.radius
+        visible: glass.theme.sheenAtPeak
+        color: glass.theme.sheen
+    }
+
     // The sheen needs the GPU scene graph; the software one (and tests) skip it.
     Loader {
         anchors.fill: parent

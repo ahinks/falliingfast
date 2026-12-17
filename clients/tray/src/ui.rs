@@ -666,10 +666,18 @@ impl qobject::AssistantsModel {
             let started = launch(notify);
             let _ = qt.queue(move |mut model| {
                 match started {
-                    Ok(ui) => model.as_mut().rust_mut().ui = Some(ui),
-                    Err(e) => model.as_mut().rust_mut().offline = e,
+                    Ok(ui) => {
+                        model.as_mut().rust_mut().ui = Some(ui);
+                        // The assistants may have reported (Connected, or a
+                        // brain that is down) before this ran; their wake-up
+                        // found no `ui` then. Apply what waits now.
+                        model.drain();
+                    }
+                    Err(e) => {
+                        model.as_mut().rust_mut().offline = e;
+                        model.publish();
+                    }
                 }
-                model.publish();
             });
         });
     }

@@ -1,6 +1,8 @@
-// `freefall-tray --render popover <light|dark> <background.png> <out.png>`:
-// the popover over a background, offscreen, for scripts/contrast.py and for
-// looking at. Writes the picture, the same picture with every text run hidden
+// `freefall-tray --render popover <light|dark> <background.png> <out.png>
+// [peak] [blur]`: the popover over a background, offscreen, for
+// scripts/contrast.py and for looking at. `peak` draws the sheen at its
+// brightest everywhere; `blur` uses the look's floor for a blurred desktop
+// (the background must then be blurred already). Writes the picture, the same picture with every text run hidden
 // (<out>.notext.png), and prints the text runs on one `RUNS` line.
 import QtQuick
 
@@ -11,6 +13,8 @@ Window {
     property string look: "LiquidGlass"
     property url background
     property string out
+    property bool sheenPeak: false
+    property bool blurBehind: false
 
     visible: true
     color: "black"
@@ -30,6 +34,8 @@ Window {
         look: scene.look
         // Renders are stills.
         reduceMotion: true
+        sheenAtPeak: scene.sheenPeak
+        blurBehind: scene.blurBehind
     }
 
     // Every kind of text the popover shows, in every tone a card takes.

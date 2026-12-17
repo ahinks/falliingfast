@@ -24,7 +24,14 @@ QtObject {
     // Glass
     readonly property real radius: smoked ? 26 : 28
     readonly property color tint: smoked ? Qt.rgba(24 / 255, 25 / 255, 33 / 255, 0.58) : Qt.rgba(1, 1, 1, 0.30)
-    readonly property color floor: smoked ? Qt.rgba(14 / 255, 15 / 255, 20 / 255, 0.56) : Qt.rgba(1, 1, 1, 0.56)
+    // The compositor blurs what is behind the window (set by the platform,
+    // Task 12). The floor can then be lighter: the owner wants the glass
+    // clearer with blur. Both values are today's until Task 12 tunes the
+    // blurred one against scripts/contrast.py --blur.
+    property bool blurBehind: false
+    readonly property color floorWithoutBlur: smoked ? Qt.rgba(14 / 255, 15 / 255, 20 / 255, 0.56) : Qt.rgba(1, 1, 1, 0.56)
+    readonly property color floorWithBlur: floorWithoutBlur
+    readonly property color floor: blurBehind ? floorWithBlur : floorWithoutBlur
     readonly property color rim: smoked ? Qt.rgba(1, 1, 1, 0.13) : Qt.rgba(1, 1, 1, 0.70)
     // The rim is brighter at the top, where the light comes from.
     readonly property color rimTop: smoked ? Qt.rgba(1, 1, 1, 0.24) : Qt.rgba(1, 1, 1, 0.98)
@@ -39,9 +46,12 @@ QtObject {
     readonly property var shadowMargins: smoked ? [68, 44, 68, 92] : [78, 48, 78, 108]
     readonly property var shadowSlices: smoked ? [199, 199, 199, 223] : [229, 229, 229, 259]
     // The sheen's band (Liquid Glass) or shimmer (Smoked glass).
-    readonly property color sheen: smoked ? Qt.rgba(1, 176 / 255, 138 / 255, 0.10) : Qt.rgba(1, 1, 1, 0.50)
+    readonly property color sheen: smoked ? Qt.rgba(1, 176 / 255, 138 / 255, 0.03) : Qt.rgba(1, 1, 1, 0.50)
     // One pass about every 8 s.
     readonly property int sheenPeriod: 8000
+    // For the contrast check only: the sheen's brightest moment everywhere at
+    // once, drawn flat, so text is measured over it too.
+    property bool sheenAtPeak: false
 
     // Text
     readonly property color text: smoked ? "#f4f4f7" : "#15161c"
