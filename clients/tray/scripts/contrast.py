@@ -9,9 +9,11 @@ against what is behind it.
 Each look is rendered twice: still, and with the sheen at its brightest
 under every pixel (`peak`), since a moving band can pass under any text.
 
-With `--blur` it checks the floor for a blurred desktop instead
-(Theme.blurBehind): the backgrounds are blurred first (`<name>-blurred.png`
-in `tests/backgrounds/`, which Task 12 adds with the blur it measures).
+With `--blur` it checks the popover's floor for a blurred desktop instead
+(Theme.blurBehind, set where KWin or Acrylic blurs behind it): over the
+backgrounds as the desktop blurs them (`<name>-blurred.png` in
+`tests/backgrounds/`, drawn by `scripts/blur.py`). The overlay has no blur
+behind it and keeps the stronger floor, so only the popover is checked then.
 
 The renderer writes two pictures: the popover as it looks, and the same
 popover with its text hidden (`<out>.notext.png`). It also prints every
@@ -160,7 +162,8 @@ def render(binary, component, look, background, out, scale, sheen, blur):
 def check(binary, backgrounds, keep, blur=False):
     failures = 0
     with tempfile.TemporaryDirectory() as tmp:
-        renders = ((c, lk, bg, sh) for c in COMPONENTS for lk in LOOKS for bg in BACKGROUNDS for sh in SHEEN)
+        components = ("popover",) if blur else COMPONENTS
+        renders = ((c, lk, bg, sh) for c in components for lk in LOOKS for bg in BACKGROUNDS for sh in SHEEN)
         for component, look, name, sheen in renders:
             prefix = "" if component == "popover" else f"{component}-"
             stem = f"{prefix}{look}-{name}" + ("-sheen" if sheen == "peak" else "") + ("-blur" if blur else "")
@@ -213,7 +216,7 @@ def main():
     if failures:
         print(f"{failures} contrast failure(s); every text run needs {AA}:1")
         return 1
-    print(f"every text run is at least {AA}:1 in both looks")
+    print(f"every text run is at least {AA}:1 in both looks" + (" with blur behind" if args.blur else ""))
     return 0
 
 

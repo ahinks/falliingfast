@@ -25,13 +25,17 @@ QtObject {
     // Glass
     readonly property real radius: smoked ? 26 : 28
     readonly property color tint: smoked ? Qt.rgba(24 / 255, 25 / 255, 33 / 255, 0.58) : Qt.rgba(1, 1, 1, 0.30)
-    // The compositor blurs what is behind the window (set by the platform,
-    // Task 12). The floor can then be lighter: the owner wants the glass
-    // clearer with blur. Both values are today's until Task 12 tunes the
-    // blurred one against scripts/contrast.py --blur.
+    // The compositor blurs what is behind the window (KWin or Acrylic, set
+    // by the platform). The floor is then lighter, the owner's "clearer
+    // when blur is on": the least that keeps every text run at 4.5:1 over
+    // the blurred backgrounds with the sheen at its peak
+    // (scripts/contrast.py --blur).
     property bool blurBehind: false
     readonly property color floorWithoutBlur: smoked ? Qt.rgba(14 / 255, 15 / 255, 20 / 255, 0.56) : Qt.rgba(1, 1, 1, 0.56)
-    readonly property color floorWithBlur: floorWithoutBlur
+    // Measured over tests/backgrounds/*-blurred.png (a 6 px Gaussian, about
+    // KWin's default): 0.49 is Liquid's least (4.60:1; 0.48 gives 4.49),
+    // 0.54 Smoked's (4.52:1 at the sheen's peak; 0.53 gives 4.40).
+    readonly property color floorWithBlur: smoked ? Qt.rgba(14 / 255, 15 / 255, 20 / 255, 0.54) : Qt.rgba(1, 1, 1, 0.49)
     readonly property color floor: blurBehind ? floorWithBlur : floorWithoutBlur
     readonly property color rim: smoked ? Qt.rgba(1, 1, 1, 0.13) : Qt.rgba(1, 1, 1, 0.70)
     // The rim is brighter at the top, where the light comes from.

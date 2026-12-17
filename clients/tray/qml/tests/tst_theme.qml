@@ -76,5 +76,18 @@ Item {
             compare(theme.textSecondary, Qt.color("#b9bbc8"));
             compare(theme.accent, Qt.color("#a78bfa"));
         }
+
+        function test_the_glass_is_clearer_with_blur_behind() {
+            for (const look of ["LiquidGlass", "SmokedGlass"]) {
+                theme.look = look;
+                theme.blurBehind = false;
+                const strong = theme.floor.a;
+                theme.blurBehind = true;
+                verify(theme.floor.a < strong, look + ": " + theme.floor.a + " under " + strong);
+                compare(theme.floor, theme.floorWithBlur);
+                theme.blurBehind = false;
+                compare(theme.floor, theme.floorWithoutBlur);
+            }
+        }
     }
 }
