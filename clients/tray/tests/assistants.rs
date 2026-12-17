@@ -934,11 +934,16 @@ fn stale_events_after_a_stop_or_a_reused_id_change_nothing() {
         event: AssistantEvent::Finished { failed: false },
     };
     first.stop(&mut tray.coordinator, &tray.lease, now());
+    // The next request runs; the old task's late "done" must not end it.
+    assert_eq!(
+        tray.coordinator.route("again", Some(FIRST), now()),
+        Route::Run(FIRST, "again".into())
+    );
     assert_eq!(
         on_event(&first, &old, &mut tray.coordinator, &tray.lease, now()),
         Outcome::Stale
     );
-    assert_eq!(tray.state(FIRST), AssistantState::Cancelled, "a stale done after stop");
+    assert_eq!(tray.state(FIRST), AssistantState::Running, "a stale done after stop");
 
     // SECOND closes; a new assistant takes its id. The old one's events are not the new one's.
     let old_second = Event {
