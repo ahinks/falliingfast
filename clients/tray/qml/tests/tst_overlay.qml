@@ -1,5 +1,6 @@
-// The overlay: the popover closes while an assistant acts, ink clears when
-// its task ends, and an empty overlay hides its windows.
+// The overlay: the popover closes while an assistant acts, ink stays after
+// its task until the assistants' side clears it, an empty overlay hides its
+// windows, and a window is prepared before it is first shown.
 pragma ComponentBehavior: Bound
 import QtQuick
 import QtTest
@@ -31,6 +32,29 @@ Item {
         id: answered
         target: overlay
         signalName: "answered"
+    }
+
+    // Whether each window was already on screen when Main got to prepare it.
+    property var shownWhenPrepared: []
+    Connections {
+        target: overlay
+        function onWindowCreated(window: Window, kind: int) {
+            root.shownWhenPrepared.push(window.visible);
+        }
+    }
+
+    function pill(aid, confirmId) {
+        return {
+            aid: aid,
+            number: aid + 1,
+            numbered: true,
+            confirm_id: confirmId,
+            summary: "Delete 12 files",
+            countdown_s: 30,
+            screen: 0,
+            x: null,
+            y: null
+        };
     }
 
     function view(acting, ink, busy) {
@@ -102,17 +126,46 @@ Item {
             popover.hide();
         }
 
-        function test_ink_clears_when_the_task_ends() {
+        function test_ink_stays_after_the_task_until_it_is_cleared() {
             overlay.view = root.view(true, [root.circle], true);
             const win = overlay.screenWindow(0);
             tryVerify(() => win.visible, 1000, "shown with ink");
             verify(findChild(win.contentItem, "ink-0-0"), "the circle is drawn");
-            // The task ended: the assistants' side sends no ink for it.
+            // The task ended; its ink is still sent, to be read.
+            overlay.view = root.view(false, [root.circle], false);
+            wait(400);
+            verify(win.visible, "still shown for the ink after the drop's linger");
+            verify(findChild(win.contentItem, "ink-0-0"), "the circle stays");
+            // The next request, a clear or its time: no ink is sent any more.
             overlay.view = root.view(false, [], false);
             tryVerify(() => findChild(win.contentItem, "ink-0-0") === null, 1000, "ink cleared");
-            // The drop lingers a moment in its last state, then the window hides.
-            verify(win.visible, "the drop lingers");
             tryVerify(() => !win.visible, 2000, "an empty overlay is hidden, not transparent");
+        }
+
+        function test_windows_are_prepared_before_they_show() {
+            root.shownWhenPrepared = [];
+            overlay.view = {
+                drops: [],
+                pills: [root.pill(0, "k5")],
+                ink: [],
+                acting: false
+            };
+            const pw = overlay.pillWindow("k5");
+            tryVerify(() => pw && pw.visible, 1000);
+            compare(root.shownWhenPrepared, [false], "prepared while still hidden");
+        }
+
+        function test_pills_without_a_place_stack_by_assistant_number() {
+            overlay.view = {
+                drops: [],
+                pills: [root.pill(0, "a"), root.pill(1, "b"), root.pill(2, "c")],
+                ink: [],
+                acting: false
+            };
+            const ys = ["a", "b", "c"].map(id => overlay.pillWindow(id).localY);
+            verify(ys[1] < ys[0] && ys[2] < ys[1], "stacked upwards: " + ys);
+            const a = overlay.pillWindow("a"), b = overlay.pillWindow("b");
+            verify(b.localY + b.height - 2 * b.pad <= a.localY + a.pad, "no overlap: " + ys);
         }
 
         function test_a_pill_window_answers_for_its_assistant() {

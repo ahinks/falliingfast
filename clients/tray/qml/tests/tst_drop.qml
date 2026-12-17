@@ -86,6 +86,33 @@ Item {
             verify(!findChild(d, "pulse").visible);
         }
 
+        function test_saying_the_same_again_shows_the_bubble_again() {
+            const d = createTemporaryObject(dropComponent, root, {
+                target: Qt.point(100, 100),
+                say: "Done.",
+                sayId: 1
+            });
+            const bubble = findChild(d, "bubble");
+            verify(bubble.showing);
+            bubble.showing = false;
+            d.sayId = 2;
+            verify(bubble.showing, "the same words, said again, show again");
+        }
+
+        function test_a_long_outage_stops_the_hesitating() {
+            const d = createTemporaryObject(dropComponent, root, {
+                motion: "retrying",
+                retryMotionMs: 200
+            });
+            verify(d.moving, "hesitates at first");
+            tryVerify(() => !d.moving, 1000, "then stays still");
+            compare(d.breath, 0);
+            d.motion = "working";
+            verify(d.moving);
+            d.motion = "retrying";
+            verify(d.moving, "a new outage hesitates again");
+        }
+
         function test_flight_arcs_up_the_screen_and_lands() {
             const d = createTemporaryObject(dropComponent, root, {
                 target: Qt.point(100, 300)

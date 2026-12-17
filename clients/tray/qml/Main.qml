@@ -45,10 +45,12 @@ Window {
         view: JSON.parse(backend.overlay || "{}")
         confirmSeconds: backend.confirmSeconds
         popover: popoverWindow
-        // Wayland needs LayerShellQt for an overlay layer. Task 12 adds the
-        // run-time check (GNOME has no layer) and the fallback: the drop and
-        // pill inside the popover, which then stays open.
+        // Wayland needs LayerShellQt and a compositor with the layer shell
+        // (GNOME has none). Without it nothing floats and the popover stays
+        // open; Task 12 shows the drop and pill inside the popover then.
         available: !Qt.platform.pluginName.startsWith("wayland") || host.layerShell()
+        primaryName: () => host.primaryScreen()
+        assistiveCheck: () => host.accessibilityActive()
         onAnswered: (aid, confirmId, approved) => backend.answer(aid, confirmId, approved)
         onWindowCreated: (window, kind) => host.prepare(window, kind)
         onPillPlaced: (window, x, y) => host.place(window, x, y)

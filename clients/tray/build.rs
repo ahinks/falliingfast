@@ -51,6 +51,8 @@ fn main() {
     builder.build();
     if layer_shell.is_some() {
         println!("cargo::rustc-link-lib=LayerShellQtInterface");
+        // To ask the compositor whether it offers the layer shell.
+        println!("cargo::rustc-link-lib=wayland-client");
     }
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         // SetWindowDisplayAffinity
@@ -58,7 +60,8 @@ fn main() {
     }
 }
 
-/// LayerShellQt's include folder (KDE's layer-shell-qt), on Linux. Without
+/// LayerShellQt's include folder (KDE's layer-shell-qt), on Linux, where
+/// libwayland-client's header is too. Without
 /// it the overlay has no layer on Wayland and the app falls back to showing
 /// the drop and pill in the popover (Task 12). `LAYER_SHELL_QT_INCLUDE`
 /// points elsewhere; `LAYER_SHELL_QT_INCLUDE=` (empty) builds without it.
@@ -74,7 +77,7 @@ fn layer_shell_qt() -> Option<PathBuf> {
     };
     folders
         .into_iter()
-        .find(|folder| folder.join("LayerShellQt/window.h").is_file())
+        .find(|folder| folder.join("LayerShellQt/window.h").is_file() && folder.join("wayland-client.h").is_file())
 }
 
 /// Compiles the glass's shaders with `qsb` (Qt Shader Tools) for every

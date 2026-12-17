@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QtCore/QObject>
+#include <QtCore/QString>
 
 namespace freefall {
 
@@ -12,7 +13,14 @@ bool overlayPrepare(QObject* window, int kind);
 // A pill's place on its screen in logical pixels (Wayland layer surfaces).
 void overlayPlace(QObject* window, int x, int y);
 
-// Built with LayerShellQt and running on Wayland.
+// Running on Wayland, built with LayerShellQt, and the compositor offers
+// the layer shell (zwlr_layer_shell_v1).
 bool overlayLayerShell();
+
+// A screen reader or other assistive technology is on.
+bool overlayAccessibilityActive();
+
+// The primary screen's name ("" when there is none).
+QString overlayPrimaryScreen();
 
 }

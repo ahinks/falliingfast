@@ -101,6 +101,15 @@ pub fn place_ink(ink: Ink, m: &Mapping) -> Option<Mark> {
     })
 }
 
+/// An ink line with its frame's mapping, if it is still known. A clear
+/// needs no frame; any other line without one has no place.
+pub fn mark_for(ink: Ink, m: Option<&Mapping>) -> Option<Mark> {
+    match ink {
+        Ink::Clear => Some(Mark::Clear),
+        _ => place_ink(ink, m?),
+    }
+}
+
 /// The screen a global point is on, and where on it in that screen's
 /// logical pixels. `displays` describe Qt's screens in its own convention
 /// (see [`screens`]): `origin` in global points, `width_pt` and `height_pt`
@@ -130,6 +139,14 @@ pub struct QtScreen {
     pub w: f64,
     pub h: f64,
     pub ratio: f64,
+    /// Qt's primary screen.
+    #[serde(default)]
+    pub primary: bool,
+}
+
+/// The primary screen's index (the first when none says so).
+pub fn primary(qt: &[QtScreen]) -> usize {
+    qt.iter().position(|s| s.primary).unwrap_or(0)
 }
 
 /// Qt's screens for [`to_screen`], on the platform Qt runs on (its
@@ -175,10 +192,20 @@ pub mod qobject {
         #[namespace = "freefall"]
         #[cxx_name = "overlayPlace"]
         unsafe fn overlay_place(window: *mut QObject, x: i32, y: i32);
-        /// The build has LayerShellQt, and Qt runs on Wayland.
+        include!("cxx-qt-lib/qstring.h");
+        type QString = cxx_qt_lib::QString;
+
+        /// Qt runs on Wayland, the build has LayerShellQt, and the
+        /// compositor offers the layer shell.
         #[namespace = "freefall"]
         #[cxx_name = "overlayLayerShell"]
         fn overlay_layer_shell() -> bool;
+        #[namespace = "freefall"]
+        #[cxx_name = "overlayAccessibilityActive"]
+        fn overlay_accessibility_active() -> bool;
+        #[namespace = "freefall"]
+        #[cxx_name = "overlayPrimaryScreen"]
+        fn overlay_primary_screen() -> QString;
     }
 
     #[auto_cxx_name]
@@ -208,11 +235,21 @@ pub mod qobject {
         #[qinvokable]
         unsafe fn place(self: &OverlayHost, window: *mut QObject, x: i32, y: i32);
 
-        /// The overlay can float over every app here. Wayland needs
-        /// LayerShellQt; whether the compositor offers the layer is checked
-        /// at run time by the caller (Task 12's fallback).
+        /// On Wayland, the overlay can float over every app: the build has
+        /// LayerShellQt and the compositor offers the layer shell (asked
+        /// once). False elsewhere; Main uses it only on Wayland. Where it is
+        /// false on Wayland, Task 12 shows the drop and pill in the popover.
         #[qinvokable]
         fn layer_shell(self: &OverlayHost) -> bool;
+
+        /// A screen reader or other assistive technology is on (the pill
+        /// then waits for its answer instead of counting down).
+        #[qinvokable]
+        fn accessibility_active(self: &OverlayHost) -> bool;
+
+        /// The primary screen's name, where drops without a place rest.
+        #[qinvokable]
+        fn primary_screen(self: &OverlayHost) -> QString;
     }
 }
 
@@ -240,6 +277,14 @@ impl qobject::OverlayHost {
     fn layer_shell(&self) -> bool {
         qobject::overlay_layer_shell()
     }
+
+    fn accessibility_active(&self) -> bool {
+        qobject::overlay_accessibility_active()
+    }
+
+    fn primary_screen(&self) -> qobject::QString {
+        qobject::overlay_primary_screen()
+    }
 }
 
 #[cfg(test)]
@@ -262,6 +307,7 @@ mod tests {
                 w: 1920.0,
                 h: 1080.0,
                 ratio: 1.0,
+                primary: false,
             },
             QtScreen {
                 x: 1920.0,
@@ -269,6 +315,7 @@ mod tests {
                 w: 1280.0,
                 h: 720.0,
                 ratio: 2.0,
+                primary: false,
             },
         ];
         let displays = screens(&qt, "windows");
@@ -315,6 +362,7 @@ mod tests {
                 w: 1920.0,
                 h: 1080.0,
                 ratio: 1.0,
+                primary: false,
             },
             QtScreen {
                 x: 1920.0,
@@ -322,6 +370,7 @@ mod tests {
                 w: 1280.0,
                 h: 720.0,
                 ratio: 1.5,
+                primary: false,
             },
         ];
         let displays = screens(&qt, "wayland");
@@ -362,6 +411,7 @@ mod tests {
                 w: 100.0,
                 h: 100.0,
                 ratio: 1.0,
+                primary: false,
             }],
             "xcb",
         );
@@ -423,6 +473,9 @@ mod tests {
             })
         );
         assert_eq!(place_ink(Ink::Clear, &frame), Some(Mark::Clear));
+        // A clear needs no frame; nothing else is placed without one.
+        assert_eq!(mark_for(Ink::Clear, None), Some(Mark::Clear));
+        assert_eq!(mark_for(Ink::Circle { x: 1, y: 1, r: 1 }, None), None);
         assert_eq!(place_ink(Ink::Circle { x: 400, y: 0, r: 5 }, &frame), None);
     }
 }

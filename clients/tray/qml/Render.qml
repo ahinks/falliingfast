@@ -22,7 +22,7 @@ Window {
     color: "black"
     readonly property bool overlay: component === "overlay"
     width: overlay ? 720 : 360 + 2 * 80
-    height: overlay ? 460 : popover.implicitHeight + 40 + 120
+    height: overlay ? 500 : popover.implicitHeight + 40 + 120
 
     Image {
         anchors.fill: parent
@@ -161,10 +161,10 @@ Window {
         }
 
         ConfirmPill {
-            x: 150
+            x: 40
             y: 370
             theme: looks
-            summary: "Delete 12 files from Downloads"
+            summary: "Delete 12 files from Downloads, including the two zip archives you saved last week"
             number: 2
             numbered: true
             settingSeconds: 10

@@ -27,6 +27,10 @@ Item {
     property point home: Qt.point(0, 0)
     property string label: ""
     property string say: ""
+    // Counts what it said: the same words said again show again.
+    property int sayId: 0
+    // A long outage: the hesitating rhythm stops after this, the drop stays still.
+    property int retryMotionMs: 20000
     // How long a drop stays in its last state after its task ends.
     property int lingerMs: 4000
 
@@ -37,7 +41,8 @@ Item {
     property bool lingering: false
     readonly property bool shown: busy || motion === "retrying" || lingering || bubble.showing
     readonly property bool onScreen: visible && Window.visibility !== Window.Hidden
-    readonly property bool moving: onScreen && !theme.reduceMotion && ["working", "review", "waiting", "retrying"].indexOf(motion) >= 0
+    property bool retryTired: false
+    readonly property bool moving: onScreen && !theme.reduceMotion && ["working", "review", "waiting", "retrying"].indexOf(motion) >= 0 && !(motion === "retrying" && retryTired)
     // -1 .. 1: the breath now (0 while still).
     property real phase: 0
     readonly property real breath: moving ? wave(motion, phase) : 0
@@ -126,6 +131,8 @@ Item {
     Component.onCompleted: {
         tip = goal;
         ready = true;
+        if (motion === "retrying")
+            retryTimer.start();
     }
     onGoalChanged: if (ready)
         fly(goal)
@@ -142,6 +149,13 @@ Item {
     }
     onMovingChanged: if (!moving)
         phase = 0
+    onMotionChanged: {
+        retryTired = false;
+        if (motion === "retrying")
+            retryTimer.restart();
+        else
+            retryTimer.stop();
+    }
 
     x: tip.x
     y: tip.y
@@ -165,6 +179,13 @@ Item {
         // Two breaths of 3.6 s (the Mac app's breathing).
         duration: 7200
         loops: Animation.Infinite
+    }
+
+    // Runs only while retrying.
+    Timer {
+        id: retryTimer
+        interval: drop.retryMotionMs
+        onTriggered: drop.retryTired = true
     }
 
     Timer {
@@ -311,6 +332,7 @@ Item {
         id: bubble
         theme: drop.theme
         text: drop.say
+        serial: drop.sayId
         x: drop.flipped ? -width - 12 : 38
         y: labelChip.visible ? 36 : 4
     }

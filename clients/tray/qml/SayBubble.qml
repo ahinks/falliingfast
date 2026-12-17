@@ -7,16 +7,21 @@ Glass {
     id: bubble
 
     property string text: ""
+    // Changes each time something is said, even the same words again.
+    property int serial: 0
     readonly property int holdMs: Math.max(3000, Math.min(9000, text.length * 70))
     property bool showing: false
 
-    onTextChanged: {
+    function refresh() {
         showing = text !== "";
         if (showing)
             hold.restart();
         else
             hold.stop();
     }
+
+    onTextChanged: refresh()
+    onSerialChanged: refresh()
     Component.onCompleted: if (text !== "") {
         showing = true;
         hold.restart();

@@ -32,10 +32,16 @@ Item {
     property Window popover: null
     property var screens: Application.screens
     property int lingerMs: 4000
+    // Main's answers from the platform, asked when needed (no polling): the
+    // primary screen's name, and whether an assistive technology is on.
+    property var primaryName: () => ""
+    property var assistiveCheck: () => false
 
     // Qt's screens for the assistants' side (ui.rs set_screens).
     readonly property string screensJson: {
         const list = [];
+        const ask = primaryName;
+        const primary = ask();
         for (let i = 0; i < screens.length; ++i) {
             const s = screens[i];
             list.push({
@@ -43,7 +49,8 @@ Item {
                 y: s.virtualY,
                 w: s.width,
                 h: s.height,
-                ratio: s.devicePixelRatio
+                ratio: s.devicePixelRatio,
+                primary: s.name === primary
             });
         }
         return JSON.stringify(list);
@@ -62,7 +69,7 @@ Item {
         return screenWindows.objectAt(index) as Window;
     }
 
-    function pillWindow(confirmId: string): Window {
+    function pillWindow(confirmId: string): PillWindow {
         for (let i = 0; i < pillWindows.count; ++i) {
             const w = pillWindows.objectAt(i) as PillWindow;
             if (w && w.confirmId === confirmId)
@@ -154,7 +161,8 @@ Item {
                         motion: d.state,
                         busy: d.busy,
                         label: d.label,
-                        say: d.say
+                        say: d.say,
+                        sayId: d.say_id || 0
                     })), "aid")
 
         screen: modelData
@@ -166,9 +174,15 @@ Item {
         transientParent: null
         title: "Freefall overlay"
         flags: Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus | Qt.X11BypassWindowManagerHint
-        visible: overlay.available && (ink.length > 0 || anyDrop)
+        // Never shown before Main has prepared it (a layer surface on
+        // Wayland must be set up before its first show).
+        property bool prepared: false
+        visible: prepared && overlay.available && (ink.length > 0 || anyDrop)
 
-        Component.onCompleted: overlay.windowCreated(screenWindow, 0)
+        Component.onCompleted: {
+            overlay.windowCreated(screenWindow, 0);
+            prepared = true;
+        }
 
         ListModel {
             id: dropModel
@@ -198,6 +212,7 @@ Item {
                 required busy
                 required label
                 required say
+                required sayId
                 required property bool placed
                 required property real px
                 required property real py
@@ -237,8 +252,11 @@ Item {
         }
         readonly property int localY: {
             const h = height, sh = host.height;
-            // Below the drop, or above it near the bottom edge.
-            const want = placed ? (py + 40 + h < sh ? py + 34 : py - h - 6) : sh - h - 96;
+            // Below the drop, or above it near the bottom edge. Pills
+            // without a place stack upwards by assistant number; placed ones
+            // step down a little by number, so two never cover each other.
+            const step = (number - 1) * (placed ? 12 : h - 2 * pad + 10);
+            const want = placed ? (py + 40 + h < sh ? py + 34 + step : py - h - 6 - step) : sh - h - 96 - step;
             return Math.round(Math.max(0, Math.min(sh - h, want)));
         }
 
@@ -251,13 +269,16 @@ Item {
         transientParent: null
         title: "Freefall asks"
         flags: Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus | Qt.X11BypassWindowManagerHint
-        visible: overlay.available
+        // Shown only once Main has prepared and placed it.
+        property bool prepared: false
+        visible: prepared && overlay.available
 
         onLocalXChanged: overlay.pillPlaced(pillWindow, localX, localY)
         onLocalYChanged: overlay.pillPlaced(pillWindow, localX, localY)
         Component.onCompleted: {
             overlay.windowCreated(pillWindow, 1);
             overlay.pillPlaced(pillWindow, localX, localY);
+            prepared = true;
         }
 
         ConfirmPill {
@@ -270,6 +291,11 @@ Item {
             numbered: pillWindow.numbered
             settingSeconds: overlay.confirmSeconds
             brainSeconds: pillWindow.countdown
+            // Asked once, when the pill appears.
+            assistiveTech: {
+                const ask = overlay.assistiveCheck;
+                return ask();
+            }
             onAnswered: approved => overlay.answered(pillWindow.aid, pillWindow.confirmId, approved)
         }
     }

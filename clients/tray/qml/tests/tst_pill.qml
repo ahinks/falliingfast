@@ -97,6 +97,50 @@ Item {
             compare(cancelled.signalArguments[0][0], false);
         }
 
+        function test_a_long_question_wraps_and_is_never_cut_short() {
+            const two = "Delete the 12 files in Downloads that are older than a year, including the two zip archives";
+            const p = createTemporaryObject(pillComponent, root, {
+                summary: two
+            });
+            const text = findChild(p, "summary");
+            tryVerify(() => text.lineCount >= 2, 1000, "wraps");
+            verify(!text.truncated, "all of it shows: " + text.lineCount + " lines, " + text.width + " wide");
+            verify(p.height > 64, "the pill grows: " + p.height);
+            verify(!findChild(p, "showAll").visible);
+
+            const longest = two + ". " + two + ". " + two + ". " + two + ".";
+            const q = createTemporaryObject(pillComponent, root, {
+                summary: longest
+            });
+            const cut = findChild(q, "summary");
+            tryVerify(() => cut.lineCount === 3 && cut.truncated, 1000, "three lines first");
+            const showAll = findChild(q, "showAll");
+            verify(showAll.visible, "a Show all for the rest");
+            const before = q.height;
+            mouseClick(showAll);
+            tryVerify(() => !cut.truncated, 1000, "all of it after Show all");
+            tryVerify(() => q.height > before + 40, 1000, "grown again: " + before);
+            verify(!showAll.visible);
+            verify(q.Accessible.name.indexOf(longest) >= 0, "screen readers get every word");
+        }
+
+        function test_with_assistive_tech_it_waits_for_the_answer() {
+            const p = createTemporaryObject(pillComponent, root, {
+                brainSeconds: 0.3,
+                assistiveTech: true
+            });
+            const answered = createTemporaryObject(spyComponent, root, {
+                target: p
+            });
+            wait(600);
+            compare(answered.count, 0, "no expiry");
+            compare(p.remaining, 0.3);
+            verify(findChild(p, "asks").text.indexOf("Waiting for your answer") >= 0);
+            verify(p.Accessible.description.indexOf("Waiting for your answer") === 0);
+            mouseClick(findChild(p, "approve"));
+            compare(answered.signalArguments[0][0], true);
+        }
+
         function test_screen_readers_hear_the_question() {
             const p = pill(10, 8);
             compare(p.Accessible.role, Accessible.AlertMessage);

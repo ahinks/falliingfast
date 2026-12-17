@@ -25,7 +25,7 @@ use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::{ConfirmRequest, DisplayInfo, Mode, Target as Spot};
 use serde::Serialize;
 
-use crate::assistant::{AssistantEvent, AssistantHandle, Notify, Outcome, on_event};
+use crate::assistant::{AssistantEvent, AssistantHandle, Notify, Outcome, on_event, stop_everything};
 use crate::capture::SharedCapture;
 use crate::coordinator::{AssistantId, AssistantState, Coordinator, ModeChange, Route};
 use crate::lease::{Lease, LeaseDecision};
@@ -100,9 +100,10 @@ pub struct DropView {
     /// More than one assistant is open: drops show their number.
     pub numbered: bool,
     /// None while its last target is on no screen.
+    /// Always set (the primary screen when it has no place).
     pub screen: Option<usize>,
-    /// Where it points; None before its first target (it rests near the
-    /// tray then).
+    /// Where it points; None before its first target or while that target
+    /// is on no screen (it rests near the tray then).
     pub x: Option<f64>,
     pub y: Option<f64>,
     /// How it moves: working, review (waiting for approval), waiting (for
@@ -111,6 +112,8 @@ pub struct DropView {
     pub busy: bool,
     pub label: String,
     pub say: String,
+    /// Counts what it said, so the same words said again show again.
+    pub say_id: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -122,7 +125,7 @@ pub struct PillView {
     pub summary: String,
     /// The brain's limit; the pill waits the shorter of this and Settings.
     pub countdown_s: f64,
-    /// Its drop's screen and place, else the first screen and no place.
+    /// Its drop's screen and place, else the primary screen and no place.
     pub screen: usize,
     pub x: Option<f64>,
     pub y: Option<f64>,
@@ -146,6 +149,8 @@ pub struct InkView {
 
 /// Ink lines kept per assistant; the oldest go first.
 const MAX_MARKS: usize = 64;
+/// How long a finished task's ink stays when nothing else clears it.
+pub const INK_HOLD_S: f64 = 60.0;
 
 /// One open assistant: its session and what its card and drop show.
 struct Slot {
@@ -161,8 +166,11 @@ struct Slot {
     /// Where its last command acted, in global points.
     point: Option<Spot>,
     marks: Vec<Mark>,
+    /// When a finished task's ink goes (set only once the task ended).
+    ink_until: Option<f64>,
     label: String,
     say: String,
+    say_id: u32,
     /// The question its pill asks.
     confirm: Option<ConfirmRequest>,
     /// The brain went away while it had a task: it reconnects by itself.
@@ -172,7 +180,7 @@ struct Slot {
 impl Slot {
     /// What the card and the drop show from an event. `was_busy`: the
     /// assistant had a task when it came.
-    fn show(&mut self, event: &AssistantEvent, was_busy: bool) {
+    fn show(&mut self, event: &AssistantEvent, was_busy: bool, now: f64) {
         match event {
             AssistantEvent::Connected => {
                 self.connected = Some(true);
@@ -190,6 +198,7 @@ impl Slot {
             AssistantEvent::Say(text) => {
                 self.detail = text.clone();
                 self.say = text.clone();
+                self.say_id = self.say_id.wrapping_add(1);
             }
             AssistantEvent::Error(text) => self.detail = text.clone(),
             AssistantEvent::Confirm(request) => {
@@ -200,21 +209,35 @@ impl Slot {
             AssistantEvent::Answered { .. } => self.confirm = None,
             AssistantEvent::Task(task) if !task.title.is_empty() => self.title = task.title.clone(),
             AssistantEvent::Point(spot) => self.point = Some(*spot),
-            AssistantEvent::Ink(Mark::Clear) => self.marks.clear(),
+            AssistantEvent::Ink(Mark::Clear) => self.clear_ink(),
             AssistantEvent::Ink(mark) => {
                 if self.marks.len() == MAX_MARKS {
                     self.marks.remove(0);
                 }
                 self.marks.push(*mark);
             }
-            AssistantEvent::Finished { .. } => self.end_task(),
+            AssistantEvent::Finished { .. } => {
+                // The ink stays to be read: until the next request, a clear,
+                // a stop, or INK_HOLD_S.
+                self.confirm = None;
+                self.label.clear();
+                if !self.marks.is_empty() {
+                    self.ink_until = Some(now + INK_HOLD_S);
+                }
+            }
             _ => {}
         }
     }
 
-    /// Drawings clear when a task ends, and its question goes with it.
-    fn end_task(&mut self) {
+    fn clear_ink(&mut self) {
         self.marks.clear();
+        self.ink_until = None;
+    }
+
+    /// A stop, a lost brain or the next request: the task's question, label
+    /// and drawings go.
+    fn end_task(&mut self) {
+        self.clear_ink();
         self.confirm = None;
         self.label.clear();
     }
@@ -233,6 +256,8 @@ pub struct Assistants {
     refusal: Option<String>,
     /// Qt's screens, for the overlay (see `overlay::to_screen`).
     screens: Vec<DisplayInfo>,
+    /// Where drops without a place rest (an index into `screens`).
+    primary: usize,
 }
 
 impl Assistants {
@@ -248,6 +273,7 @@ impl Assistants {
             target: None,
             refusal: None,
             screens: Vec::new(),
+            primary: 0,
         };
         let first = ui.coordinator.selected();
         let spec = ui.spec_for(first);
@@ -334,6 +360,39 @@ impl Assistants {
         self.settle();
     }
 
+    /// Esc twice, Super+Esc or a spoken stop (Task 12 and 13 call this):
+    /// every task stops, every queue clears, nobody holds input, every pill
+    /// is answered No and every drawing goes.
+    pub fn stop_all(&mut self, now: f64) {
+        let handles = self.slots.values().map(|s| &s.handle);
+        stop_everything(handles, &mut self.coordinator, &self.lease, now);
+        for slot in self.slots.values_mut() {
+            slot.waiting = None;
+            slot.end_task();
+        }
+        self.settle();
+    }
+
+    /// The drawings of `id` go now (a dismiss).
+    pub fn dismiss_ink(&mut self, id: AssistantId) {
+        if let Some(slot) = self.slots.get_mut(&id) {
+            slot.clear_ink();
+        }
+    }
+
+    /// Answer whatever `id`'s pill asks now: the keyboard's Approve and
+    /// Cancel (Task 12's hotkeys). Nothing when it asks nothing.
+    pub fn answer_current(&mut self, id: AssistantId, approved: bool) {
+        let current = self
+            .slots
+            .get(&id)
+            .and_then(|s| s.confirm.as_ref())
+            .map(|r| r.confirm_id.clone());
+        if let Some(confirm_id) = current {
+            self.answer(id, &confirm_id, approved);
+        }
+    }
+
     /// A pill was answered (its countdown running out answers No). An
     /// answer to a question that is no longer the assistant's changes
     /// nothing.
@@ -346,8 +405,9 @@ impl Assistants {
         }
     }
 
-    /// Qt's screens changed.
-    pub fn set_screens(&mut self, screens: Vec<DisplayInfo>) {
+    /// Qt's screens changed; `primary` is where drops without a place rest.
+    pub fn set_screens(&mut self, screens: Vec<DisplayInfo>, primary: usize) {
+        self.primary = if primary < screens.len() { primary } else { 0 };
         self.screens = screens;
     }
 
@@ -364,17 +424,28 @@ impl Assistants {
         self.coordinator.set_hovered(id, on, now);
     }
 
-    /// Close the extra assistants whose countdown ran out.
+    /// Close the extra assistants whose countdown ran out, and let go of
+    /// finished tasks' ink that has stayed long enough.
     pub fn tick(&mut self, now: f64) {
         for id in self.coordinator.tick(now) {
             self.drop_slot(id);
         }
+        for slot in self.slots.values_mut() {
+            if slot.ink_until.is_some_and(|at| at <= now) {
+                slot.clear_ink();
+            }
+        }
         self.settle();
     }
 
-    /// When `tick` next has something to do; None while no countdown runs.
+    /// When `tick` next has something to do (an automatic close or ink
+    /// going); None while nothing counts down.
     pub fn next_close_at(&self) -> Option<f64> {
-        self.coordinator.next_close_at()
+        self.slots
+            .values()
+            .filter_map(|s| s.ink_until)
+            .chain(self.coordinator.next_close_at())
+            .min_by(f64::total_cmp)
     }
 
     /// Apply what the assistants sent.
@@ -391,7 +462,7 @@ impl Assistants {
                 if outcome == Outcome::Stale {
                     continue;
                 }
-                slot.show(&event.event, was_busy);
+                slot.show(&event.event, was_busy, now);
                 if let Outcome::RunNext(request) = outcome {
                     self.start(id, request, now);
                 }
@@ -444,28 +515,28 @@ impl Assistants {
             let (aid, number) = (a.id().0, a.id().0 + 1);
             view.acting |= a.state() == AssistantState::Running;
             let placed = slot.point.and_then(|p| overlay::to_screen(p, &self.screens));
-            let (screen, x, y) = match (&slot.point, &placed) {
-                (_, Some((screen, at))) => (Some(screen.0), Some(at.x()), Some(at.y())),
-                // Its target is on no screen Qt knows.
-                (Some(_), None) => (None, None, None),
-                (None, None) => (Some(0), None, None),
+            // No target yet, or one on no screen Qt knows: it rests on the
+            // primary screen.
+            let (screen, x, y) = match &placed {
+                Some((screen, at)) => (screen.0, Some(at.x()), Some(at.y())),
+                None => (self.primary, None, None),
             };
             view.drops.push(DropView {
                 aid,
                 number,
                 numbered,
-                screen,
+                screen: Some(screen),
                 x,
                 y,
                 state: motion(a.state(), slot.retrying),
                 busy: busy(a.state()),
                 label: slot.label.clone(),
                 say: slot.say.clone(),
+                say_id: slot.say_id,
             });
-            // A pill only while its assistant waits for the answer, and ink
-            // only while its task runs: whatever path stopped a task (a
-            // card's Stop, a stop for everyone, a lost brain), nothing of it
-            // stays on screen.
+            // A pill only while its assistant waits for the answer: whatever
+            // path stopped a task (a card's Stop, a stop for everyone, a lost
+            // brain), its question does not stay on screen.
             let waiting = a.state() == AssistantState::WaitingForApproval;
             if let Some(request) = slot.confirm.as_ref().filter(|_| waiting) {
                 view.pills.push(PillView {
@@ -475,15 +546,13 @@ impl Assistants {
                     confirm_id: request.confirm_id.clone(),
                     summary: request.summary.clone(),
                     countdown_s: request.countdown_s,
-                    screen: screen.unwrap_or(0),
-                    x: screen.and(x),
-                    y: screen.and(y),
+                    screen,
+                    x,
+                    y,
                 });
             }
-            if busy(a.state()) {
-                view.ink
-                    .extend(slot.marks.iter().filter_map(|m| ink_view(aid, m, &self.screens)));
-            }
+            view.ink
+                .extend(slot.marks.iter().filter_map(|m| ink_view(aid, m, &self.screens)));
         }
         view.drops.sort_by_key(|d| d.aid);
         view.pills.sort_by_key(|p| p.aid);
@@ -534,8 +603,10 @@ impl Assistants {
             waiting: None,
             point: None,
             marks: Vec::new(),
+            ink_until: None,
             label: String::new(),
             say: String::new(),
+            say_id: 0,
             confirm: None,
             retrying: false,
         };
@@ -796,7 +867,8 @@ pub mod qobject {
     extern "RustQt" {
         /// What the popover shows. Cards are JSON (see `Card`); `mode` is
         /// "dry-run", "guide", "background" or "drive"; `look` is the
-        /// Settings value; `next_close_ms` is -1 while no countdown runs.
+        /// Settings value; `next_close_ms` is -1 while nothing counts down
+        /// (an extra assistant's automatic close, a finished task's ink).
         /// `overlay` is JSON (see `OverlayView`); `confirm_seconds` is the
         /// Settings countdown for the pill, clamped.
         #[qobject]
@@ -846,9 +918,25 @@ pub mod qobject {
         #[qinvokable]
         fn answer(self: Pin<&mut AssistantsModel>, id: i32, confirm_id: &QString, approved: bool);
 
-        /// Qt's screens: JSON `[{x, y, w, h, ratio}]` (Screen.virtualX,
-        /// virtualY, width, height, devicePixelRatio) and Qt's platform
-        /// name.
+        /// The keyboard's Approve and Cancel for `id`'s pill (Task 12's
+        /// hotkeys call these).
+        #[qinvokable]
+        fn approve(self: Pin<&mut AssistantsModel>, id: i32);
+
+        #[qinvokable]
+        fn cancel(self: Pin<&mut AssistantsModel>, id: i32);
+
+        /// Esc twice, Super+Esc or a spoken stop: everything stops.
+        #[qinvokable]
+        fn stop_all(self: Pin<&mut AssistantsModel>);
+
+        /// `id`'s drawings go now.
+        #[qinvokable]
+        fn dismiss_ink(self: Pin<&mut AssistantsModel>, id: i32);
+
+        /// Qt's screens: JSON `[{x, y, w, h, ratio, primary}]`
+        /// (Screen.virtualX, virtualY, width, height, devicePixelRatio, and
+        /// whether it is the primary screen) and Qt's platform name.
         #[qinvokable]
         fn set_screens(self: Pin<&mut AssistantsModel>, screens: &QString, platform: &QString);
     }
@@ -874,6 +962,7 @@ pub struct AssistantsModelRust {
     ui: Option<Assistants>,
     /// Kept for the assistants when they start.
     screens: Vec<DisplayInfo>,
+    primary: usize,
     /// Shown as the refusal while there are no assistants.
     offline: String,
     started: bool,
@@ -901,6 +990,7 @@ impl Default for AssistantsModelRust {
             confirm_seconds: settings.confirm_countdown(),
             ui: None,
             screens: Vec::new(),
+            primary: 0,
             offline: String::new(),
             started: false,
             clock: Instant::now(),
@@ -953,7 +1043,7 @@ impl qobject::AssistantsModel {
             let _ = qt.queue(move |mut model| {
                 match started {
                     Ok(mut ui) => {
-                        ui.set_screens(model.screens.clone());
+                        ui.set_screens(model.screens.clone(), model.primary);
                         model.as_mut().rust_mut().ui = Some(ui);
                         // The assistants may have reported (Connected, or a
                         // brain that is down) before this ran; their wake-up
@@ -1034,13 +1124,45 @@ impl qobject::AssistantsModel {
         self.publish();
     }
 
+    fn approve(mut self: Pin<&mut Self>, id: i32) {
+        if let (Some(ui), Ok(id)) = (self.as_mut().rust_mut().ui.as_mut(), u8::try_from(id)) {
+            ui.answer_current(AssistantId(id), true);
+        }
+        self.publish();
+    }
+
+    fn cancel(mut self: Pin<&mut Self>, id: i32) {
+        if let (Some(ui), Ok(id)) = (self.as_mut().rust_mut().ui.as_mut(), u8::try_from(id)) {
+            ui.answer_current(AssistantId(id), false);
+        }
+        self.publish();
+    }
+
+    fn stop_all(mut self: Pin<&mut Self>) {
+        let now = self.now();
+        if let Some(ui) = self.as_mut().rust_mut().ui.as_mut() {
+            ui.stop_all(now);
+        }
+        self.publish();
+    }
+
+    fn dismiss_ink(mut self: Pin<&mut Self>, id: i32) {
+        if let (Some(ui), Ok(id)) = (self.as_mut().rust_mut().ui.as_mut(), u8::try_from(id)) {
+            ui.dismiss_ink(AssistantId(id));
+        }
+        self.publish();
+    }
+
     fn set_screens(mut self: Pin<&mut Self>, screens: &QString, platform: &QString) {
         let qt: Vec<QtScreen> = serde_json::from_str(&screens.to_string()).unwrap_or_default();
+        let primary = overlay::primary(&qt);
         let screens = overlay::screens(&qt, &platform.to_string());
         if let Some(ui) = self.as_mut().rust_mut().ui.as_mut() {
-            ui.set_screens(screens.clone());
+            ui.set_screens(screens.clone(), primary);
         }
-        self.as_mut().rust_mut().screens = screens;
+        let mut model = self.as_mut().rust_mut();
+        model.screens = screens;
+        model.primary = primary;
         self.publish();
     }
 

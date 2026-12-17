@@ -304,8 +304,13 @@ impl Drop for AssistantHandle {
 /// Esc twice, Super+Esc or a spoken stop: every assistant stops. Every task
 /// is cancelled and every queue cleared, nobody holds input any more, then
 /// each thread lets go of its keys and answers its pill No.
-pub fn stop_everything(assistants: &[AssistantHandle], coordinator: &mut Coordinator, lease: &Mutex<Lease>, now: f64) {
-    for a in assistants {
+pub fn stop_everything<'a>(
+    assistants: impl IntoIterator<Item = &'a AssistantHandle> + Clone,
+    coordinator: &mut Coordinator,
+    lease: &Mutex<Lease>,
+    now: f64,
+) {
+    for a in assistants.clone() {
         coordinator.stop(a.id, now);
     }
     lock(lease).stop_all();
@@ -532,8 +537,9 @@ impl Worker {
         let mut client = Client::new(self.cfg.clone(), transport, (self.make)());
         let (events, notify, ink_generation) = (self.events.clone(), self.notify.clone(), generation.clone());
         client.set_overlay(Box::new(move |ink, _target, mapping| {
-            // Without its frame's mapping a line has no place on screen.
-            let Some(mark) = mapping.and_then(|m| overlay::place_ink(*ink, &m)) else {
+            // A clear needs no frame; a line without its frame's mapping
+            // has no place on screen.
+            let Some(mark) = overlay::mark_for(*ink, mapping.as_ref()) else {
                 return false;
             };
             let sent = events

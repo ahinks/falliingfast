@@ -1,7 +1,10 @@
 // The confirm pill: what the brain wants to do, a countdown ring, Approve
 // and Cancel. The countdown is the shorter of Settings and the brain's
 // `countdown_s`; hovering pauses it; running out answers No, never Yes.
-// Screen readers hear the question when the pill appears.
+// Screen readers hear the question when the pill appears; while an
+// assistive technology is on, the pill waits for the answer instead of
+// counting down. The question is never cut short: it wraps to three lines,
+// and "Show all" opens the rest.
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Shapes
@@ -16,6 +19,10 @@ Glass {
     // Settings' countdown and the brain's limit, in seconds.
     property real settingSeconds: 10
     property real brainSeconds: 10
+    // A screen reader or other assistive technology is on: no countdown.
+    property bool assistiveTech: false
+    // The whole question is shown (after "Show all").
+    property bool expanded: false
 
     // A setting that is not a positive number is the default (10 s).
     readonly property real seconds: {
@@ -38,15 +45,15 @@ Glass {
     }
 
     compact: true
-    radius: height / 2
-    implicitWidth: Math.min(480, row.implicitWidth + 24)
-    implicitHeight: 64
+    radius: Math.min(height / 2, 32)
+    implicitWidth: Math.min(640, row.implicitWidth + 24)
+    implicitHeight: Math.max(64, row.implicitHeight + 20)
     width: implicitWidth
     height: implicitHeight
 
     Accessible.role: Accessible.AlertMessage
     Accessible.name: (numbered ? "Assistant " + number + " asks: " : "Freefall asks: ") + summary
-    Accessible.description: "Approve or Cancel. No answer in " + Math.ceil(seconds) + " seconds means Cancel."
+    Accessible.description: assistiveTech ? "Waiting for your answer. Approve or Cancel." : "Approve or Cancel. No answer in " + Math.ceil(seconds) + " seconds means Cancel."
 
     Component.onCompleted: pill.Accessible.announce(pill.Accessible.name, Accessible.Assertive)
 
@@ -61,7 +68,7 @@ Glass {
         property real last: Date.now()
         interval: 50
         repeat: true
-        running: pill.visible && !pill.hovered && !pill.done
+        running: pill.visible && !pill.hovered && !pill.done && !pill.assistiveTech
         onRunningChanged: last = Date.now()
         onTriggered: {
             const now = Date.now();
@@ -120,6 +127,7 @@ Glass {
 
             Text {
                 objectName: "secondsLeft"
+                visible: !pill.assistiveTech
                 anchors.centerIn: parent
                 text: String(Math.ceil(pill.remaining))
                 color: pill.theme.text
@@ -130,26 +138,46 @@ Glass {
 
         ColumnLayout {
             Layout.fillWidth: true
-            Layout.maximumWidth: 260
+            Layout.maximumWidth: 300
             spacing: 1
 
             Text {
                 objectName: "asks"
-                text: pill.numbered ? "Assistant " + pill.number + " asks" : "Freefall asks"
+                text: (pill.numbered ? "Assistant " + pill.number + " asks" : "Freefall asks") + (pill.assistiveTech ? ". Waiting for your answer" : "")
                 color: pill.theme.textSecondary
                 font.pixelSize: 11
                 font.weight: Font.DemiBold
             }
 
             Text {
+                id: summaryText
                 objectName: "summary"
                 Layout.fillWidth: true
+                Layout.preferredWidth: Math.min(300, implicitWidth)
                 text: pill.summary
                 color: pill.theme.text
                 font.pixelSize: 14
                 font.weight: Font.DemiBold
-                elide: Text.ElideRight
-                maximumLineCount: 1
+                wrapMode: Text.Wrap
+                maximumLineCount: pill.expanded ? 1000 : 3
+                elide: pill.expanded ? Text.ElideNone : Text.ElideRight
+            }
+
+            Text {
+                objectName: "showAll"
+                visible: summaryText.truncated && !pill.expanded
+                text: "Show all"
+                color: pill.theme.accent
+                font.pixelSize: 12
+                font.weight: Font.DemiBold
+                font.underline: true
+                Accessible.role: Accessible.Button
+                Accessible.name: "Show all of the question"
+                Accessible.onPressAction: pill.expanded = true
+
+                TapHandler {
+                    onTapped: pill.expanded = true
+                }
             }
         }
 

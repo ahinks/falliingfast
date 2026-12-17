@@ -1,11 +1,15 @@
 #include "freefall-tray/src/overlay.h"
 
 #include <QtCore/QMargins>
+#include <QtGui/QAccessible>
 #include <QtGui/QGuiApplication>
+#include <QtGui/QScreen>
 #include <QtGui/QWindow>
 
 #ifdef FREEFALL_LAYER_SHELL
 #include <LayerShellQt/window.h>
+#include <cstring>
+#include <wayland-client.h>
 #endif
 
 #ifdef Q_OS_WIN
@@ -31,16 +35,59 @@ bool onWayland()
   return QGuiApplication::platformName().startsWith(QLatin1String("wayland"));
 }
 
+#ifdef FREEFALL_LAYER_SHELL
+void announced(void* data, wl_registry*, uint32_t, const char* interface, uint32_t)
+{
+  if (std::strcmp(interface, "zwlr_layer_shell_v1") == 0) {
+    *static_cast<bool*>(data) = true;
+  }
+}
+
+void withdrawn(void*, wl_registry*, uint32_t) {}
+
+// Asks the compositor once, on a connection of its own (Qt's is left
+// alone), whether it offers the layer shell. GNOME does not.
+bool compositorHasLayerShell()
+{
+  static const bool offered = [] {
+    bool found = false;
+    wl_display* display = wl_display_connect(nullptr);
+    if (!display) {
+      return false;
+    }
+    static const wl_registry_listener listener = { announced, withdrawn };
+    wl_registry* registry = wl_display_get_registry(display);
+    wl_registry_add_listener(registry, &listener, &found);
+    wl_display_roundtrip(display);
+    wl_registry_destroy(registry);
+    wl_display_disconnect(display);
+    return found;
+  }();
+  return offered;
+}
+#endif
+
 }
 #endif
 
 bool overlayLayerShell()
 {
 #ifdef FREEFALL_LAYER_SHELL
-  return onWayland();
+  return onWayland() && compositorHasLayerShell();
 #else
   return false;
 #endif
+}
+
+bool overlayAccessibilityActive()
+{
+  return QAccessible::isActive();
+}
+
+QString overlayPrimaryScreen()
+{
+  const QScreen* screen = QGuiApplication::primaryScreen();
+  return screen ? screen->name() : QString();
 }
 
 bool overlayPrepare(QObject* object, int kind)
@@ -61,6 +108,12 @@ bool overlayPrepare(QObject* object, int kind)
     return true;
   }
 #ifdef FREEFALL_LAYER_SHELL
+  if (!compositorHasLayerShell()) {
+    return false;
+  }
+  // Since Qt 6.5 LayerShellQt needs no global switch: getting the layer
+  // window before the window's platform surface exists makes it a layer
+  // surface (QML shows these windows only after this).
   using Layer = LayerShellQt::Window;
   auto* layer = Layer::get(window);
   if (!layer) {

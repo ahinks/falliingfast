@@ -21,7 +21,9 @@ use freefall_tray::capture::SharedCapture;
 use freefall_tray::coordinator::{ALL_BUSY, AUTO_CLOSE_S, AssistantId, QUEUE_FULL};
 use freefall_tray::lease::{Lease, shared_input};
 use freefall_tray::overlay::{QtScreen, screens};
-use freefall_tray::ui::{Assistants, BRAIN_DISCONNECTED, Card, NO_APP_CHOSEN, OverlayView, SessionSpec, Spawn, Target};
+use freefall_tray::ui::{
+    Assistants, BRAIN_DISCONNECTED, Card, INK_HOLD_S, NO_APP_CHOSEN, OverlayView, SessionSpec, Spawn, Target,
+};
 use serde_json::{Value, json};
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -35,7 +37,8 @@ const APP: TargetBinding = TargetBinding {
 /// Opens sessions and runs requests by their first word: `hold` starts a
 /// task that runs until stopped, `finish` starts one that is done at once,
 /// `draw` circles (100, 100) and clicks (50, 60) on the last frame and is
-/// done at the next frame, `confirm` asks before "Delete 12 files" (7 s).
+/// done at the next frame (`drawclear`: then sends `clear` with no frame at
+/// the next frame, and is done at the one after), `confirm` asks before "Delete 12 files" (7 s).
 /// Records each session's messages.
 struct Brain {
     url: String,
@@ -107,6 +110,7 @@ fn serve(stream: TcpStream, log: Arc<Mutex<Vec<Vec<Value>>>>) {
     let mut task = 0;
     // The last frame's number, and the task that ends at the next frame.
     let (mut frame, mut ends_at_next_frame) = (0, false);
+    let mut clears_at_next_frame = false;
     let send = |ws: &mut tungstenite::WebSocket<TcpStream>, kind: &str, data: Value| {
         let env = json!({"type": kind, "id": "e", "session": format!("s_{n}"), "ts": 1.0, "data": data});
         ws.send(tungstenite::Message::text(env.to_string()))
@@ -136,7 +140,11 @@ fn serve(stream: TcpStream, log: Arc<Mutex<Vec<Vec<Value>>>>) {
                     if title.starts_with("finish") {
                         send(&mut ws, "task.updated", done)
                     } else if title.starts_with("draw") {
-                        ends_at_next_frame = true;
+                        if title.starts_with("drawclear") {
+                            clears_at_next_frame = true;
+                        } else {
+                            ends_at_next_frame = true;
+                        }
                         let cmds = json!({"cmds": [
                             {"cmd_id": "c1", "line": "circle 100 100 20", "frame_seq": frame, "mode": "dry-run"},
                             {"cmd_id": "c2", "line": "click 50 60", "frame_seq": frame, "mode": "dry-run",
@@ -153,7 +161,12 @@ fn serve(stream: TcpStream, log: Arc<Mutex<Vec<Vec<Value>>>>) {
             }
             Some("media.frame.meta") => {
                 frame = event["data"]["seq"].as_u64().unwrap_or(0);
-                if std::mem::take(&mut ends_at_next_frame) {
+                if std::mem::take(&mut clears_at_next_frame) {
+                    ends_at_next_frame = true;
+                    // No frame_seq: a clear needs none.
+                    let clear = json!({"cmds": [{"cmd_id": "c3", "line": "clear", "mode": "dry-run"}]});
+                    send(&mut ws, "computer.commands", clear)
+                } else if std::mem::take(&mut ends_at_next_frame) {
                     send(
                         &mut ws,
                         "task.updated",
@@ -537,16 +550,17 @@ fn one_screen() -> Vec<freefall_client_core::protocol::DisplayInfo> {
             w: w as f64,
             h: h as f64,
             ratio: 1.0,
+            primary: false,
         }],
         "xcb",
     )
 }
 
 #[test]
-fn ink_and_the_drop_follow_the_task_and_ink_clears_when_it_ends() {
+fn ink_and_the_drop_follow_the_task_and_ink_stays_until_the_next_request() {
     let brain = Brain::start();
     let mut h = Harness::new(&brain.url, Mode::DryRun);
-    h.ui.set_screens(one_screen());
+    h.ui.set_screens(one_screen(), 0);
     assert!(h.ui.overlay().drops.iter().all(|d| !d.busy), "nothing runs yet");
     h.submit("draw a circle");
     h.overlay_until("the circle and the drop", |o| {
@@ -565,16 +579,68 @@ fn ink_and_the_drop_follow_the_task_and_ink_clears_when_it_ends() {
 
     h.until("done", |c| c[0].status == "Done");
     let view = h.ui.overlay();
-    assert!(view.ink.is_empty(), "ink clears when the task ends: {view:#?}");
+    assert_eq!(view.ink.len(), 1, "the ink stays to be read after the task: {view:#?}");
     assert!(!view.drops[0].busy && !view.acting);
     assert_eq!(view.drops[0].state, "done");
+    let goes = h.ui.next_close_at().expect("the ink's time runs");
+    assert!(goes > h.now() + INK_HOLD_S - 5.0);
+
+    // The next request clears it, and its time stops.
+    h.submit("hold on");
+    assert!(h.ui.overlay().ink.is_empty(), "the next request clears the ink");
+    assert_eq!(h.ui.next_close_at(), None, "nothing counts down: idle stays free");
+}
+
+#[test]
+fn finished_ink_goes_after_its_time_or_a_dismiss_or_a_stop_for_everyone() {
+    let brain = Brain::start();
+    let mut h = Harness::new(&brain.url, Mode::DryRun);
+    h.ui.set_screens(one_screen(), 0);
+    h.submit("draw a circle");
+    h.until("done", |c| c[0].status == "Done");
+    assert_eq!(h.ui.overlay().ink.len(), 1);
+    let at = h.ui.next_close_at().expect("the ink's time");
+    h.ui.tick(at - 1.0);
+    assert_eq!(h.ui.overlay().ink.len(), 1, "not yet");
+    h.ui.tick(at);
+    assert!(h.ui.overlay().ink.is_empty(), "gone after its time");
+    assert_eq!(h.ui.next_close_at(), None);
+
+    h.submit("draw again");
+    h.until("done again", |c| c[0].status == "Done" && c[0].title == "draw again");
+    assert_eq!(h.ui.overlay().ink.len(), 1);
+    h.ui.dismiss_ink(AssistantId(0));
+    assert!(h.ui.overlay().ink.is_empty(), "a dismiss clears it");
+
+    h.submit("draw once more");
+    h.until("done once more", |c| {
+        c[0].status == "Done" && c[0].title == "draw once more"
+    });
+    assert_eq!(h.ui.overlay().ink.len(), 1);
+    let now = h.now();
+    h.ui.stop_all(now);
+    assert!(h.ui.overlay().ink.is_empty(), "a stop for everyone clears it");
+}
+
+#[test]
+fn a_clear_with_no_frame_clears_the_assistants_ink() {
+    let brain = Brain::start();
+    let mut h = Harness::new(&brain.url, Mode::DryRun);
+    h.ui.set_screens(one_screen(), 0);
+    h.submit("drawclear a circle");
+    h.overlay_until("the circle", |o| o.ink.len() == 1);
+    h.until("done", |c| c[0].status == "Done");
+    assert!(
+        h.ui.overlay().ink.is_empty(),
+        "the clear (with no frame) took the circle away"
+    );
 }
 
 #[test]
 fn each_assistant_has_its_own_numbered_drop() {
     let brain = Brain::start();
     let mut h = Harness::new(&brain.url, Mode::DryRun);
-    h.ui.set_screens(one_screen());
+    h.ui.set_screens(one_screen(), 0);
     h.submit("hold one");
     h.submit("meanwhile hold two");
     h.until("two running", |c| {
@@ -589,7 +655,7 @@ fn each_assistant_has_its_own_numbered_drop() {
 fn a_pill_waits_for_its_own_answer_and_a_no_reaches_the_brain() {
     let brain = Brain::start();
     let mut h = Harness::new(&brain.url, Mode::DryRun);
-    h.ui.set_screens(one_screen());
+    h.ui.set_screens(one_screen(), 0);
     h.submit("confirm the delete");
     h.overlay_until("a pill", |o| o.pills.len() == 1);
     let pill = h.ui.overlay().pills[0].clone();
@@ -632,4 +698,33 @@ fn a_pill_waits_for_its_own_answer_and_a_no_reaches_the_brain() {
     let now = h.now();
     h.ui.stop(AssistantId(0), now);
     assert!(h.ui.overlay().pills.is_empty(), "no pill outlives its task");
+}
+
+#[test]
+fn a_drop_without_a_place_on_any_screen_rests_on_the_primary_one() {
+    let brain = Brain::start();
+    let mut h = Harness::new(&brain.url, Mode::DryRun);
+    let [w, hh] = FIXTURE_SIZE;
+    let screen = |x: f64, primary: bool| QtScreen {
+        x,
+        y: 0.0,
+        w: w as f64,
+        h: hh as f64,
+        ratio: 1.0,
+        primary,
+    };
+    // The second screen is primary; the drop has no target yet.
+    let qt = [screen(0.0, false), screen(w as f64, true)];
+    h.ui.set_screens(screens(&qt, "xcb"), freefall_tray::overlay::primary(&qt));
+    let drop = h.ui.overlay().drops[0].clone();
+    assert_eq!((drop.screen, drop.x), (Some(1), None), "rests on the primary screen");
+
+    // Its target is on screen 0; then screen 0 goes: it rests again.
+    h.submit("draw a circle");
+    h.overlay_until("placed", |o| o.drops[0].x.is_some());
+    assert_eq!(h.ui.overlay().drops[0].screen, Some(0));
+    let only = [screen(w as f64, true)];
+    h.ui.set_screens(screens(&only, "xcb"), 0);
+    let drop = h.ui.overlay().drops[0].clone();
+    assert_eq!((drop.screen, drop.x), (Some(0), None), "no screen has its target: home");
 }
