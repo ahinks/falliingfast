@@ -10,10 +10,12 @@ import uuid
 from contextlib import AsyncExitStack
 from dataclasses import asdict
 from io import BytesIO
+from pathlib import Path
 
 from PIL import Image
 
-from .. import draw, instant
+from .. import draw, instant, workflows
+from ..workflows import Workflows
 from ..audio.stt import AudioTooLong, MissingSTTKey, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
@@ -834,6 +836,19 @@ class Session:
         p = self.request_pointer
         return instant.pointer_in_frame(p["x"], p["y"], frame, self.displays) if p else None
 
+    def instant_failure(self, b, since, expected):
+        """Why the commands `b` ran since timing `since` did not all run, or None."""
+        new = b.timings[since:]
+        failed = [m for m in new if m.extra.get("error") or m.extra.get("verdict") == "deny"]
+        if not failed and len(new) >= expected:
+            return None
+        why = (
+            failed[0].extra.get("error")
+            if failed and failed[0].extra.get("error")
+            else ("guide_mode" if failed and b.cfg.guide else "blocked by the safety gate" if failed else "stopped")
+        )
+        return self.INSTANT_ERRORS.get(why.split(":")[0], why)
+
     async def run_instant(self, t, intent, decider=None):
         """The matched lines go through the same safety gate, mode checks and
         client acknowledgements as a model's lines; no model is called."""
@@ -843,26 +858,22 @@ class Session:
                 frame = self.ring.newest() or await self.ring.wait_first()
                 if frame is None:
                     raise instant.InstantError("No screen frame yet: Freefall needs Screen Recording to act.")
-                lines = instant.plan(intent, frame.width, frame.height, self.pointer_px(frame))
-                b = self.brain(decider=decider, model=NoModel())
-                await self.publish_tasks()
-                await b.raw(lines)
-            failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
-            self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
-            if failed or len(b.timings) < len(lines):
-                self.stopped.add(t.id)
-                why = (
-                    failed[0].extra.get("error")
-                    if failed and failed[0].extra.get("error")
-                    else (
-                        "guide_mode"
-                        if failed and b.cfg.guide
-                        else "blocked by the safety gate"
-                        if failed
-                        else "stopped"
+                if intent.kind == "workflow":
+                    steps = Workflows(Path(self.cfg.data_dir).expanduser() / "workflows.json").run(
+                        intent.text, dict(intent.values), self.platform
                     )
-                )
-                why = self.INSTANT_ERRORS.get(why.split(":")[0], why)
+                    b = self.brain(decider=decider, model=NoModel())
+                    await self.publish_tasks()
+                    why = await workflows.play(steps, self, b)
+                else:
+                    lines = instant.plan(intent, frame.width, frame.height, self.pointer_px(frame))
+                    b = self.brain(decider=decider, model=NoModel())
+                    await self.publish_tasks()
+                    await b.raw(lines)
+                    why = self.instant_failure(b, 0, len(lines))
+            self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
+            if why:
+                self.stopped.add(t.id)
                 await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300])
         except instant.InstantError as exc:
             self.stopped.add(t.id)

@@ -12,6 +12,8 @@
     again | a little more      -> within 15 s of a scroll: the same scroll
                                   (a little more: half of it)
     another page | one more page -> the same scroll again within 15 s, else one page down
+    run workflow <name> [with <field> "<value>" [and ...]]
+                               -> a saved workflow (workflows.py), replayed without a model
 
 A match becomes ordinary command lines. The session runs them through the
 safety gate and its mode (dry-run, background, drive) exactly like lines a
@@ -38,6 +40,7 @@ MAX_NOTCHES = 30
 MAX_OPEN_CHARS = 60
 PAGE_FRACTION = 0.85  # a page: this much of the frame height, so a little context stays
 MAX_PAGES = 10
+WORKFLOW_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
 
 # Words that make a phrase a task for the model rather than an instant command.
 _TASKY = re.compile(
@@ -59,6 +62,14 @@ _PAGE_SCROLL = re.compile(
 )
 _PAGE_KEY = re.compile(r"^page\s+(up|down)$", re.I)
 _ANOTHER_PAGE = re.compile(r"^(?:another|one\s+more|next)\s+(?:full\s+)?(?:page|screen)$|^another(?:\s+one)?$", re.I)
+_WORKFLOW = re.compile(
+    r"^run\s+(?:the\s+|my\s+)?(?:workflow\s+([\w -]{1,60}?)|([\w -]{1,60}?)\s+workflow)"
+    r"(?:\s+(?:with|using)\s+(.+))?$",
+    re.I,
+)
+_FIELD_VALUE = r"([a-z][a-z0-9_]{0,31})\s+(?:\"([^\"\n]*)\"|“([^”\n]*)”)"
+_FIELD_VALUES = re.compile(rf"^{_FIELD_VALUE}(?:\s*(?:,|,?\s+and)\s+{_FIELD_VALUE})*$", re.I)
+_FIELD_VALUE_ITER = re.compile(_FIELD_VALUE, re.I)
 _TAB = re.compile(r"^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?(next|previous|prev)\s+tab$", re.I)
 _ZOOM = re.compile(r"^zoom\s+(in|out)$", re.I)
 _CLICK = re.compile(r"^(double[\s-]?click|right[\s-]?click|click)(?:\s+(?:here|there|it|that))?$", re.I)
@@ -75,7 +86,7 @@ class InstantError(ValueError):
 
 @dataclass(frozen=True)
 class Intent:
-    kind: str  # open | scroll | press | click | type | repeat
+    kind: str  # open | scroll | press | click | type | repeat | workflow
     text: str = ""  # open: the name; type: the text
     keys: tuple[str, ...] = ()
     dx: int = 0
@@ -84,6 +95,7 @@ class Intent:
     count: int = 1
     scale: float = 1.0  # repeat: 1 = again, 0.5 = a little more
     pages: float = 0.0  # scroll: signed pages (down > 0); plan() turns it into pixels of the frame
+    values: tuple[tuple[str, str], ...] = ()  # workflow: (field, value) pairs; text is the workflow name
 
 
 def _clean(text: str) -> str:
@@ -154,6 +166,24 @@ def match(
         ):
             return None
         return Intent("open", text=name)
+
+    m = _WORKFLOW.match(s)
+    if m:
+        name = re.sub(r"\s+", "-", (m.group(1) or m.group(2)).strip().lower())
+        if not WORKFLOW_NAME.match(name) or len(name.split("-")) > 4 or _TASKY.search(m.group(1) or m.group(2)):
+            return None
+        values: tuple[tuple[str, str], ...] = ()
+        if m.group(3):
+            tail = m.group(3).strip()
+            if not _FIELD_VALUES.match(tail):
+                return None
+            values = tuple(
+                (f.lower(), a if a is not None else b)
+                for f, a, b in ((g[0], g[1], g[2]) for g in _FIELD_VALUE_ITER.findall(tail))
+            )
+            if len({f for f, _ in values}) != len(values):
+                return None
+        return Intent("workflow", text=name, values=values)
 
     m = _SCROLL.match(low)
     if m:
@@ -263,6 +293,8 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
         return ["type " + quote(intent.text)]
     if k == "open":
         return ["open " + quote(intent.text)]
+    if k == "workflow":
+        raise InstantError("a workflow is played step by step (workflows.py)")
     if k == "click":
         if pointer is None:
             raise InstantError(
