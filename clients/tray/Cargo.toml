@@ -26,6 +26,8 @@ freefall-client-core = { path = "../core" }
 # std only: no forking test runner, no timeouts, fewer crates.
 proptest = { version = "=1.11.0", default-features = false, features = ["std"] }
 serde_json = "=1.0.157"
+# Server side of a scripted brain in tests/assistants.rs; core's version.
+tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
 
 [build-dependencies]
 cxx-qt-build = "=0.10.0"

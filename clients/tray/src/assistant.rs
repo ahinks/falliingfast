@@ -1,0 +1,734 @@
+//! One assistant: a brain session on a thread of its own, driven from the GUI
+//! thread through an [`AssistantHandle`].
+//!
+//! Each assistant thread owns a core `Client` over its own WebSocket. It
+//! sleeps until the brain sends something or the GUI asks for something: a
+//! second thread blocks on the socket (`peek`, which reads nothing) and wakes
+//! it, so an idle assistant runs no timers. While a task runs it sends a
+//! frame on every shared capture tick. A lost brain is reported once and
+//! retried with a backoff of 0.5 s doubling to 8 s.
+//!
+//! Every event carries a generation. Starting a task or stopping one moves
+//! the handle to a new generation, and [`on_event`] ignores events from an
+//! older one: a "done" that arrives after a stop, or from an assistant whose
+//! id was reused after a close, changes nothing.
+
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::net::{Shutdown, TcpStream};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use freefall_client_core::backend::{Accessibility, Backends};
+use freefall_client_core::lines::{self, Ink, Line};
+use freefall_client_core::privacy::ProcessProbe;
+use freefall_client_core::protocol::{BrainEvent, ConfirmRequest, Target, TaskUpdated};
+use freefall_client_core::safety::{UserEvent, UserEventKind};
+use freefall_client_core::transport::WsTransport;
+use freefall_client_core::{Client, ClientConfig};
+
+use crate::capture::{SharedCapture, next_tick};
+use crate::coordinator::{AssistantId, AssistantState, Coordinator};
+use crate::lease::{Lease, LeasedInput, SharedInput};
+
+/// The first wait before reconnecting to a lost brain; it doubles up to
+/// `RECONNECT_MAX`.
+pub const RECONNECT_FIRST: Duration = Duration::from_millis(500);
+pub const RECONNECT_MAX: Duration = Duration::from_secs(8);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a read waits once the socket watcher saw data: long enough for
+/// the rest of a message already on its way, short enough not to stall.
+const READ_WAIT: Duration = Duration::from_millis(1);
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AssistantEvent {
+    /// A session is open (again): requests go to the brain now.
+    Connected,
+    Label(String),
+    Say(String),
+    /// What the user said (push to talk).
+    Transcript(String),
+    /// The brain asks before a risky step: show the pill, answer with
+    /// [`AssistantHandle::answer_confirm`].
+    Confirm(ConfirmRequest),
+    Ink(Ink, Option<Target>),
+    /// Where a command acts, for the drop.
+    Point(Target),
+    Task(TaskUpdated),
+    /// The task this assistant was asked to do is over. Its keys and buttons
+    /// were let go of first.
+    Finished {
+        failed: bool,
+    },
+    Error(String),
+    /// The brain is gone: its task and any pill with it. Reported once; the
+    /// assistant reconnects by itself.
+    Disconnected,
+}
+
+/// An event and the generation of the handle it was sent under.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Event {
+    pub generation: u64,
+    pub event: AssistantEvent,
+}
+
+/// Builds the backends for each session the assistant opens (one per
+/// connection; a session is reopened after a stop or a lost brain).
+pub type MakeBackends = Box<dyn FnMut() -> Backends + Send>;
+
+/// The usual backends: the shared capture stream, the shared OS input behind
+/// the lease, and the assistant's own accessibility and process probe.
+pub fn leased_backends(
+    id: AssistantId,
+    capture: Arc<SharedCapture>,
+    input: SharedInput,
+    lease: Arc<Mutex<Lease>>,
+    mut own: impl FnMut() -> (Box<dyn Accessibility>, Box<dyn ProcessProbe>) + Send + 'static,
+) -> MakeBackends {
+    Box::new(move || {
+        let (ax, probe) = own();
+        Backends {
+            capture: capture.handle(),
+            ax,
+            input: Box::new(LeasedInput::new(input.clone(), lease.clone(), id)),
+            probe,
+        }
+    })
+}
+
+/// Generations are unique in the process, so a handle never takes one an
+/// earlier handle for the same id used.
+fn next_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+enum Command {
+    /// A request; it starts a task in this generation.
+    Text(String, u64),
+    Audio(Vec<u8>),
+    /// End of push to talk; with a generation it starts a task.
+    EndAudio {
+        transcribe_only: bool,
+        generation: Option<u64>,
+    },
+    Confirm(String, bool),
+    Stop(u64),
+}
+
+enum Msg {
+    Command(Command),
+    /// The socket of this connection has something to read.
+    Readable(u64),
+    Close,
+}
+
+/// The GUI thread's side of one assistant. Dropping it ends the assistant's
+/// thread (stopping its task first).
+pub struct AssistantHandle {
+    id: AssistantId,
+    tx: Sender<Msg>,
+    events: Receiver<Event>,
+    generation: Cell<u64>,
+    /// Set by a stop, read by the session before each command, so a stop
+    /// lands between two commands of a batch.
+    stop: Arc<AtomicBool>,
+}
+
+impl AssistantHandle {
+    pub fn spawn(id: AssistantId, cfg: ClientConfig, url: &str, backends: MakeBackends) -> AssistantHandle {
+        let (tx, rx) = channel();
+        let (events_tx, events) = channel();
+        let generation = next_generation();
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = Worker {
+            cfg,
+            url: url.to_string(),
+            make: backends,
+            rx,
+            wake: tx.clone(),
+            events: events_tx.clone(),
+            stop: stop.clone(),
+            pending: VecDeque::new(),
+            serial: 0,
+        };
+        let started = thread::Builder::new()
+            .name(format!("assistant-{}", id.0))
+            .spawn(move || worker.run(generation));
+        if let Err(e) = started {
+            let _ = events_tx.send(Event {
+                generation,
+                event: AssistantEvent::Error(format!("the assistant could not start: {e}")),
+            });
+        }
+        AssistantHandle {
+            id,
+            tx,
+            events,
+            generation: Cell::new(generation),
+            stop,
+        }
+    }
+
+    pub fn id(&self) -> AssistantId {
+        self.id
+    }
+
+    pub fn events(&self) -> &Receiver<Event> {
+        &self.events
+    }
+
+    /// The generation events are sent under now.
+    pub fn generation(&self) -> u64 {
+        self.generation.get()
+    }
+
+    /// True for events sent under the handle's current generation.
+    pub fn is_current(&self, generation: u64) -> bool {
+        self.generation.get() == generation
+    }
+
+    fn new_generation(&self) -> u64 {
+        let generation = next_generation();
+        self.generation.set(generation);
+        generation
+    }
+
+    fn send(&self, command: Command) {
+        // A closed channel means the thread ended; the handle just goes quiet.
+        let _ = self.tx.send(Msg::Command(command));
+    }
+
+    /// Send a request; its task runs in a new generation. A request sent
+    /// while the brain is away waits for the reconnect.
+    pub fn send_text(&self, text: &str) {
+        let generation = self.new_generation();
+        self.send(Command::Text(text.to_string(), generation));
+    }
+
+    /// Push-to-talk audio, PCM16 24 kHz mono.
+    pub fn send_audio(&self, pcm: Vec<u8>) {
+        self.send(Command::Audio(pcm));
+    }
+
+    /// End push to talk. `transcribe_only` asks for the words alone
+    /// (`AssistantEvent::Transcript`); otherwise the speech is a request and
+    /// starts a task.
+    pub fn end_audio(&self, transcribe_only: bool) {
+        let generation = (!transcribe_only).then(|| self.new_generation());
+        self.send(Command::EndAudio {
+            transcribe_only,
+            generation,
+        });
+    }
+
+    /// Answer the pill. The task runs on (or ends, after a No). An answer to
+    /// a pill the session no longer waits for is dropped.
+    pub fn answer_confirm(&self, confirm_id: &str, approved: bool, coordinator: &mut Coordinator) {
+        self.send(Command::Confirm(confirm_id.to_string(), approved));
+        coordinator.set_state(self.id, AssistantState::Running);
+    }
+
+    /// Stop this assistant: its task is cancelled and its queue cleared
+    /// (coordinator), its input grant is released (lease), then its thread
+    /// lets go of its keys and answers a pending pill No.
+    pub fn stop(&self, coordinator: &mut Coordinator, lease: &Mutex<Lease>, now: f64) {
+        coordinator.stop(self.id, now);
+        lock(lease).release(self.id);
+        self.cancel();
+    }
+
+    /// The thread's part of a stop. Events sent before it are stale from now on.
+    fn cancel(&self) {
+        let generation = self.new_generation();
+        self.stop.store(true, Ordering::SeqCst);
+        self.send(Command::Stop(generation));
+    }
+
+    /// The × on its card: release its input grant, then end its thread (which
+    /// stops a running task and lets go of its keys).
+    pub fn close(self, lease: &Mutex<Lease>) {
+        lock(lease).release(self.id);
+    }
+}
+
+impl Drop for AssistantHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.tx.send(Msg::Close);
+    }
+}
+
+/// Esc twice, Super+Esc or a spoken stop: every assistant stops. Every task
+/// is cancelled and every queue cleared, nobody holds input any more, then
+/// each thread lets go of its keys and answers its pill No.
+pub fn stop_everything(assistants: &[AssistantHandle], coordinator: &mut Coordinator, lease: &Mutex<Lease>, now: f64) {
+    for a in assistants {
+        coordinator.stop(a.id, now);
+    }
+    lock(lease).stop_all();
+    for a in assistants {
+        a.cancel();
+    }
+}
+
+/// What applying an event asks of the caller.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// From an older generation: ignore it (do not show it either).
+    Stale,
+    Applied,
+    /// The task ended and this queued request is the assistant's next: send it.
+    RunNext(String),
+}
+
+/// Apply an assistant's event to the coordinator and the lease, on the GUI
+/// thread: a pill is waiting for approval; a finished or lost task ends (and
+/// frees its input grant), handing over the next queued request.
+pub fn on_event(
+    handle: &AssistantHandle,
+    event: &Event,
+    coordinator: &mut Coordinator,
+    lease: &Mutex<Lease>,
+    now: f64,
+) -> Outcome {
+    if !handle.is_current(event.generation) {
+        return Outcome::Stale;
+    }
+    let id = handle.id;
+    let next = match &event.event {
+        AssistantEvent::Confirm(_) => {
+            coordinator.set_state(id, AssistantState::WaitingForApproval);
+            None
+        }
+        AssistantEvent::Finished { failed } => {
+            lock(lease).release(id);
+            if *failed {
+                coordinator.failed(id, now)
+            } else {
+                coordinator.finished(id, now)
+            }
+        }
+        AssistantEvent::Disconnected => {
+            lock(lease).release(id);
+            coordinator.failed(id, now)
+        }
+        _ => None,
+    };
+    next.map_or(Outcome::Applied, Outcome::RunNext)
+}
+
+fn lock(lease: &Mutex<Lease>) -> MutexGuard<'_, Lease> {
+    lease.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+// ------------------------------------------------------------------ the thread
+
+struct Worker {
+    cfg: ClientConfig,
+    url: String,
+    make: MakeBackends,
+    rx: Receiver<Msg>,
+    /// For the socket watchers.
+    wake: Sender<Msg>,
+    events: Sender<Event>,
+    stop: Arc<AtomicBool>,
+    /// Requests that came while no session was open.
+    pending: VecDeque<Command>,
+    /// Numbers connections, so a watcher of an old one wakes nothing.
+    serial: u64,
+}
+
+/// One open session.
+struct Session {
+    client: Client<WsTransport>,
+    serial: u64,
+    /// Lets the watcher look at the socket again.
+    resume: Sender<()>,
+    socket: TcpStream,
+    task: Task,
+    next_frame: Instant,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Ends the watcher's peek; the client then lets go of its keys as it drops.
+        let _ = self.socket.shutdown(Shutdown::Both);
+    }
+}
+
+/// The task running in the session.
+#[derive(Default)]
+struct Task {
+    /// A request went out and the brain has not named its task yet.
+    asked: bool,
+    id: Option<String>,
+    /// This assistant asked for it (not the brain on its own, for an outside
+    /// AI): only then is its end reported.
+    requested: bool,
+    failed: bool,
+}
+
+impl Task {
+    fn running(&self) -> bool {
+        self.asked || self.id.is_some()
+    }
+}
+
+enum End {
+    Closed,
+    /// Stopped: open a fresh session at once (a stopped session never acts again).
+    Reopen,
+    Lost,
+}
+
+/// After `serve` or a command: go on, or end the session this way.
+type Flow = Result<(), End>;
+
+impl Worker {
+    fn run(mut self, first_generation: u64) {
+        let generation = Rc::new(Cell::new(first_generation));
+        let mut backoff = RECONNECT_FIRST;
+        let mut reported = false;
+        loop {
+            match self.connect(&generation) {
+                Ok(mut session) => {
+                    backoff = RECONNECT_FIRST;
+                    reported = false;
+                    self.emit(&generation, AssistantEvent::Connected);
+                    let end = self.serve(&mut session, &generation);
+                    // The client lets go of its keys before anyone hears the brain is gone.
+                    drop(session);
+                    match end {
+                        End::Closed => return,
+                        End::Reopen => continue,
+                        End::Lost => {
+                            self.emit(&generation, AssistantEvent::Disconnected);
+                            reported = true;
+                        }
+                    }
+                }
+                Err(_) if !reported => {
+                    self.emit(&generation, AssistantEvent::Disconnected);
+                    reported = true;
+                }
+                Err(_) => {}
+            }
+            if !self.wait(backoff, &generation) {
+                return;
+            }
+            backoff = (backoff * 2).min(RECONNECT_MAX);
+        }
+    }
+
+    fn emit(&self, generation: &Cell<u64>, event: AssistantEvent) {
+        // The handle is gone: its Close is queued and ends the thread.
+        let _ = self.events.send(Event {
+            generation: generation.get(),
+            event,
+        });
+    }
+
+    /// Wait out a reconnect delay, keeping requests for the next session.
+    /// False when the assistant was closed.
+    fn wait(&mut self, delay: Duration, generation: &Cell<u64>) -> bool {
+        let until = Instant::now() + delay;
+        loop {
+            let msg = match self.rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(msg) => msg,
+                Err(RecvTimeoutError::Timeout) => return true,
+                Err(RecvTimeoutError::Disconnected) => return false,
+            };
+            match msg {
+                Msg::Close => return false,
+                Msg::Readable(_) => {}
+                Msg::Command(Command::Stop(g)) => {
+                    generation.set(g);
+                    self.pending.clear();
+                    self.stop.store(false, Ordering::SeqCst);
+                }
+                // No session: no pill to answer.
+                Msg::Command(Command::Confirm(..)) => {}
+                Msg::Command(command) => {
+                    if let Command::Text(_, g)
+                    | Command::EndAudio {
+                        generation: Some(g), ..
+                    } = command
+                    {
+                        generation.set(g);
+                    }
+                    self.pending.push_back(command);
+                }
+            }
+        }
+    }
+
+    fn connect(&mut self, generation: &Rc<Cell<u64>>) -> Result<Session, String> {
+        let transport = WsTransport::connect(&self.url, CONNECT_TIMEOUT)?;
+        let socket = transport.socket().try_clone().map_err(|e| e.to_string())?;
+        let watched = transport.socket().try_clone().map_err(|e| e.to_string())?;
+        let mut client = Client::new(self.cfg.clone(), transport, (self.make)());
+        let (events, ink_generation) = (self.events.clone(), generation.clone());
+        client.set_overlay(Box::new(move |ink, target| {
+            events
+                .send(Event {
+                    generation: ink_generation.get(),
+                    event: AssistantEvent::Ink(*ink, target),
+                })
+                .is_ok()
+        }));
+        let stop = self.stop.clone();
+        client.set_user_monitor(Box::new(move || {
+            if stop.swap(false, Ordering::SeqCst) {
+                // A stop reaches the session as Esc twice: the rest of the batch
+                // is refused, keys are let go of, the brain is told.
+                [0.0, 0.1].map(escape).to_vec()
+            } else {
+                Vec::new()
+            }
+        }));
+        client.start(CONNECT_TIMEOUT)?;
+        self.serial += 1;
+        let (resume, resumed) = channel();
+        let (wake, serial) = (self.wake.clone(), self.serial);
+        thread::Builder::new()
+            .name("assistant-socket".into())
+            .spawn(move || watch(watched, wake, resumed, serial))
+            .map_err(|e| e.to_string())?;
+        Ok(Session {
+            client,
+            serial: self.serial,
+            resume,
+            socket,
+            task: Task::default(),
+            next_frame: Instant::now(),
+        })
+    }
+
+    fn serve(&mut self, s: &mut Session, generation: &Cell<u64>) -> End {
+        while let Some(command) = self.pending.pop_front() {
+            if let Err(end) = self.command(s, command, generation) {
+                return end;
+            }
+        }
+        // Messages that came with session.created, then the watcher starts.
+        if let Err(end) = self.drain(s, generation) {
+            return end;
+        }
+        loop {
+            let msg = if s.task.running() {
+                match self
+                    .rx
+                    .recv_timeout(s.next_frame.saturating_duration_since(Instant::now()))
+                {
+                    Ok(msg) => Some(msg),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => return End::Closed,
+                }
+            } else {
+                // Idle: sleep until the brain or the GUI has something.
+                match self.rx.recv() {
+                    Ok(msg) => Some(msg),
+                    Err(_) => return End::Closed,
+                }
+            };
+            let flow = match msg {
+                Some(Msg::Close) => {
+                    if s.task.running() || s.client.pending_confirm().is_some() {
+                        self.stop_task(s);
+                    }
+                    return End::Closed;
+                }
+                Some(Msg::Readable(serial)) if serial == s.serial => self.drain(s, generation),
+                Some(Msg::Readable(_)) => Ok(()),
+                Some(Msg::Command(command)) => self.command(s, command, generation),
+                None => Ok(()),
+            };
+            if let Err(end) = flow {
+                return end;
+            }
+            if s.task.running() && Instant::now() >= s.next_frame {
+                self.capture(s, generation);
+            }
+        }
+    }
+
+    fn command(&mut self, s: &mut Session, command: Command, generation: &Cell<u64>) -> Flow {
+        let lost = |_: String| End::Lost;
+        match command {
+            Command::Text(text, g) => {
+                generation.set(g);
+                self.start_task(s, generation);
+                s.client.send_text(&text).map_err(lost)
+            }
+            Command::Audio(pcm) => s.client.send_audio(&pcm).map_err(lost),
+            Command::EndAudio {
+                transcribe_only,
+                generation: g,
+            } => {
+                if let Some(g) = g {
+                    generation.set(g);
+                    self.start_task(s, generation);
+                }
+                s.client.end_audio(transcribe_only).map_err(lost)
+            }
+            Command::Confirm(id, approved) => {
+                let pending = s.client.pending_confirm().is_some_and(|r| r.confirm_id == id);
+                if pending {
+                    s.client.answer_confirm(&id, approved).map_err(lost)?;
+                }
+                Ok(())
+            }
+            Command::Stop(g) => {
+                let reopen = s.task.running() || s.client.pending_confirm().is_some();
+                if reopen {
+                    self.stop_task(s);
+                }
+                self.stop.store(false, Ordering::SeqCst);
+                generation.set(g);
+                if reopen { Err(End::Reopen) } else { Ok(()) }
+            }
+        }
+    }
+
+    /// A request goes out: the brain gets a frame with it, and more on every
+    /// tick until the task ends.
+    fn start_task(&self, s: &mut Session, generation: &Cell<u64>) {
+        s.task = Task {
+            asked: true,
+            requested: true,
+            ..Task::default()
+        };
+        self.capture(s, generation);
+    }
+
+    /// Send a frame now and plan the next one on the shared tick. A capture
+    /// that fails is reported; a lost brain shows up on the socket.
+    fn capture(&self, s: &mut Session, generation: &Cell<u64>) {
+        if let Err(e) = s.client.capture_once() {
+            self.emit(generation, AssistantEvent::Error(format!("no frame: {e}")));
+        }
+        s.next_frame = next_tick(Instant::now());
+    }
+
+    /// Esc twice for the session (unless a stop already reached it mid-batch):
+    /// the brain stops the task, the client lets go of its keys. Then a
+    /// pending pill is answered No.
+    fn stop_task(&self, s: &mut Session) {
+        if !s.client.stopped() {
+            let t = s.client.now();
+            for at in [t, t + 0.1] {
+                let _ = s.client.on_user_event(escape(at));
+            }
+        }
+        if let Some(id) = s.client.pending_confirm().map(|r| r.confirm_id.clone()) {
+            let _ = s.client.answer_confirm(&id, false);
+        }
+    }
+
+    /// Read everything that arrived, then let the watcher look again.
+    fn drain(&self, s: &mut Session, generation: &Cell<u64>) -> Flow {
+        while let Some(event) = s.client.pump(READ_WAIT).map_err(|_| End::Lost)? {
+            self.brain_event(s, event, generation);
+        }
+        let _ = s.resume.send(());
+        Ok(())
+    }
+
+    fn brain_event(&self, s: &mut Session, event: BrainEvent, generation: &Cell<u64>) {
+        let emit = |e| self.emit(generation, e);
+        match event {
+            BrainEvent::Label(l) => emit(AssistantEvent::Label(l.label)),
+            BrainEvent::Say(say) => emit(AssistantEvent::Say(say.text)),
+            BrainEvent::Transcript(t) if t.role == "user" => emit(AssistantEvent::Transcript(t.text)),
+            BrainEvent::ConfirmRequest(r) => emit(AssistantEvent::Confirm(r)),
+            BrainEvent::Commands(c) => {
+                // Ink went to the overlay as it ran; the drop follows the rest.
+                for target in c
+                    .cmds
+                    .iter()
+                    .filter(|cmd| !matches!(lines::parse(&cmd.line), Ok(Line::Ink(_))))
+                    .filter_map(|cmd| cmd.target)
+                {
+                    emit(AssistantEvent::Point(target));
+                }
+            }
+            BrainEvent::Error(e) => {
+                emit(AssistantEvent::Error(e.message));
+                if s.task.running() {
+                    s.task.failed = true;
+                    if s.task.id.is_none() {
+                        // Refused before a task existed.
+                        self.finish(s, generation);
+                    }
+                }
+            }
+            BrainEvent::TaskUpdated(t) => {
+                let ours = s.task.id == Some(t.task_id.to_string());
+                let ended = matches!(t.state.as_str(), "done" | "stopped");
+                if t.state == "active" && s.task.id.is_none() {
+                    // Ours, or one the brain started itself (an outside AI over
+                    // MCP): either way it needs frames while it runs.
+                    if !s.task.running() {
+                        s.next_frame = Instant::now();
+                    }
+                    s.task.asked = false;
+                    s.task.id = Some(t.task_id.to_string());
+                }
+                let failed = t.state == "stopped";
+                emit(AssistantEvent::Task(t));
+                if ours && ended {
+                    s.task.failed |= failed;
+                    self.finish(s, generation);
+                }
+            }
+            BrainEvent::Transcript(_)
+            | BrainEvent::SessionCreated(_)
+            | BrainEvent::AxQuery(_)
+            | BrainEvent::Other(_) => {}
+        }
+    }
+
+    /// The task is over: let go of its keys before the GUI frees its grant.
+    fn finish(&self, s: &mut Session, generation: &Cell<u64>) {
+        s.client.release_input();
+        let Task { requested, failed, .. } = std::mem::take(&mut s.task);
+        if requested {
+            self.emit(generation, AssistantEvent::Finished { failed });
+        }
+    }
+}
+
+fn escape(t: f64) -> UserEvent {
+    UserEvent {
+        kind: UserEventKind::KeyDown { escape: true },
+        tag: 0,
+        t,
+    }
+}
+
+/// Blocks on the socket without reading it, and wakes the assistant when
+/// something arrived (or the socket closed). Waits for the assistant to read
+/// before looking again.
+fn watch(socket: TcpStream, wake: Sender<Msg>, resumed: Receiver<()>, serial: u64) {
+    let mut byte = [0u8; 1];
+    while resumed.recv().is_ok() {
+        // The assistant's reads set a short timeout on this shared socket.
+        let _ = socket.set_read_timeout(None);
+        loop {
+            match socket.peek(&mut byte) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                // Data, a close or an error: the assistant's read finds out which.
+                _ => break,
+            }
+        }
+        if wake.send(Msg::Readable(serial)).is_err() {
+            return;
+        }
+    }
+}

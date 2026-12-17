@@ -255,6 +255,16 @@ impl Coordinator {
     /// The assistant's task ended. Returns its next queued request, which is
     /// now running; None if nothing waits (or it was not busy).
     pub fn finished(&mut self, id: AssistantId, now: f64) -> Option<String> {
+        self.end_task(id, AssistantState::Completed, now)
+    }
+
+    /// The assistant's task ended with an error, or its session was lost.
+    /// Like `finished`, but with nothing queued it shows Failed.
+    pub fn failed(&mut self, id: AssistantId, now: f64) -> Option<String> {
+        self.end_task(id, AssistantState::Failed, now)
+    }
+
+    fn end_task(&mut self, id: AssistantId, state: AssistantState, now: f64) -> Option<String> {
         let first = self.assistants[0].id == id;
         let a = self.assistant_mut(id).filter(|a| a.is_busy())?;
         if let Some(next) = a.queue.pop_front() {
@@ -262,8 +272,23 @@ impl Coordinator {
             a.start(now);
             return Some(next.request);
         }
-        a.end(AssistantState::Completed, !first, now);
+        a.end(state, !first, now);
         None
+    }
+
+    /// What a running task is doing now, as its session reports it: Running,
+    /// WaitingForApproval (a confirm pill is up) or WaitingForInput. Only
+    /// while the assistant is busy, so a late report cannot revive a task
+    /// that ended or was stopped; other states come from `finished`,
+    /// `failed` and `stop`.
+    pub fn set_state(&mut self, id: AssistantId, state: AssistantState) {
+        let in_task = matches!(
+            state,
+            AssistantState::Running | AssistantState::WaitingForApproval | AssistantState::WaitingForInput
+        );
+        if let Some(a) = self.assistant_mut(id).filter(|a| in_task && a.is_busy()) {
+            a.state = state;
+        }
     }
 
     /// Cancels the assistant's task (the caller tells its session) and
@@ -745,6 +770,50 @@ mod tests {
         assert_eq!(mode(&c), Mode::Drive, "c waited for the switch to Drive");
     }
 
+    #[test]
+    fn session_reports_set_the_state_only_while_busy() {
+        let mut c = coordinator();
+        c.set_state(FIRST, AssistantState::WaitingForApproval);
+        assert_eq!(
+            state(&c, FIRST),
+            AssistantState::Idle,
+            "nothing runs: a stale pill changes nothing"
+        );
+        c.route("a", None, 0.0);
+        c.set_state(FIRST, AssistantState::WaitingForApproval);
+        assert_eq!(state(&c, FIRST), AssistantState::WaitingForApproval);
+        c.set_state(FIRST, AssistantState::WaitingForInput);
+        assert_eq!(state(&c, FIRST), AssistantState::WaitingForInput);
+        c.set_state(FIRST, AssistantState::Completed);
+        assert_eq!(
+            state(&c, FIRST),
+            AssistantState::WaitingForInput,
+            "only finished ends a task"
+        );
+        c.set_state(FIRST, AssistantState::Running);
+        assert_eq!(state(&c, FIRST), AssistantState::Running);
+        c.stop(FIRST, 1.0);
+        c.set_state(FIRST, AssistantState::Running);
+        assert_eq!(state(&c, FIRST), AssistantState::Cancelled, "a late report after stop");
+    }
+
+    #[test]
+    fn failed_task_shows_failed_and_still_runs_the_queue() {
+        let mut c = coordinator();
+        c.route("a", None, 0.0);
+        c.route("b", None, 0.5);
+        c.set_state(FIRST, AssistantState::WaitingForApproval);
+        assert_eq!(c.failed(FIRST, 1.0).as_deref(), Some("b"));
+        assert_eq!(state(&c, FIRST), AssistantState::Running);
+        assert_eq!(c.failed(FIRST, 2.0), None);
+        assert_eq!(state(&c, FIRST), AssistantState::Failed);
+        assert_eq!(c.failed(FIRST, 3.0), None, "not busy: nothing to end");
+        // A failed extra closes like a completed one.
+        assert_eq!(c.route("meanwhile c", None, 4.0), Route::Open(SECOND, "c".into()));
+        assert_eq!(c.failed(SECOND, 5.0), None);
+        assert_eq!(c.next_close_at(), Some(5.0 + AUTO_CLOSE_S));
+    }
+
     mod random {
         use proptest::prelude::*;
 
@@ -753,8 +822,9 @@ mod tests {
         #[derive(Clone, Debug)]
         enum Op {
             Route { kind: u8, target: Option<u8> },
-            Finished(u8),
+            Finished(u8, bool),
             Stop(u8),
+            SetState(u8, u8),
             Tick,
             Hover(u8, bool),
             Draft(u8, bool),
@@ -766,8 +836,9 @@ mod tests {
             let id = 0u8..4;
             prop_oneof![
                 3 => (0u8..3, proptest::option::of(id.clone())).prop_map(|(kind, target)| Op::Route { kind, target }),
-                2 => id.clone().prop_map(Op::Finished),
+                2 => (id.clone(), any::<bool>()).prop_map(|(i, failed)| Op::Finished(i, failed)),
                 1 => id.clone().prop_map(Op::Stop),
+                1 => (id.clone(), 0u8..8).prop_map(|(i, s)| Op::SetState(i, s)),
                 1 => Just(Op::Tick),
                 1 => (id.clone(), any::<bool>()).prop_map(|(i, on)| Op::Hover(i, on)),
                 1 => (id.clone(), any::<bool>()).prop_map(|(i, on)| Op::Draft(i, on)),
@@ -777,6 +848,16 @@ mod tests {
         }
 
         const MODES: [Mode; 4] = [Mode::DryRun, Mode::Guide, Mode::Background, Mode::Drive];
+        const STATES: [AssistantState; 8] = [
+            AssistantState::Idle,
+            AssistantState::Queued,
+            AssistantState::Running,
+            AssistantState::WaitingForApproval,
+            AssistantState::WaitingForInput,
+            AssistantState::Completed,
+            AssistantState::Cancelled,
+            AssistantState::Failed,
+        ];
 
         /// What the test knows about one open assistant.
         struct Shadow {
@@ -879,16 +960,40 @@ mod tests {
                                 Route::Refuse(_) => {}
                             }
                         }
-                        Op::Finished(i) => {
+                        Op::Finished(i, failed) => {
                             let busy = c.assistant(AssistantId(i)).is_some_and(Assistant::is_busy);
-                            let next = c.finished(AssistantId(i), now);
+                            let next = if failed {
+                                c.failed(AssistantId(i), now)
+                            } else {
+                                c.finished(AssistantId(i), now)
+                            };
                             if let Some(s) = open.iter_mut().find(|s| s.id.0 == i) {
                                 prop_assert_eq!(next.clone(), s.owed.pop_front(), "queued requests run in order");
                                 if busy && next.is_none() {
                                     s.ended = now;
+                                    let ended = if failed { AssistantState::Failed } else { AssistantState::Completed };
+                                    prop_assert_eq!(state(&c, AssistantId(i)), ended);
                                 }
                             } else {
                                 prop_assert_eq!(next, None);
+                            }
+                        }
+                        Op::SetState(i, s) => {
+                            let before = c.assistant(AssistantId(i)).map(|a| (a.state(), a.queued()));
+                            c.set_state(AssistantId(i), STATES[usize::from(s)]);
+                            let after = c.assistant(AssistantId(i)).map(|a| (a.state(), a.queued()));
+                            if let (Some((was, queued)), Some((is, still))) = (before, after) {
+                                let busy = |st| {
+                                    matches!(
+                                        st,
+                                        AssistantState::Queued
+                                            | AssistantState::Running
+                                            | AssistantState::WaitingForApproval
+                                            | AssistantState::WaitingForInput
+                                    )
+                                };
+                                prop_assert_eq!(busy(was), busy(is), "a report never starts or ends a task");
+                                prop_assert_eq!(queued, still);
                             }
                         }
                         Op::Stop(i) => {

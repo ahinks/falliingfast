@@ -147,9 +147,10 @@ QMLLINT ?= $(shell $${QMAKE:-qmake6} -query QT_HOST_BINS 2>/dev/null || qmake -q
 build-tray:
 	cargo build --locked --release --manifest-path $(TRAY)
 
+# The assistant tests use a real brain when FREEFALL_PYTHON is set (or .venv exists).
 test-tray:
 	$(QMLLINT) --max-warnings 0 $(shell find clients/tray/qml -name '*.qml')
-	cargo test --locked --manifest-path $(TRAY)
+	FREEFALL_PYTHON="$${FREEFALL_PYTHON:-$(shell test -x $(PY) && echo $(abspath $(PY)))}" cargo test --locked --manifest-path $(TRAY)
 
 clippy-tray:
 	cargo clippy --locked --manifest-path $(TRAY) --all-targets -- -D warnings

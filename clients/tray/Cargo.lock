@@ -359,6 +359,7 @@ dependencies = [
  "freefall-client-core",
  "proptest",
  "serde_json",
+ "tungstenite",
 ]
 
 [[package]]

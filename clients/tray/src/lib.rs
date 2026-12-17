@@ -1,0 +1,12 @@
+//! The tray app's library: the Qt application object (`app`) and the Rust
+//! core under the UI, which touches no Qt: assistants on their own threads,
+//! the coordinator that routes requests to them, the input lease and the
+//! shared capture. The binary (`main.rs`) loads the QML and runs the app.
+
+pub mod app;
+pub mod assistant;
+pub mod capture;
+pub mod coordinator;
+pub mod cue;
+pub mod lease;
+pub mod platform_flags;

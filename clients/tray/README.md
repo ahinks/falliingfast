@@ -27,6 +27,11 @@ online installer or aqtinstall (modules `qtmultimedia qtspeech
 qtshadertools`), run from a shell where `qmake` is on `PATH`, and put Qt's
 `bin` folder on `PATH` to run the binary.
 
+`tests/assistants.rs` runs assistants against a real brain (`freefall
+serve` with the scripted fake model) when `FREEFALL_PYTHON` names a Python
+with the brain installed; `make test-tray` passes `.venv/bin/python` when
+`make venv` made one. Without it those tests are skipped and say so.
+
 `freefall-tray --self-test` loads the UI offscreen, prints `ok` and exits 0.
 `freefall-tray --version` prints the version.
 
@@ -37,6 +42,11 @@ Ubuntu 24.04 ships Qt 6.4. CI builds on Arch Linux and Windows
 ## Layout
 
 - `src/main.rs`: arguments, the Qt application and the QML engine.
+- `src/lib.rs`: the rest, which the tests use. Without Qt: `coordinator.rs`
+  (routing, queues, automatic close), `cue.rs`, `lease.rs` (who may post
+  input), `capture.rs` (one stream for the full screen and one per bound
+  app, one grab per tick) and `assistant.rs` (one brain session per
+  assistant on its own thread; stops, reconnects, task generations).
 - `src/app.rs`, `src/app.cpp`: the application object, a `QApplication`, so
   the QML tray icon and its menu fall back to `QSystemTrayIcon` and `QMenu`
   where the platform has no native ones.
