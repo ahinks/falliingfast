@@ -263,7 +263,8 @@ mod tests {
 
     #[test]
     fn next_tick_is_shared_and_ahead() {
-        let now = Instant::now();
+        // Start a quarter into a tick, so `now + 1 ms` cannot cross into the next one.
+        let now = next_tick(Instant::now()) + TICK / 4;
         let tick = next_tick(now);
         assert!(tick > now && tick - now <= TICK);
         assert_eq!(
