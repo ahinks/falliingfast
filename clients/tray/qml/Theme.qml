@@ -101,6 +101,28 @@ QtObject {
             return smoked ? "#8d8f9c" : "#8a8c98";
         }
     }
+    // Small glass (the pill, the bubble, a drop's label): a soft shadow
+    // drawn as rings around the glass, never under it.
+    readonly property color compactShadow: smoked ? Qt.rgba(0, 0, 0, 0.17) : Qt.rgba(50 / 255, 30 / 255, 110 / 255, 0.07)
+    readonly property real compactShadowY: smoked ? 6 : 5
+    readonly property int compactShadowSteps: 12
+
+    // The companion drop: a bead in the mark's colour with a light rim.
+    readonly property color drop: mark
+    readonly property color dropLight: smoked ? "#ffb08a" : "#ffa27c"
+    readonly property color dropRim: smoked ? Qt.rgba(1, 1, 1, 0.55) : Qt.rgba(1, 1, 1, 0.85)
+    readonly property color dropEdge: smoked ? Qt.rgba(0, 0, 0, 0.55) : Qt.rgba(120 / 255, 40 / 255, 10 / 255, 0.45)
+    readonly property color pulse: mark
+    // Ink: the mark's colour over a light halo, so it shows on any app.
+    readonly property color ink: smoked ? "#ff7a44" : "#e8542a"
+    readonly property color inkHalo: Qt.rgba(1, 1, 1, 0.85)
+    readonly property color inkFill: smoked ? Qt.rgba(1, 122 / 255, 68 / 255, 0.16) : Qt.rgba(232 / 255, 84 / 255, 42 / 255, 0.14)
+    // The pill's countdown ring: the accent (warm orange in Smoked glass).
+    readonly property color ring: accent
+    readonly property color ringTrack: smoked ? Qt.rgba(1, 1, 1, 0.14) : Qt.rgba(21 / 255, 22 / 255, 28 / 255, 0.12)
+    readonly property color approve: smoked ? "#ff7a44" : "#c2410c"
+    readonly property color approveText: smoked ? "#1a1b22" : "#ffffff"
+
     // A card's number, as on its drop.
     readonly property color badge: smoked ? "#ff7a44" : "#c2410c"
     readonly property color badgeText: smoked ? "#1a1b22" : "#ffffff"

@@ -1,6 +1,7 @@
-// `freefall-tray --render popover <light|dark> <background.png> <out.png>
-// [peak] [blur]`: the popover over a background, offscreen, for
-// scripts/contrast.py and for looking at. `peak` draws the sheen at its
+// `freefall-tray --render <popover|overlay> <light|dark> <background.png>
+// <out.png> [peak] [blur]`: the popover, or the overlay's pieces (drops in
+// three states with labels and bubbles, a confirm pill, ink), over a
+// background, offscreen, for scripts/contrast.py and for looking at. `peak` draws the sheen at its
 // brightest everywhere; `blur` uses the look's floor for a blurred desktop
 // (the background must then be blurred already). Writes the picture, the same picture with every text run hidden
 // (<out>.notext.png), and prints the text runs on one `RUNS` line.
@@ -10,6 +11,7 @@ Window {
     id: scene
 
     // Set by main.rs (initial properties).
+    property string component: "popover"
     property string look: "LiquidGlass"
     property url background
     property string out
@@ -18,8 +20,9 @@ Window {
 
     visible: true
     color: "black"
-    width: 360 + 2 * 80
-    height: popover.implicitHeight + 40 + 120
+    readonly property bool overlay: component === "overlay"
+    width: overlay ? 720 : 360 + 2 * 80
+    height: overlay ? 460 : popover.implicitHeight + 40 + 120
 
     Image {
         anchors.fill: parent
@@ -30,7 +33,7 @@ Window {
     }
 
     Theme {
-        id: theme
+        id: looks
         look: scene.look
         // Renders are stills.
         reduceMotion: true
@@ -41,11 +44,12 @@ Window {
     // Every kind of text the popover shows, in every tone a card takes.
     Popover {
         id: popover
+        visible: !scene.overlay
         x: 80
         y: 40
         width: 360
         height: implicitHeight
-        theme: theme
+        theme: looks
         mode: "background"
         targetName: "Files"
         refusal: "Already 3 requests waiting. Wait or say stop."
@@ -86,6 +90,86 @@ Window {
                 closable: true
             }
         ]
+    }
+
+    // The overlay's pieces, as they show over an app.
+    Item {
+        id: overlayScene
+        anchors.fill: parent
+        visible: scene.overlay
+
+        Ink {
+            theme: looks
+            mark: ({
+                    kind: "highlight",
+                    x: 40,
+                    y: 30,
+                    w: 220,
+                    h: 54
+                })
+        }
+        Ink {
+            theme: looks
+            mark: ({
+                    kind: "circle",
+                    x: 600,
+                    y: 70,
+                    r: 34
+                })
+        }
+        Ink {
+            theme: looks
+            mark: ({
+                    kind: "arrow",
+                    x: 470,
+                    y: 150,
+                    x2: 560,
+                    y2: 95
+                })
+        }
+
+        Drop {
+            theme: looks
+            aid: 0
+            number: 1
+            numbered: true
+            motion: "working"
+            busy: true
+            target: Qt.point(70, 120)
+            label: "Clicking Save"
+            say: "I found the file. Saving it now."
+        }
+        Drop {
+            theme: looks
+            aid: 1
+            number: 2
+            numbered: true
+            motion: "review"
+            busy: true
+            target: Qt.point(420, 230)
+            label: "Waiting for you"
+        }
+        Drop {
+            theme: looks
+            aid: 2
+            number: 3
+            numbered: true
+            motion: "error"
+            busy: false
+            target: Qt.point(640, 300)
+            say: "I could not find that button."
+        }
+
+        ConfirmPill {
+            x: 150
+            y: 370
+            theme: looks
+            summary: "Delete 12 files from Downloads"
+            number: 2
+            numbered: true
+            settingSeconds: 10
+            brainSeconds: 30
+        }
     }
 
     // Visible text runs: where they are, their colour and opacity.

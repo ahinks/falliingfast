@@ -15,6 +15,11 @@ const QML: &[&str] = &[
     "qml/TargetPicker.qml",
     "qml/AssistantCard.qml",
     "qml/CardButton.qml",
+    "qml/Overlay.qml",
+    "qml/Drop.qml",
+    "qml/ConfirmPill.qml",
+    "qml/SayBubble.qml",
+    "qml/Ink.qml",
 ];
 
 /// Fragment shaders in qml/shaders, compiled by `qsb`.
@@ -23,7 +28,8 @@ const SHADERS: &[&str] = &["sheen.frag"];
 fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     let shaders = compile_shaders(&out);
-    CxxQtBuilder::new_qml_module(QmlModule::new("org.freefall.tray").qml_files(QML))
+    let layer_shell = layer_shell_qt();
+    let builder = CxxQtBuilder::new_qml_module(QmlModule::new("org.freefall.tray").qml_files(QML))
         .qrc_resources(["qml/icons/tray.svg", "qml/shadows/liquid.png", "qml/shadows/smoked.png"])
         .qrc(shaders)
         .qt_module("Gui")
@@ -31,8 +37,44 @@ fn main() {
         .qt_module("Quick")
         .file("src/app.rs")
         .file("src/ui.rs")
+        .file("src/overlay.rs")
         .cpp_file("src/app.cpp")
-        .build();
+        .cpp_file("src/overlay.cpp");
+    // SAFETY: only adds an include folder and a define for overlay.cpp.
+    let builder = unsafe {
+        builder.cc_builder(|cc| {
+            if let Some(include) = &layer_shell {
+                cc.include(include).define("FREEFALL_LAYER_SHELL", None);
+            }
+        })
+    };
+    builder.build();
+    if layer_shell.is_some() {
+        println!("cargo::rustc-link-lib=LayerShellQtInterface");
+    }
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        // SetWindowDisplayAffinity
+        println!("cargo::rustc-link-lib=user32");
+    }
+}
+
+/// LayerShellQt's include folder (KDE's layer-shell-qt), on Linux. Without
+/// it the overlay has no layer on Wayland and the app falls back to showing
+/// the drop and pill in the popover (Task 12). `LAYER_SHELL_QT_INCLUDE`
+/// points elsewhere; `LAYER_SHELL_QT_INCLUDE=` (empty) builds without it.
+fn layer_shell_qt() -> Option<PathBuf> {
+    println!("cargo::rerun-if-env-changed=LAYER_SHELL_QT_INCLUDE");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
+        return None;
+    }
+    let folders = match env::var("LAYER_SHELL_QT_INCLUDE") {
+        Ok(folder) if folder.is_empty() => return None,
+        Ok(folder) => vec![PathBuf::from(folder)],
+        Err(_) => vec![PathBuf::from("/usr/include"), PathBuf::from("/usr/local/include")],
+    };
+    folders
+        .into_iter()
+        .find(|folder| folder.join("LayerShellQt/window.h").is_file())
 }
 
 /// Compiles the glass's shaders with `qsb` (Qt Shader Tools) for every

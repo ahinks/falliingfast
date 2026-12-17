@@ -1,0 +1,105 @@
+#include "freefall-tray/src/overlay.h"
+
+#include <QtCore/QMargins>
+#include <QtGui/QGuiApplication>
+#include <QtGui/QWindow>
+
+#ifdef FREEFALL_LAYER_SHELL
+#include <LayerShellQt/window.h>
+#endif
+
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#ifndef WDA_EXCLUDEFROMCAPTURE
+#define WDA_EXCLUDEFROMCAPTURE 0x00000011
+#endif
+#endif
+
+namespace freefall {
+
+#ifndef Q_OS_WIN
+namespace {
+
+bool onWayland()
+{
+  return QGuiApplication::platformName().startsWith(QLatin1String("wayland"));
+}
+
+}
+#endif
+
+bool overlayLayerShell()
+{
+#ifdef FREEFALL_LAYER_SHELL
+  return onWayland();
+#else
+  return false;
+#endif
+}
+
+bool overlayPrepare(QObject* object, int kind)
+{
+  auto* window = qobject_cast<QWindow*>(object);
+  if (!window) {
+    return false;
+  }
+#ifdef Q_OS_WIN
+  Q_UNUSED(kind);
+  // Freefall's own screenshots never show its windows (Windows 10 2004+;
+  // older systems ignore the flag and show them).
+  SetWindowDisplayAffinity(reinterpret_cast<HWND>(window->winId()), WDA_EXCLUDEFROMCAPTURE);
+  return true;
+#else
+  if (kind == 2 || !onWayland()) {
+    // X11: Qt's override-redirect and input flags do it.
+    return true;
+  }
+#ifdef FREEFALL_LAYER_SHELL
+  using Layer = LayerShellQt::Window;
+  auto* layer = Layer::get(window);
+  if (!layer) {
+    return false;
+  }
+  layer->setLayer(Layer::LayerOverlay);
+  layer->setScope(QStringLiteral("freefall-overlay"));
+  layer->setKeyboardInteractivity(Layer::KeyboardInteractivityNone);
+  layer->setActivateOnShow(false);
+  if (kind == 1) {
+    layer->setAnchors(Layer::Anchors(Layer::AnchorTop | Layer::AnchorLeft));
+    layer->setExclusiveZone(0);
+  } else {
+    layer->setAnchors(
+      Layer::Anchors(Layer::AnchorTop | Layer::AnchorBottom | Layer::AnchorLeft | Layer::AnchorRight));
+    // Over panels too.
+    layer->setExclusiveZone(-1);
+  }
+  return true;
+#else
+  return false;
+#endif
+#endif
+}
+
+void overlayPlace(QObject* object, int x, int y)
+{
+#ifdef FREEFALL_LAYER_SHELL
+  auto* window = qobject_cast<QWindow*>(object);
+  if (window && onWayland()) {
+    if (auto* layer = LayerShellQt::Window::get(window)) {
+      layer->setMargins(QMargins(x, y, 0, 0));
+    }
+  }
+#else
+  Q_UNUSED(object);
+  Q_UNUSED(x);
+  Q_UNUSED(y);
+#endif
+}
+
+}

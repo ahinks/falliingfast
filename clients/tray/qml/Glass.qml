@@ -1,5 +1,6 @@
 // One slab of glass: shadow, tint, readability floor, sheen and rim, with its
-// content on top. Blur behind the window is the platform's (Task 12); this is
+// content on top. `compact` is for small glass (the pill, the bubble): its
+// shadow is a few soft rings outside the glass, which fit any size. Blur behind the window is the platform's (Task 12); this is
 // the part every desktop gets.
 //
 // The shadow is a nine-slice picture (scripts/shadows.py) of the slab's
@@ -14,7 +15,10 @@ Item {
     id: glass
 
     property Theme theme: Theme {}
-    readonly property real radius: theme.radius
+    property real radius: theme.radius
+    // Small glass: the nine-slice shadow needs about 300 x 330 px; rings
+    // need nothing.
+    property bool compact: false
     readonly property color tint: theme.tint
     readonly property bool onScreen: visible && Window.visibility !== Window.Hidden
     readonly property bool animated: onScreen && !theme.reduceMotion
@@ -25,6 +29,7 @@ Item {
     onRimKeyChanged: rim.requestPaint()
 
     BorderImage {
+        visible: !glass.compact
         anchors.fill: parent
         anchors.leftMargin: -glass.theme.shadowMargins[0]
         anchors.topMargin: -glass.theme.shadowMargins[1]
@@ -35,6 +40,29 @@ Item {
         border.top: glass.theme.shadowSlices[1]
         border.right: glass.theme.shadowSlices[2]
         border.bottom: glass.theme.shadowSlices[3]
+    }
+
+    // Rings from the glass outwards, fading, moved down as far as each can
+    // go without reaching under the glass. Each is twice as wide as the step
+    // between them, so the ones moved down leave no gaps.
+    Repeater {
+        model: glass.compact ? glass.theme.compactShadowSteps : 0
+
+        Rectangle {
+            required property int index
+            readonly property real step: 1.5
+            readonly property real grow: (index + 1) * step
+            readonly property real down: Math.min(grow - step, glass.theme.compactShadowY)
+            readonly property real fade: Math.exp(-Math.pow((index + 0.5) / glass.theme.compactShadowSteps * 2.2, 2))
+            x: -grow
+            y: -grow + down
+            width: glass.width + 2 * grow
+            height: glass.height + 2 * grow
+            radius: glass.radius + grow
+            color: "transparent"
+            border.width: Math.min(2 * step, grow)
+            border.color: Qt.rgba(glass.theme.compactShadow.r, glass.theme.compactShadow.g, glass.theme.compactShadow.b, glass.theme.compactShadow.a * fade)
+        }
     }
 
     Rectangle {

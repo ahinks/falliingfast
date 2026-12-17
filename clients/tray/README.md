@@ -1,7 +1,8 @@
 # freefall-tray
 
-The Freefall tray app for KDE Plasma and Windows: a tray icon and a glass
-popover in QML (Qt 6), with the Rust side bridged through
+The Freefall tray app for KDE Plasma and Windows: a tray icon, a glass
+popover and a companion overlay (drops, confirm pill, bubbles, ink) in QML
+(Qt 6), with the Rust side bridged through
 [cxx-qt](https://github.com/KDAB/cxx-qt). It is its own Cargo workspace,
 left out of `clients/Cargo.toml`, so the other client builds never need Qt.
 
@@ -10,7 +11,8 @@ left out of `clients/Cargo.toml`, so the other client builds never need Qt.
 Needs Qt 6.8 or newer with Qt Quick, Qt Quick Controls, Qt Widgets, Qt Svg,
 Qt TextToSpeech and Qt Multimedia, plus a C++17 compiler; the build runs Qt
 Shader Tools' `qsb` for the glass's sheen. On Linux also
-LayerShellQt and KF6 WindowSystem, and `lld` (cxx-qt-build links with lld,
+LayerShellQt (the overlay's layer on Wayland; found in `/usr/include`, or
+set `LAYER_SHELL_QT_INCLUDE`, empty to build without it) and KF6 WindowSystem, and `lld` (cxx-qt-build links with lld,
 gold or mold and warns that GNU ld.bfd will likely fail). cxx-qt finds Qt through `qmake6` or `qmake` on
 `PATH`, or the `QMAKE` environment variable.
 
@@ -34,13 +36,14 @@ with the brain installed; `make test-tray` passes `.venv/bin/python` when
 `make venv` made one. Without it those tests are skipped and say so.
 
 `freefall-tray --self-test` loads the UI offscreen, prints `ok` and exits 0.
-`freefall-tray --version` prints the version. `freefall-tray --render popover
-<light|dark> <background.png> <out.png>` renders the popover offscreen in one
-look over a background (used by the contrast check below).
+`freefall-tray --version` prints the version. `freefall-tray --render
+<popover|overlay> <light|dark> <background.png> <out.png>` renders the
+popover, or the overlay's drops, pill, bubbles and ink, offscreen in one look
+over a background (used by the contrast check below).
 
 The QML tests (`qml/tests/tst_*.qml`) run with Qt's `qmltestrunner`. The
 contrast check (`tests/looks.rs`, `scripts/contrast.py`, Python standard
-library only) renders the popover in both looks over
+library only) renders the popover and the overlay in both looks over
 `tests/backgrounds/busy.png` (pure white, pure black, saturated tiles,
 stripes) and `plain.png`, and fails if any text run is under 4.5:1 against
 any pixel behind it. `scripts/contrast.py --bin <freefall-tray> --keep DIR`
@@ -72,6 +75,10 @@ Ubuntu 24.04 ships Qt 6.4. CI builds on Arch Linux and Windows
   binds to (`AssistantsModel`). It starts its assistants through
   `ui::install`, which the platform wiring calls; until then the popover
   shows "Brain disconnected".
+- `src/overlay.rs`, `src/overlay.cpp`: where the drop, pill and ink go
+  (frame pixels to global points to a screen, `to_screen`) and the overlay's
+  windows per platform (`OverlayHost`: a LayerShellQt `overlay` layer on
+  Wayland, override-redirect on X11, `WDA_EXCLUDEFROMCAPTURE` on Windows).
 - `src/platform_flags.rs`: Drive stays locked per platform until its
   real-desktop checks pass.
 - `qml/`: the UI, compiled into the binary as the `org.freefall.tray` module.
@@ -79,6 +86,9 @@ Ubuntu 24.04 ships Qt 6.4. CI builds on Arch Linux and Windows
   `Glass.qml` is the slab (shadow, tint, sheen in `shaders/sheen.frag`,
   rim); `Popover.qml`, `ModeSwitch.qml`, `TargetPicker.qml`,
   `AssistantCard.qml` and `CardButton.qml` build the popover from it.
-  `Render.qml` is the `--render` scene.
+  `Overlay.qml` is the companion overlay: a click-through window per screen
+  with `Drop.qml` (flight, motion states, number), `SayBubble.qml` and
+  `Ink.qml`, and a window per `ConfirmPill.qml`, the only part that takes
+  input. `Render.qml` is the `--render` scene.
 
 Ported code from Airglide keeps its MIT notice in `THIRD_PARTY_NOTICES.md`.

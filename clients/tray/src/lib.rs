@@ -11,6 +11,10 @@ pub mod capture;
 pub mod coordinator;
 pub mod cue;
 pub mod lease;
+// cxx-qt's wrappers of the bridge's unsafe functions drop their `# Safety`
+// docs (the declarations have them), and the bridge takes no attributes.
+#[allow(clippy::missing_safety_doc)]
+pub mod overlay;
 pub mod platform_flags;
 pub mod secrets;
 pub mod settings;

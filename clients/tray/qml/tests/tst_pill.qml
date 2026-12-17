@@ -1,0 +1,115 @@
+// The confirm pill: its countdown is the shorter of Settings and the brain's
+// limit, hovering pauses it, and running out answers No.
+pragma ComponentBehavior: Bound
+import QtQuick
+import QtTest
+import ".."
+
+Item {
+    id: root
+    width: 600
+    height: 200
+
+    Theme {
+        id: looks
+    }
+
+    Component {
+        id: pillComponent
+        ConfirmPill {
+            theme: looks
+            x: 20
+            y: 40
+            summary: "Delete 12 files"
+            number: 1
+        }
+    }
+
+    TestCase {
+        name: "ConfirmPill"
+        when: windowShown
+
+        function pill(setting, brain) {
+            return createTemporaryObject(pillComponent, root, {
+                settingSeconds: setting,
+                brainSeconds: brain
+            });
+        }
+
+        function test_countdown_is_min_of_setting_and_countdown_s() {
+            compare(pill(10, 4).seconds, 4);
+            compare(pill(3, 7).seconds, 3);
+            compare(pill(10, 10).seconds, 10);
+            // A broken setting (Settings clamps it too) is the default, still capped.
+            compare(pill(NaN, 30).seconds, 10);
+            compare(pill(-2, 6).seconds, 6);
+            // The brain's limit wins even when it is 0: answered No at once.
+            compare(pill(10, 0).seconds, 0);
+            const p = pill(10, 4);
+            compare(p.remaining, 4, "a new pill starts full");
+            verify(findChild(p, "summary").text === "Delete 12 files");
+        }
+
+        function test_hover_pauses_the_countdown() {
+            const p = pill(10, 2);
+            const answered = createTemporaryObject(spyComponent, root, {
+                target: p
+            });
+            tryVerify(() => p.remaining < 1.95, 1000, "counting down");
+            mouseMove(p, p.width / 2, p.height / 2);
+            tryVerify(() => p.hovered, 1000, "hovered");
+            const held = p.remaining;
+            wait(400);
+            compare(p.remaining, held, "paused while hovered");
+            mouseMove(root, 5, 5);
+            tryVerify(() => !p.hovered, 1000, "left");
+            tryVerify(() => p.remaining < held, 1000, "counting again");
+            compare(answered.count, 0);
+        }
+
+        function test_expiry_answers_no() {
+            const p = pill(10, 0.3);
+            const answered = createTemporaryObject(spyComponent, root, {
+                target: p
+            });
+            tryCompare(answered, "count", 1, 2000);
+            compare(answered.signalArguments[0][0], false);
+            compare(p.remaining, 0);
+            wait(200);
+            compare(answered.count, 1, "answered once");
+        }
+
+        function test_approve_and_cancel_answer_once() {
+            const p = pill(10, 8);
+            const answered = createTemporaryObject(spyComponent, root, {
+                target: p
+            });
+            mouseClick(findChild(p, "approve"));
+            compare(answered.count, 1);
+            compare(answered.signalArguments[0][0], true);
+            mouseClick(findChild(p, "cancel"));
+            compare(answered.count, 1, "a pill is answered once");
+            const q = pill(10, 8);
+            const cancelled = createTemporaryObject(spyComponent, root, {
+                target: q
+            });
+            mouseClick(findChild(q, "cancel"));
+            compare(cancelled.signalArguments[0][0], false);
+        }
+
+        function test_screen_readers_hear_the_question() {
+            const p = pill(10, 8);
+            compare(p.Accessible.role, Accessible.AlertMessage);
+            verify(p.Accessible.name.indexOf("Delete 12 files") >= 0);
+            compare(findChild(p, "approve").Accessible.name, "Approve");
+            compare(findChild(p, "cancel").Accessible.name, "Cancel");
+        }
+    }
+
+    Component {
+        id: spyComponent
+        SignalSpy {
+            signalName: "answered"
+        }
+    }
+}

@@ -343,7 +343,25 @@ pub fn brain_log_path() -> Option<PathBuf> {
     }
 }
 
+/// The confirm pill's countdown when the setting is unusable.
+pub const CONFIRM_COUNTDOWN_DEFAULT_S: f64 = 10.0;
+/// The longest the pill waits, whatever the file says.
+pub const CONFIRM_COUNTDOWN_MAX_S: f64 = 120.0;
+
 impl Settings {
+    /// The confirm countdown in seconds: a missing, negative or zero value
+    /// (or NaN, from a hand-edited file) is the default, and it never waits
+    /// longer than two minutes. The pill also caps it at the brain's
+    /// `countdown_s`.
+    pub fn confirm_countdown(&self) -> f64 {
+        let s = self.confirm_countdown_s;
+        if s.is_finite() && s > 0.0 {
+            s.min(CONFIRM_COUNTDOWN_MAX_S)
+        } else {
+            CONFIRM_COUNTDOWN_DEFAULT_S
+        }
+    }
+
     /// A missing file is the defaults; a broken one is an error to show.
     pub fn load(path: &Path) -> Result<Self, String> {
         match std::fs::read_to_string(path) {
@@ -425,6 +443,23 @@ mod tests {
     use super::*;
 
     const KEY: &str = "sk-or-v1-0123456789abcdef";
+
+    #[test]
+    fn the_confirm_countdown_is_clamped() {
+        let with = |s: f64| {
+            Settings {
+                confirm_countdown_s: s,
+                ..Settings::default()
+            }
+            .confirm_countdown()
+        };
+        assert_eq!(with(6.5), 6.5);
+        assert_eq!(with(f64::NAN), CONFIRM_COUNTDOWN_DEFAULT_S);
+        assert_eq!(with(-3.0), CONFIRM_COUNTDOWN_DEFAULT_S);
+        assert_eq!(with(0.0), CONFIRM_COUNTDOWN_DEFAULT_S);
+        assert_eq!(with(f64::INFINITY), CONFIRM_COUNTDOWN_DEFAULT_S);
+        assert_eq!(with(900.0), CONFIRM_COUNTDOWN_MAX_S);
+    }
 
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("freefall-settings-{name}-{}", std::process::id()));

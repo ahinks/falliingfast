@@ -1,7 +1,8 @@
 //! The popover's controller (`ui::Assistants`) with real assistant threads
 //! against a small scripted brain on the wire: routing to cards, refusals,
-//! "Brain disconnected", modes, the input lease, automatic close and the
-//! shared capture letting go of its last frame. No Qt here: the QObject in
+//! "Brain disconnected", modes, the input lease, automatic close, the
+//! shared capture letting go of its last frame, and what the overlay shows
+//! (drops, ink, the confirm pill). No Qt here: the QObject in
 //! `ui.rs` only forwards to this controller.
 
 use std::net::{TcpListener, TcpStream};
@@ -19,7 +20,8 @@ use freefall_tray::assistant::{AssistantHandle, leased_backends};
 use freefall_tray::capture::SharedCapture;
 use freefall_tray::coordinator::{ALL_BUSY, AUTO_CLOSE_S, AssistantId, QUEUE_FULL};
 use freefall_tray::lease::{Lease, shared_input};
-use freefall_tray::ui::{Assistants, BRAIN_DISCONNECTED, Card, NO_APP_CHOSEN, SessionSpec, Spawn, Target};
+use freefall_tray::overlay::{QtScreen, screens};
+use freefall_tray::ui::{Assistants, BRAIN_DISCONNECTED, Card, NO_APP_CHOSEN, OverlayView, SessionSpec, Spawn, Target};
 use serde_json::{Value, json};
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -31,7 +33,9 @@ const APP: TargetBinding = TargetBinding {
 // ------------------------------------------------------------------ a brain on the wire
 
 /// Opens sessions and runs requests by their first word: `hold` starts a
-/// task that runs until stopped, `finish` starts one that is done at once.
+/// task that runs until stopped, `finish` starts one that is done at once,
+/// `draw` circles (100, 100) and clicks (50, 60) on the last frame and is
+/// done at the next frame, `confirm` asks before "Delete 12 files" (7 s).
 /// Records each session's messages.
 struct Brain {
     url: String,
@@ -67,6 +71,18 @@ impl Brain {
             .map(|create| create["data"]["mode"].as_str().unwrap_or("").to_string())
     }
 
+    /// Every message of `kind` the brain got.
+    fn got(&self, kind: &str) -> Vec<Value> {
+        self.log
+            .lock()
+            .expect("log")
+            .iter()
+            .flatten()
+            .filter(|e| e["type"] == kind)
+            .cloned()
+            .collect()
+    }
+
     fn requests(&self) -> Vec<String> {
         self.log
             .lock()
@@ -89,6 +105,8 @@ fn serve(stream: TcpStream, log: Arc<Mutex<Vec<Vec<Value>>>>) {
         sessions.len()
     };
     let mut task = 0;
+    // The last frame's number, and the task that ends at the next frame.
+    let (mut frame, mut ends_at_next_frame) = (0, false);
     let send = |ws: &mut tungstenite::WebSocket<TcpStream>, kind: &str, data: Value| {
         let env = json!({"type": kind, "id": "e", "session": format!("s_{n}"), "ts": 1.0, "data": data});
         ws.send(tungstenite::Message::text(env.to_string()))
@@ -117,10 +135,33 @@ fn serve(stream: TcpStream, log: Arc<Mutex<Vec<Vec<Value>>>>) {
                 send(&mut ws, "task.updated", active).and_then(|()| {
                     if title.starts_with("finish") {
                         send(&mut ws, "task.updated", done)
+                    } else if title.starts_with("draw") {
+                        ends_at_next_frame = true;
+                        let cmds = json!({"cmds": [
+                            {"cmd_id": "c1", "line": "circle 100 100 20", "frame_seq": frame, "mode": "dry-run"},
+                            {"cmd_id": "c2", "line": "click 50 60", "frame_seq": frame, "mode": "dry-run",
+                             "target": {"x": 50, "y": 60, "display": 1}},
+                        ]});
+                        send(&mut ws, "computer.commands", cmds)
+                    } else if title.starts_with("confirm") {
+                        let ask = json!({"confirm_id": "k1", "summary": "Delete 12 files", "countdown_s": 7.0});
+                        send(&mut ws, "confirm.request", ask)
                     } else {
                         Ok(())
                     }
                 })
+            }
+            Some("media.frame.meta") => {
+                frame = event["data"]["seq"].as_u64().unwrap_or(0);
+                if std::mem::take(&mut ends_at_next_frame) {
+                    send(
+                        &mut ws,
+                        "task.updated",
+                        json!({"task_id": task, "state": "done", "title": ""}),
+                    )
+                } else {
+                    Ok(())
+                }
             }
             Some("computer.input.nack") => {
                 let stopped = json!({"task_id": task, "state": "stopped", "title": ""});
@@ -225,6 +266,21 @@ impl Harness {
                 return;
             }
             assert!(Instant::now() < deadline, "{what}: {cards:#?}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Apply events until `ok` holds for the overlay.
+    fn overlay_until(&mut self, what: &str, mut ok: impl FnMut(&OverlayView) -> bool) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let now = self.now();
+            self.ui.drain(now);
+            let view = self.ui.overlay();
+            if ok(&view) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what}: {view:#?}");
             thread::sleep(Duration::from_millis(10));
         }
     }
@@ -467,4 +523,104 @@ fn extra_assistants_close_after_their_countdown_and_the_x_closes_at_once() {
     h.ui.close(AssistantId(2));
     h.ui.close(AssistantId(0));
     assert_eq!(ids(&h.ui.cards()), [0]);
+}
+
+// ------------------------------------------------------------------ the overlay
+
+/// One screen the size of the fixture frame, 1:1.
+fn one_screen() -> Vec<freefall_client_core::protocol::DisplayInfo> {
+    let [w, h] = FIXTURE_SIZE;
+    screens(
+        &[QtScreen {
+            x: 0.0,
+            y: 0.0,
+            w: w as f64,
+            h: h as f64,
+            ratio: 1.0,
+        }],
+        "xcb",
+    )
+}
+
+#[test]
+fn ink_and_the_drop_follow_the_task_and_ink_clears_when_it_ends() {
+    let brain = Brain::start();
+    let mut h = Harness::new(&brain.url, Mode::DryRun);
+    h.ui.set_screens(one_screen());
+    assert!(h.ui.overlay().drops.iter().all(|d| !d.busy), "nothing runs yet");
+    h.submit("draw a circle");
+    h.overlay_until("the circle and the drop", |o| {
+        o.ink.len() == 1 && o.drops.first().is_some_and(|d| d.x.is_some())
+    });
+    let view = h.ui.overlay();
+    let ink = &view.ink[0];
+    assert_eq!(
+        (ink.kind, ink.screen, ink.x, ink.y, ink.r),
+        ("circle", 0, 100.5, 100.5, 20.0)
+    );
+    let drop = &view.drops[0];
+    assert_eq!((drop.screen, drop.x, drop.y), (Some(0), Some(50.5), Some(60.5)));
+    assert_eq!((drop.state, drop.busy, drop.numbered), ("working", true, false));
+    assert!(view.acting, "the popover closes while an assistant acts");
+
+    h.until("done", |c| c[0].status == "Done");
+    let view = h.ui.overlay();
+    assert!(view.ink.is_empty(), "ink clears when the task ends: {view:#?}");
+    assert!(!view.drops[0].busy && !view.acting);
+    assert_eq!(view.drops[0].state, "done");
+}
+
+#[test]
+fn each_assistant_has_its_own_numbered_drop() {
+    let brain = Brain::start();
+    let mut h = Harness::new(&brain.url, Mode::DryRun);
+    h.ui.set_screens(one_screen());
+    h.submit("hold one");
+    h.submit("meanwhile hold two");
+    h.until("two running", |c| {
+        c.len() == 2 && c.iter().all(|c| c.status == "Working")
+    });
+    let view = h.ui.overlay();
+    let numbers: Vec<(u8, bool)> = view.drops.iter().map(|d| (d.number, d.numbered)).collect();
+    assert_eq!(numbers, [(1, true), (2, true)]);
+}
+
+#[test]
+fn a_pill_waits_for_its_own_answer_and_a_no_reaches_the_brain() {
+    let brain = Brain::start();
+    let mut h = Harness::new(&brain.url, Mode::DryRun);
+    h.ui.set_screens(one_screen());
+    h.submit("confirm the delete");
+    h.overlay_until("a pill", |o| o.pills.len() == 1);
+    let pill = h.ui.overlay().pills[0].clone();
+    assert_eq!(
+        (
+            pill.aid,
+            pill.number,
+            pill.confirm_id.as_str(),
+            pill.summary.as_str(),
+            pill.countdown_s
+        ),
+        (0, 1, "k1", "Delete 12 files", 7.0)
+    );
+    assert_eq!(h.ui.cards()[0].status, "Waiting for you");
+    assert_eq!(h.ui.overlay().drops[0].state, "review");
+
+    // An answer for another pill (one that was replaced) changes nothing.
+    h.ui.answer(AssistantId(0), "k0", false);
+    assert_eq!(h.ui.overlay().pills.len(), 1);
+
+    // The countdown ran out: expiry answers No.
+    h.ui.answer(AssistantId(0), "k1", false);
+    assert!(h.ui.overlay().pills.is_empty(), "the pill goes at once");
+    let deadline = Instant::now() + WAIT;
+    while brain.got("confirm.reply").is_empty() {
+        assert!(Instant::now() < deadline, "no confirm.reply");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let reply = &brain.got("confirm.reply")[0]["data"];
+    assert_eq!(
+        (reply["confirm_id"].as_str(), reply["approved"].as_bool()),
+        (Some("k1"), Some(false))
+    );
 }

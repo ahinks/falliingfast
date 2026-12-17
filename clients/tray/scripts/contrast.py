@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Text over the glass must pass WCAG AA (4.5:1) in both looks.
 
-Renders the popover offscreen with the app itself (`freefall-tray --render
-popover <light|dark> <background.png> <out.png> [peak]`) over each background
-in `tests/backgrounds/`, and checks every text run against what is behind it.
+Renders the popover and the overlay's pieces (drops with labels and say
+bubbles, the confirm pill) offscreen with the app itself (`freefall-tray
+--render <popover|overlay> <light|dark> <background.png> <out.png> [peak]`)
+over each background in `tests/backgrounds/`, and checks every text run
+against what is behind it.
 Each look is rendered twice: still, and with the sheen at its brightest
 under every pixel (`peak`), since a moving band can pass under any text.
 
@@ -25,7 +27,8 @@ Standard library only. Exit status 1 when a run fails or nothing rendered.
 
     contrast.py --bin target/debug/freefall-tray [--keep DIR] [--blur]
 
-`--keep DIR` saves the renders there (`<look>-<background>.png`), drawn at 2x.
+`--keep DIR` saves the renders there (`<look>-<background>.png` for the
+popover, `overlay-<look>-<background>.png` for the overlay), drawn at 2x.
 """
 
 import argparse
@@ -40,6 +43,7 @@ import zlib
 from pathlib import Path
 
 AA = 4.5
+COMPONENTS = ("popover", "overlay")
 LOOKS = ("light", "dark")
 BACKGROUNDS = ("busy", "plain")
 SHEEN = ("still", "peak")
@@ -136,11 +140,11 @@ def worst(run, rows, scale):
     return low
 
 
-def render(binary, look, background, out, scale, sheen, blur):
+def render(binary, component, look, background, out, scale, sheen, blur):
     env = dict(os.environ, QT_QPA_PLATFORM="offscreen", QT_SCALE_FACTOR=scale)
     options = (["peak"] if sheen == "peak" else []) + (["blur"] if blur else [])
     done = subprocess.run(
-        [binary, "--render", "popover", look, str(background), str(out), *options],
+        [binary, "--render", component, look, str(background), str(out), *options],
         env=env,
         capture_output=True,
         text=True,
@@ -149,18 +153,20 @@ def render(binary, look, background, out, scale, sheen, blur):
     lines = (done.stdout + done.stderr).splitlines()
     runs = [json.loads(line.split("RUNS ", 1)[1]) for line in lines if "RUNS " in line]
     if done.returncode != 0 or not runs:
-        raise RuntimeError(f"render {look} {background.name} failed ({done.returncode}):\n" + "\n".join(lines))
+        raise RuntimeError(f"render {component} {look} {background.name} failed ({done.returncode}):\n" + "\n".join(lines))
     return runs[-1]
 
 
 def check(binary, backgrounds, keep, blur=False):
     failures = 0
     with tempfile.TemporaryDirectory() as tmp:
-        for look, name, sheen in ((lk, bg, sh) for lk in LOOKS for bg in BACKGROUNDS for sh in SHEEN):
-            stem = f"{look}-{name}" + ("-sheen" if sheen == "peak" else "") + ("-blur" if blur else "")
+        renders = ((c, lk, bg, sh) for c in COMPONENTS for lk in LOOKS for bg in BACKGROUNDS for sh in SHEEN)
+        for component, look, name, sheen in renders:
+            prefix = "" if component == "popover" else f"{component}-"
+            stem = f"{prefix}{look}-{name}" + ("-sheen" if sheen == "peak" else "") + ("-blur" if blur else "")
             out = Path(tmp) / f"{stem}.png"
             background = backgrounds / (f"{name}-blurred.png" if blur else f"{name}.png")
-            scene = render(binary, look, background, out, KEEP_SCALE if keep else "1", sheen, blur)
+            scene = render(binary, component, look, background, out, KEEP_SCALE if keep else "1", sheen, blur)
             width, _, plain = read_png(out.with_suffix(".notext.png"))
             _, _, shown = read_png(out)
             scale = width / scene["width"]
@@ -168,7 +174,7 @@ def check(binary, backgrounds, keep, blur=False):
             drawn = sum(1 for run in runs if painted(run, plain, shown, scale))
             lows = [(run, low) for run in runs if (low := worst(run, plain, scale)) is not None]
             lowest = min((low for _, low in lows), default=0)
-            print(f"{look:5} over {name:5}, sheen {sheen:5}: {len(runs)} text runs, {drawn} painted,"
+            print(f"{component:7} {look:5} over {name:5}, sheen {sheen:5}: {len(runs)} text runs, {drawn} painted,"
                   f" lowest {lowest:.2f}:1")
             if len(runs) < MIN_RUNS or drawn < len(runs):
                 print(f"  FAIL: expected at least {MIN_RUNS} runs, all painted")

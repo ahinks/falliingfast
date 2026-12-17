@@ -1,8 +1,9 @@
 //! Freefall tray app: a tray icon and a glass popover (QML), Rust underneath.
 //!
 //! `--self-test` loads the UI offscreen, prints `ok` and exits; `--version`
-//! prints the version; `--render popover <light|dark> <background.png>
-//! <out.png> [peak] [blur]` renders the popover offscreen in one look, with
+//! prints the version; `--render <popover|overlay> <light|dark>
+//! <background.png> <out.png> [peak] [blur]` renders the popover, or the
+//! overlay's drops, pill, bubbles and ink, offscreen in one look, with
 //! the sheen at its peak everywhere and the floor for a blurred desktop when
 //! asked (for `scripts/contrast.py`). Anything else runs the app until Quit.
 
@@ -21,6 +22,7 @@ const RENDER_QML: &str = "qrc:/qt/qml/org/freefall/tray/qml/Render.qml";
 
 /// What `--render` draws.
 struct Render {
+    component: &'static str,
     look: &'static str,
     background: String,
     out: String,
@@ -66,6 +68,7 @@ fn main() -> ExitCode {
             let mut properties = QMap::<QMapPair_QString_QVariant>::default();
             let background = QUrl::from_local_file(&QString::from(render.background.as_str()));
             for (name, value) in [
+                ("component", QString::from(render.component)),
                 ("look", QString::from(render.look)),
                 ("background", background.to_qstring()),
                 ("out", QString::from(render.out.as_str())),
@@ -103,7 +106,7 @@ fn main() -> ExitCode {
 }
 
 fn render_args(args: &[String]) -> Result<Render, String> {
-    const USAGE: &str = "usage: --render popover <light|dark> <background.png> <out.png> [peak] [blur]";
+    const USAGE: &str = "usage: --render <popover|overlay> <light|dark> <background.png> <out.png> [peak] [blur]";
     let [component, look, background, out, options @ ..] = args else {
         return Err(USAGE.into());
     };
@@ -112,9 +115,11 @@ fn render_args(args: &[String]) -> Result<Render, String> {
     }
     let sheen_peak = options.iter().any(|o| o == "peak");
     let blur_behind = options.iter().any(|o| o == "blur");
-    if component != "popover" {
-        return Err(USAGE.into());
-    }
+    let component = match component.as_str() {
+        "popover" => "popover",
+        "overlay" => "overlay",
+        _ => return Err(USAGE.into()),
+    };
     let look = match look.as_str() {
         "light" => "LiquidGlass",
         "dark" => "SmokedGlass",
@@ -126,6 +131,7 @@ fn render_args(args: &[String]) -> Result<Render, String> {
             .map_err(|e| format!("{p}: {e}"))
     };
     Ok(Render {
+        component,
         look,
         background: absolute(background)?,
         out: absolute(out)?,

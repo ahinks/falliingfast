@@ -25,7 +25,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::{Accessibility, Backends};
-use freefall_client_core::lines::{self, Ink, Line};
+use freefall_client_core::lines::{self, Line};
 use freefall_client_core::privacy::ProcessProbe;
 use freefall_client_core::protocol::{BrainEvent, ConfirmRequest, Target, TaskUpdated};
 use freefall_client_core::safety::{UserEvent, UserEventKind};
@@ -35,6 +35,7 @@ use freefall_client_core::{Client, ClientConfig};
 use crate::capture::{SharedCapture, next_tick};
 use crate::coordinator::{AssistantId, AssistantState, Coordinator};
 use crate::lease::{Lease, LeasedInput, SharedInput};
+use crate::overlay::{self, Mark};
 
 /// The first wait before reconnecting to a lost brain; it doubles up to
 /// `RECONNECT_MAX`.
@@ -61,8 +62,10 @@ pub enum AssistantEvent {
     Answered {
         approved: bool,
     },
-    Ink(Ink, Option<Target>),
-    /// Where a command acts, for the drop.
+    /// An ink line to draw (or Clear), in global points.
+    Ink(Mark),
+    /// Where a command acts, for the drop: in global points (mapped through
+    /// the frame the brain looked at), with the brain's display.
     Point(Target),
     Task(TaskUpdated),
     /// The task this assistant was asked to do is over. Its keys and buttons
@@ -528,11 +531,15 @@ impl Worker {
         let watched = transport.socket().try_clone().map_err(|e| e.to_string())?;
         let mut client = Client::new(self.cfg.clone(), transport, (self.make)());
         let (events, notify, ink_generation) = (self.events.clone(), self.notify.clone(), generation.clone());
-        client.set_overlay(Box::new(move |ink, target| {
+        client.set_overlay(Box::new(move |ink, _target, mapping| {
+            // Without its frame's mapping a line has no place on screen.
+            let Some(mark) = mapping.and_then(|m| overlay::place_ink(*ink, &m)) else {
+                return false;
+            };
             let sent = events
                 .send(Event {
                     generation: ink_generation.get(),
-                    event: AssistantEvent::Ink(*ink, target),
+                    event: AssistantEvent::Ink(mark),
                 })
                 .is_ok();
             if sent {
@@ -702,13 +709,15 @@ impl Worker {
             BrainEvent::ConfirmRequest(r) => emit(AssistantEvent::Confirm(r)),
             BrainEvent::Commands(c) => {
                 // Ink went to the overlay as it ran; the drop follows the rest.
-                for target in c
+                for cmd in c
                     .cmds
                     .iter()
                     .filter(|cmd| !matches!(lines::parse(&cmd.line), Ok(Line::Ink(_))))
-                    .filter_map(|cmd| cmd.target)
                 {
-                    emit(AssistantEvent::Point(target));
+                    let mapping = cmd.frame_seq.or(cmd.seq).and_then(|seq| s.client.mapping(seq));
+                    if let Some(target) = cmd.target.zip(mapping).and_then(|(t, m)| overlay::to_global(t, &m)) {
+                        emit(AssistantEvent::Point(target));
+                    }
                 }
             }
             BrainEvent::Error(e) => {

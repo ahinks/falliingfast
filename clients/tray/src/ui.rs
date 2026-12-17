@@ -5,8 +5,11 @@
 //! lease, opens and reopens assistant sessions, applies their events and
 //! turns all of it into cards. It touches no Qt, so it is tested without one.
 //!
+//! It also says what the companion overlay shows ([`OverlayView`]): each
+//! assistant's drop, its confirm pill and its ink, placed on Qt's screens.
+//!
 //! [`qobject::AssistantsModel`] is the QObject QML binds to. It forwards to
-//! an `Assistants` and publishes the cards as JSON. Assistant threads wake it
+//! an `Assistants` and publishes the cards and the overlay as JSON. Assistant threads wake it
 //! through `qt_thread().queue`; it never polls, and runs a timer only while an
 //! extra assistant counts down to its automatic close.
 
@@ -19,13 +22,14 @@ use std::time::Instant;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
 use freefall_client_core::privacy::TargetBinding;
-use freefall_client_core::protocol::Mode;
+use freefall_client_core::protocol::{ConfirmRequest, DisplayInfo, Mode, Target as Spot};
 use serde::Serialize;
 
 use crate::assistant::{AssistantEvent, AssistantHandle, Notify, Outcome, on_event};
 use crate::capture::SharedCapture;
 use crate::coordinator::{AssistantId, AssistantState, Coordinator, ModeChange, Route};
 use crate::lease::{Lease, LeaseDecision};
+use crate::overlay::{self, Mark, QtScreen};
 use crate::platform_flags;
 use crate::settings::{self, Look, Settings};
 
@@ -77,7 +81,73 @@ pub struct Card {
     pub closable: bool,
 }
 
-/// One open assistant: its session and what its card shows.
+/// What the overlay shows: a drop per assistant that has something to show,
+/// a pill per question waiting for an answer, and the ink. Screens are
+/// indexes into Qt's screen list; places are in that screen's logical pixels.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct OverlayView {
+    pub drops: Vec<DropView>,
+    pub pills: Vec<PillView>,
+    pub ink: Vec<InkView>,
+    /// Some assistant is running a task (the popover closes then).
+    pub acting: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct DropView {
+    pub aid: u8,
+    pub number: u8,
+    /// More than one assistant is open: drops show their number.
+    pub numbered: bool,
+    /// None while its last target is on no screen.
+    pub screen: Option<usize>,
+    /// Where it points; None before its first target (it rests near the
+    /// tray then).
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+    /// How it moves: working, review (waiting for approval), waiting (for
+    /// the input), retrying (the brain is away mid-task), error, done, idle.
+    pub state: &'static str,
+    pub busy: bool,
+    pub label: String,
+    pub say: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PillView {
+    pub aid: u8,
+    pub number: u8,
+    pub numbered: bool,
+    pub confirm_id: String,
+    pub summary: String,
+    /// The brain's limit; the pill waits the shorter of this and Settings.
+    pub countdown_s: f64,
+    /// Its drop's screen and place, else the first screen and no place.
+    pub screen: usize,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+}
+
+/// One ink line on a screen: a circle (x, y, r), an arrow (x, y to x2, y2)
+/// or a highlight (x, y, w, h). Unused fields are 0.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct InkView {
+    pub aid: u8,
+    pub kind: &'static str,
+    pub screen: usize,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub x2: f64,
+    pub y2: f64,
+    pub r: f64,
+}
+
+/// Ink lines kept per assistant; the oldest go first.
+const MAX_MARKS: usize = 64;
+
+/// One open assistant: its session and what its card and drop show.
 struct Slot {
     handle: AssistantHandle,
     capture: Arc<SharedCapture>,
@@ -88,21 +158,65 @@ struct Slot {
     detail: String,
     /// A request waiting for the input lease.
     waiting: Option<String>,
+    /// Where its last command acted, in global points.
+    point: Option<Spot>,
+    marks: Vec<Mark>,
+    label: String,
+    say: String,
+    /// The question its pill asks.
+    confirm: Option<ConfirmRequest>,
+    /// The brain went away while it had a task: it reconnects by itself.
+    retrying: bool,
 }
 
 impl Slot {
-    /// What the card shows from an event.
-    fn show(&mut self, event: &AssistantEvent) {
+    /// What the card and the drop show from an event. `was_busy`: the
+    /// assistant had a task when it came.
+    fn show(&mut self, event: &AssistantEvent, was_busy: bool) {
         match event {
-            AssistantEvent::Connected => self.connected = Some(true),
-            AssistantEvent::Disconnected => self.connected = Some(false),
-            AssistantEvent::Label(text) | AssistantEvent::Say(text) | AssistantEvent::Error(text) => {
-                self.detail = text.clone()
+            AssistantEvent::Connected => {
+                self.connected = Some(true);
+                self.retrying = false;
             }
-            AssistantEvent::Confirm(request) => self.detail = request.summary.clone(),
+            AssistantEvent::Disconnected => {
+                self.connected = Some(false);
+                self.retrying |= was_busy;
+                self.end_task();
+            }
+            AssistantEvent::Label(text) => {
+                self.detail = text.clone();
+                self.label = text.clone();
+            }
+            AssistantEvent::Say(text) => {
+                self.detail = text.clone();
+                self.say = text.clone();
+            }
+            AssistantEvent::Error(text) => self.detail = text.clone(),
+            AssistantEvent::Confirm(request) => {
+                self.detail = request.summary.clone();
+                // The session answers an older one No itself.
+                self.confirm = Some(request.clone());
+            }
+            AssistantEvent::Answered { .. } => self.confirm = None,
             AssistantEvent::Task(task) if !task.title.is_empty() => self.title = task.title.clone(),
+            AssistantEvent::Point(spot) => self.point = Some(*spot),
+            AssistantEvent::Ink(Mark::Clear) => self.marks.clear(),
+            AssistantEvent::Ink(mark) => {
+                if self.marks.len() == MAX_MARKS {
+                    self.marks.remove(0);
+                }
+                self.marks.push(*mark);
+            }
+            AssistantEvent::Finished { .. } => self.end_task(),
             _ => {}
         }
+    }
+
+    /// Drawings clear when a task ends, and its question goes with it.
+    fn end_task(&mut self) {
+        self.marks.clear();
+        self.confirm = None;
+        self.label.clear();
     }
 }
 
@@ -117,6 +231,8 @@ pub struct Assistants {
     target: Option<Target>,
     /// A refusal's copy, or why an assistant could not open.
     refusal: Option<String>,
+    /// Qt's screens, for the overlay (see `overlay::to_screen`).
+    screens: Vec<DisplayInfo>,
 }
 
 impl Assistants {
@@ -131,6 +247,7 @@ impl Assistants {
             private: false,
             target: None,
             refusal: None,
+            screens: Vec::new(),
         };
         let first = ui.coordinator.selected();
         let spec = ui.spec_for(first);
@@ -206,13 +323,32 @@ impl Assistants {
         self.target.as_ref()
     }
 
-    /// Stop on a card: its task is cancelled and its queue cleared.
+    /// Stop on a card: its task is cancelled and its queue cleared (its
+    /// session answers a waiting pill No).
     pub fn stop(&mut self, id: AssistantId, now: f64) {
         if let Some(slot) = self.slots.get_mut(&id) {
             slot.waiting = None;
+            slot.end_task();
             slot.handle.stop(&mut self.coordinator, &self.lease, now);
         }
         self.settle();
+    }
+
+    /// A pill was answered (its countdown running out answers No). An
+    /// answer to a question that is no longer the assistant's changes
+    /// nothing.
+    pub fn answer(&mut self, id: AssistantId, confirm_id: &str, approved: bool) {
+        if let Some(slot) = self.slots.get_mut(&id)
+            && slot.confirm.as_ref().is_some_and(|r| r.confirm_id == confirm_id)
+        {
+            slot.confirm = None;
+            slot.handle.answer_confirm(confirm_id, approved);
+        }
+    }
+
+    /// Qt's screens changed.
+    pub fn set_screens(&mut self, screens: Vec<DisplayInfo>) {
+        self.screens = screens;
     }
 
     /// The × on an extra assistant's card: it closes now. Never the first.
@@ -250,11 +386,12 @@ impl Assistants {
                 let Ok(event) = slot.handle.events().try_recv() else {
                     break;
                 };
+                let was_busy = self.coordinator.assistant(id).is_some_and(|a| busy(a.state()));
                 let outcome = on_event(&slot.handle, &event, &mut self.coordinator, &self.lease, now);
                 if outcome == Outcome::Stale {
                     continue;
                 }
-                slot.show(&event.event);
+                slot.show(&event.event, was_busy);
                 if let Outcome::RunNext(request) = outcome {
                     self.start(id, request, now);
                 }
@@ -295,6 +432,55 @@ impl Assistants {
             .collect();
         cards.sort_by_key(|c| c.aid);
         cards
+    }
+
+    /// What the overlay shows now, sorted by assistant id.
+    pub fn overlay(&self) -> OverlayView {
+        let open = self.coordinator.assistants();
+        let numbered = open.len() > 1;
+        let mut view = OverlayView::default();
+        for a in open {
+            let Some(slot) = self.slots.get(&a.id()) else { continue };
+            let (aid, number) = (a.id().0, a.id().0 + 1);
+            view.acting |= a.state() == AssistantState::Running;
+            let placed = slot.point.and_then(|p| overlay::to_screen(p, &self.screens));
+            let (screen, x, y) = match (&slot.point, &placed) {
+                (_, Some((screen, at))) => (Some(screen.0), Some(at.x()), Some(at.y())),
+                // Its target is on no screen Qt knows.
+                (Some(_), None) => (None, None, None),
+                (None, None) => (Some(0), None, None),
+            };
+            view.drops.push(DropView {
+                aid,
+                number,
+                numbered,
+                screen,
+                x,
+                y,
+                state: motion(a.state(), slot.retrying),
+                busy: busy(a.state()),
+                label: slot.label.clone(),
+                say: slot.say.clone(),
+            });
+            if let Some(request) = &slot.confirm {
+                view.pills.push(PillView {
+                    aid,
+                    number,
+                    numbered,
+                    confirm_id: request.confirm_id.clone(),
+                    summary: request.summary.clone(),
+                    countdown_s: request.countdown_s,
+                    screen: screen.unwrap_or(0),
+                    x: screen.and(x),
+                    y: screen.and(y),
+                });
+            }
+            view.ink
+                .extend(slot.marks.iter().filter_map(|m| ink_view(aid, m, &self.screens)));
+        }
+        view.drops.sort_by_key(|d| d.aid);
+        view.pills.sort_by_key(|p| p.aid);
+        view
     }
 
     /// The popover's top line: "Brain disconnected" while any session is
@@ -339,10 +525,17 @@ impl Assistants {
             title: String::new(),
             detail: String::new(),
             waiting: None,
+            point: None,
+            marks: Vec::new(),
+            label: String::new(),
+            say: String::new(),
+            confirm: None,
+            retrying: false,
         };
         if let Some(old) = self.slots.remove(&id) {
             slot.title = old.title;
             slot.detail = old.detail;
+            slot.point = old.point;
             old.handle.close(&self.lease);
         }
         self.slots.insert(id, slot);
@@ -387,6 +580,9 @@ impl Assistants {
         let Some(slot) = self.slots.get_mut(&id) else { return };
         slot.title = request.clone();
         slot.detail.clear();
+        // The drop flies on from where it was; what it said and drew goes.
+        slot.say.clear();
+        slot.end_task();
         let binding = spec.target.as_ref().map(|t| t.binding);
         match lock(&self.lease).request(id, spec.mode, binding) {
             LeaseDecision::Wait(copy) => {
@@ -469,6 +665,68 @@ fn busy(state: AssistantState) -> bool {
     )
 }
 
+/// How a drop moves (Airglide's motion states, on Freefall's drop).
+fn motion(state: AssistantState, retrying: bool) -> &'static str {
+    if retrying {
+        return "retrying";
+    }
+    match state {
+        AssistantState::Queued | AssistantState::Running => "working",
+        AssistantState::WaitingForApproval => "review",
+        AssistantState::WaitingForInput => "waiting",
+        AssistantState::Failed => "error",
+        AssistantState::Completed => "done",
+        AssistantState::Idle | AssistantState::Cancelled => "idle",
+    }
+}
+
+/// An ink line on the screen its anchor is on, sized for that screen.
+fn ink_view(aid: u8, mark: &Mark, screens: &[DisplayInfo]) -> Option<InkView> {
+    let on = |x: f64, y: f64| overlay::to_screen(Spot { x, y, display: None }, screens);
+    let scale = |screen: usize| screens.get(screen).map_or(1.0, overlay::scale_of);
+    let mut view = InkView {
+        aid,
+        kind: "",
+        screen: 0,
+        x: 0.0,
+        y: 0.0,
+        w: 0.0,
+        h: 0.0,
+        x2: 0.0,
+        y2: 0.0,
+        r: 0.0,
+    };
+    let (screen, at) = match *mark {
+        Mark::Circle { x, y, r } => {
+            let (screen, at) = on(x, y)?;
+            view.kind = "circle";
+            view.r = r / scale(screen.0);
+            (screen, at)
+        }
+        Mark::Arrow { x1, y1, x2, y2 } => {
+            let (screen, at) = on(x1, y1)?;
+            let k = scale(screen.0);
+            view.kind = "arrow";
+            view.x2 = at.x() + (x2 - x1) / k;
+            view.y2 = at.y() + (y2 - y1) / k;
+            (screen, at)
+        }
+        Mark::Highlight { x, y, w, h } => {
+            let (screen, at) = on(x, y)?;
+            let k = scale(screen.0);
+            view.kind = "highlight";
+            view.w = w / k;
+            view.h = h / k;
+            (screen, at)
+        }
+        Mark::Clear => return None,
+    };
+    view.screen = screen.0;
+    view.x = at.x();
+    view.y = at.y();
+    Some(view)
+}
+
 /// A card's status and tone.
 fn status(state: AssistantState, connected: Option<bool>) -> (&'static str, &'static str) {
     if connected == Some(false) {
@@ -532,6 +790,8 @@ pub mod qobject {
         /// What the popover shows. Cards are JSON (see `Card`); `mode` is
         /// "dry-run", "guide", "background" or "drive"; `look` is the
         /// Settings value; `next_close_ms` is -1 while no countdown runs.
+        /// `overlay` is JSON (see `OverlayView`); `confirm_seconds` is the
+        /// Settings countdown for the pill, clamped.
         #[qobject]
         #[qml_element]
         #[qproperty(QString, cards, READ, NOTIFY)]
@@ -545,6 +805,8 @@ pub mod qobject {
         #[qproperty(bool, drive_platform, READ, NOTIFY)]
         #[qproperty(QString, look, READ, NOTIFY)]
         #[qproperty(i32, next_close_ms, READ, NOTIFY)]
+        #[qproperty(QString, overlay, READ, NOTIFY)]
+        #[qproperty(f64, confirm_seconds, READ, NOTIFY)]
         type AssistantsModel = super::AssistantsModelRust;
 
         /// Start the brain and the first assistant (once).
@@ -572,6 +834,16 @@ pub mod qobject {
         /// The countdown timer fired.
         #[qinvokable]
         fn tick(self: Pin<&mut AssistantsModel>);
+
+        /// A pill's answer; its countdown running out answers No.
+        #[qinvokable]
+        fn answer(self: Pin<&mut AssistantsModel>, id: i32, confirm_id: &QString, approved: bool);
+
+        /// Qt's screens: JSON `[{x, y, w, h, ratio}]` (Screen.virtualX,
+        /// virtualY, width, height, devicePixelRatio) and Qt's platform
+        /// name.
+        #[qinvokable]
+        fn set_screens(self: Pin<&mut AssistantsModel>, screens: &QString, platform: &QString);
     }
 
     impl cxx_qt::Threading for AssistantsModel {}
@@ -590,7 +862,11 @@ pub struct AssistantsModelRust {
     drive_platform: bool,
     look: QString,
     next_close_ms: i32,
+    overlay: QString,
+    confirm_seconds: f64,
     ui: Option<Assistants>,
+    /// Kept for the assistants when they start.
+    screens: Vec<DisplayInfo>,
     /// Shown as the refusal while there are no assistants.
     offline: String,
     started: bool,
@@ -614,7 +890,10 @@ impl Default for AssistantsModelRust {
             drive_platform: platform_flags::drive_enabled_here(),
             look: QString::from(look_name(settings.look)),
             next_close_ms: -1,
+            overlay: QString::default(),
+            confirm_seconds: settings.confirm_countdown(),
             ui: None,
+            screens: Vec::new(),
             offline: String::new(),
             started: false,
             clock: Instant::now(),
@@ -666,7 +945,8 @@ impl qobject::AssistantsModel {
             let started = launch(notify);
             let _ = qt.queue(move |mut model| {
                 match started {
-                    Ok(ui) => {
+                    Ok(mut ui) => {
+                        ui.set_screens(model.screens.clone());
                         model.as_mut().rust_mut().ui = Some(ui);
                         // The assistants may have reported (Connected, or a
                         // brain that is down) before this ran; their wake-up
@@ -740,6 +1020,23 @@ impl qobject::AssistantsModel {
         self.publish();
     }
 
+    fn answer(mut self: Pin<&mut Self>, id: i32, confirm_id: &QString, approved: bool) {
+        if let (Some(ui), Ok(id)) = (self.as_mut().rust_mut().ui.as_mut(), u8::try_from(id)) {
+            ui.answer(AssistantId(id), &confirm_id.to_string(), approved);
+        }
+        self.publish();
+    }
+
+    fn set_screens(mut self: Pin<&mut Self>, screens: &QString, platform: &QString) {
+        let qt: Vec<QtScreen> = serde_json::from_str(&screens.to_string()).unwrap_or_default();
+        let screens = overlay::screens(&qt, &platform.to_string());
+        if let Some(ui) = self.as_mut().rust_mut().ui.as_mut() {
+            ui.set_screens(screens.clone());
+        }
+        self.as_mut().rust_mut().screens = screens;
+        self.publish();
+    }
+
     /// An assistant sent something.
     fn drain(mut self: Pin<&mut Self>) {
         let now = self.now();
@@ -752,6 +1049,12 @@ impl qobject::AssistantsModel {
     /// Hand the current view to QML; only what changed is announced.
     fn publish(mut self: Pin<&mut Self>) {
         let now = self.now();
+        let view = self.ui.as_ref().map(Assistants::overlay).unwrap_or_default();
+        let overlay = QString::from(serde_json::to_string(&view).unwrap_or_else(|_| "{}".into()).as_str());
+        if self.overlay != overlay {
+            self.as_mut().rust_mut().overlay = overlay;
+            self.as_mut().overlay_changed();
+        }
         let (cards, (headline, tone), refusal, mode, private, target, next) = match &self.ui {
             Some(ui) => (
                 ui.cards(),

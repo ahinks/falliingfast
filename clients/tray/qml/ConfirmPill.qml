@@ -1,0 +1,206 @@
+// The confirm pill: what the brain wants to do, a countdown ring, Approve
+// and Cancel. The countdown is the shorter of Settings and the brain's
+// `countdown_s`; hovering pauses it; running out answers No, never Yes.
+// Screen readers hear the question when the pill appears.
+import QtQuick
+import QtQuick.Layouts
+import QtQuick.Shapes
+
+Glass {
+    id: pill
+
+    property string summary: ""
+    // The assistant's number, shown when several are open.
+    property int number: 1
+    property bool numbered: false
+    // Settings' countdown and the brain's limit, in seconds.
+    property real settingSeconds: 10
+    property real brainSeconds: 10
+
+    // A setting that is not a positive number is the default (10 s).
+    readonly property real seconds: {
+        const setting = isFinite(settingSeconds) && settingSeconds > 0 ? settingSeconds : 10;
+        const limit = isFinite(brainSeconds) ? Math.max(0, brainSeconds) : setting;
+        return Math.min(setting, limit);
+    }
+    property real remaining: seconds
+    readonly property bool hovered: hover.hovered
+    // Answered (by a button or by running out): nothing more happens.
+    property bool done: false
+
+    signal answered(bool approved)
+
+    function answer(approved: bool) {
+        if (done)
+            return;
+        done = true;
+        answered(approved);
+    }
+
+    compact: true
+    radius: height / 2
+    implicitWidth: Math.min(480, row.implicitWidth + 24)
+    implicitHeight: 64
+    width: implicitWidth
+    height: implicitHeight
+
+    Accessible.role: Accessible.AlertMessage
+    Accessible.name: (numbered ? "Assistant " + number + " asks: " : "Freefall asks: ") + summary
+    Accessible.description: "Approve or Cancel. No answer in " + Math.ceil(seconds) + " seconds means Cancel."
+
+    Component.onCompleted: pill.Accessible.announce(pill.Accessible.name, Accessible.Assertive)
+
+    HoverHandler {
+        id: hover
+    }
+
+    // Counts only while the pill is on screen and not hovered: a running
+    // countdown is the only timer the pill has.
+    Timer {
+        id: clock
+        property real last: Date.now()
+        interval: 50
+        repeat: true
+        running: pill.visible && !pill.hovered && !pill.done
+        onRunningChanged: last = Date.now()
+        onTriggered: {
+            const now = Date.now();
+            pill.remaining = Math.max(0, pill.remaining - (now - last) / 1000);
+            last = now;
+            if (pill.remaining <= 0)
+                pill.answer(false);
+        }
+    }
+
+    RowLayout {
+        id: row
+        anchors.verticalCenter: parent.verticalCenter
+        x: 12
+        width: pill.width - 24
+        spacing: 12
+
+        // The countdown ring, with the seconds left in it.
+        Item {
+            objectName: "ring"
+            implicitWidth: 40
+            implicitHeight: 40
+            Accessible.ignored: true
+
+            Shape {
+                anchors.fill: parent
+                preferredRendererType: Shape.CurveRenderer
+                ShapePath {
+                    strokeColor: pill.theme.ringTrack
+                    strokeWidth: 3
+                    fillColor: "transparent"
+                    PathAngleArc {
+                        centerX: 20
+                        centerY: 20
+                        radiusX: 17
+                        radiusY: 17
+                        startAngle: 0
+                        sweepAngle: 360
+                    }
+                }
+                ShapePath {
+                    strokeColor: pill.theme.ring
+                    strokeWidth: 3
+                    fillColor: "transparent"
+                    capStyle: ShapePath.RoundCap
+                    PathAngleArc {
+                        centerX: 20
+                        centerY: 20
+                        radiusX: 17
+                        radiusY: 17
+                        startAngle: -90
+                        sweepAngle: pill.seconds > 0 ? 360 * pill.remaining / pill.seconds : 0
+                    }
+                }
+            }
+
+            Text {
+                objectName: "secondsLeft"
+                anchors.centerIn: parent
+                text: String(Math.ceil(pill.remaining))
+                color: pill.theme.text
+                font.pixelSize: 13
+                font.weight: Font.DemiBold
+            }
+        }
+
+        ColumnLayout {
+            Layout.fillWidth: true
+            Layout.maximumWidth: 260
+            spacing: 1
+
+            Text {
+                objectName: "asks"
+                text: pill.numbered ? "Assistant " + pill.number + " asks" : "Freefall asks"
+                color: pill.theme.textSecondary
+                font.pixelSize: 11
+                font.weight: Font.DemiBold
+            }
+
+            Text {
+                objectName: "summary"
+                Layout.fillWidth: true
+                text: pill.summary
+                color: pill.theme.text
+                font.pixelSize: 14
+                font.weight: Font.DemiBold
+                elide: Text.ElideRight
+                maximumLineCount: 1
+            }
+        }
+
+        PillButton {
+            objectName: "cancel"
+            label: "Cancel"
+            fill: pill.theme.button
+            rim: pill.theme.buttonRim
+            textColor: pill.theme.text
+            onActivated: pill.answer(false)
+        }
+
+        PillButton {
+            objectName: "approve"
+            label: "Approve"
+            fill: pill.theme.approve
+            rim: "transparent"
+            textColor: pill.theme.approveText
+            onActivated: pill.answer(true)
+        }
+    }
+
+    component PillButton: Rectangle {
+        id: button
+        property string label
+        property color fill
+        property color rim
+        property color textColor
+        signal activated
+
+        implicitWidth: caption.implicitWidth + 28
+        implicitHeight: 36
+        radius: 18
+        color: fill
+        border.color: rim
+        border.width: 1
+        Accessible.role: Accessible.Button
+        Accessible.name: label
+        Accessible.onPressAction: activated()
+
+        Text {
+            id: caption
+            anchors.centerIn: parent
+            text: button.label
+            color: button.textColor
+            font.pixelSize: 14
+            font.weight: Font.DemiBold
+        }
+
+        TapHandler {
+            onTapped: button.activated()
+        }
+    }
+}

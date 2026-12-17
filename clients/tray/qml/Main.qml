@@ -1,8 +1,9 @@
-// The tray icon and the glass popover. The assistants' side (ui.rs) holds
-// the state; this window only shows it and passes requests on.
+// The tray icon, the glass popover and the companion overlay. The
+// assistants' side (ui.rs) holds the state; these windows only show it and
+// pass requests on.
 import QtQuick
 import Qt.labs.platform as Platform
-// The module's own C++ types (AssistantsModel); qmllint finds them in the
+// The module's own C++ types (AssistantsModel, OverlayHost); qmllint finds them in the
 // build's module folder (make test-tray).
 import org.freefall.tray
 
@@ -31,6 +32,27 @@ Window {
 
     AssistantsModel {
         id: backend
+    }
+
+    OverlayHost {
+        id: host
+    }
+
+    // Drops, pills, bubbles and ink over every app, one window per screen.
+    Overlay {
+        id: overlay
+        theme: theme
+        view: JSON.parse(backend.overlay || "{}")
+        confirmSeconds: backend.confirmSeconds
+        popover: popoverWindow
+        // Wayland needs LayerShellQt for an overlay layer. Task 12 adds the
+        // run-time check (GNOME has no layer) and the fallback: the drop and
+        // pill inside the popover, which then stays open.
+        available: !Qt.platform.pluginName.startsWith("wayland") || host.layerShell()
+        onAnswered: (aid, confirmId, approved) => backend.answer(aid, confirmId, approved)
+        onWindowCreated: (window, kind) => host.prepare(window, kind)
+        onPillPlaced: (window, x, y) => host.place(window, x, y)
+        onScreensJsonChanged: backend.setScreens(screensJson, Qt.platform.pluginName)
     }
 
     Theme {
@@ -83,7 +105,12 @@ Window {
         onTriggered: backend.tick()
     }
 
-    Component.onCompleted: backend.start()
+    Component.onCompleted: {
+        // Windows: the popover stays out of Freefall's own screenshots too.
+        host.prepare(popoverWindow, 2);
+        backend.setScreens(overlay.screensJson, Qt.platform.pluginName);
+        backend.start();
+    }
 
     Platform.SystemTrayIcon {
         visible: available

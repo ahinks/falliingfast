@@ -2,8 +2,10 @@
 
 ## Airglide
 
-The assistant coordinator rules (routing, queues and the input lease) and the
-parallel-cue pattern in this app are ported from Airglide,
+The assistant coordinator rules (routing, queues and the input lease), the
+parallel-cue pattern and the companion drop's motion states (calm breathing
+at 0.45 while waiting for approval, a hesitating rhythm while retrying,
+still on error; `qml/Drop.qml`) in this app are ported from Airglide,
 https://github.com/castor639/airglide, under the MIT License:
 
 ```

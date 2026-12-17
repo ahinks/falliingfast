@@ -46,8 +46,10 @@ impl ClientConfig {
     }
 }
 
-/// Draws one v1 ink line (and the command's target, if any); true when drawn.
-pub type Overlay = Box<dyn FnMut(&Ink, Option<Target>) -> bool>;
+/// Draws one v1 ink line, given the command's target (if any) and how the
+/// pixels of the frame it was drawn on map to global points (None once that
+/// frame is forgotten); true when drawn.
+pub type Overlay = Box<dyn FnMut(&Ink, Option<Target>, Option<Mapping>) -> bool>;
 
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
@@ -134,6 +136,12 @@ impl<T: Transport> Client<T> {
     /// are acknowledged as `noop`.
     pub fn set_overlay(&mut self, f: Overlay) {
         self.overlay = Some(f);
+    }
+
+    /// How the pixels of frame `seq` map to global points, while it is among
+    /// the last frames sent.
+    pub fn mapping(&self, seq: u32) -> Option<Mapping> {
+        self.frames.iter().find(|(s, _)| *s == seq).map(|(_, m)| *m)
     }
 
     /// The confirmation the brain asked for that the app has not answered yet.
@@ -434,7 +442,8 @@ impl<T: Transport> Client<T> {
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
         if let Line::Ink(ink) = &line {
-            let drawn = self.overlay.as_mut().is_some_and(|f| f(ink, c.target));
+            let mapping = c.frame_seq.or(c.seq).and_then(|seq| self.mapping(seq));
+            let drawn = self.overlay.as_mut().is_some_and(|f| f(ink, c.target, mapping));
             return Ok(json!({ "via": if drawn { "overlay" } else { "noop" } }));
         }
         if !line.posts_input() {
@@ -456,12 +465,7 @@ impl<T: Transport> Client<T> {
             return self.open(target);
         }
         let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
-        let mapping = self
-            .frames
-            .iter()
-            .find(|(s, _)| *s == seq)
-            .map(|(_, m)| *m)
-            .ok_or("no_frame_mapping")?;
+        let mapping = self.mapping(seq).ok_or("no_frame_mapping")?;
         let events = plan::plan(&line, &mapping)?;
         if self.cfg.mode == Mode::DryRun {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();

@@ -543,8 +543,8 @@ fn ink_goes_to_the_overlay() {
     let (mut c, mut brain, _h) = session(Mode::DryRun, false);
     let seen = Rc::new(RefCell::new(Vec::new()));
     let log = seen.clone();
-    c.set_overlay(Box::new(move |ink, target| {
-        log.borrow_mut().push((*ink, target));
+    c.set_overlay(Box::new(move |ink, target, mapping| {
+        log.borrow_mut().push((*ink, target, mapping));
         true
     }));
     let r = command(&mut brain, &mut c, lines);
@@ -553,11 +553,20 @@ fn ink_goes_to_the_overlay() {
     assert_eq!(r[2]["ok"], json!(false));
     assert_eq!(
         *seen.borrow(),
-        vec![(Ink::Circle { x: 10, y: 20, r: 5 }, None), (Ink::Clear, None)]
+        vec![
+            (Ink::Circle { x: 10, y: 20, r: 5 }, None, None),
+            (Ink::Clear, None, None)
+        ]
     );
 
-    // A command's target reaches the hook with its display.
+    // A command's target reaches the hook with its display, and the mapping
+    // of its frame once that frame was sent.
     seen.borrow_mut().clear();
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    let mapping = c.mapping(1).expect("frame 1 was sent");
+    assert_eq!(c.mapping(2), None);
     let r = command(
         &mut brain,
         &mut c,
@@ -573,7 +582,8 @@ fn ink_goes_to_the_overlay() {
                 x: 30.0,
                 y: 40.0,
                 display: Some(2)
-            })
+            }),
+            Some(mapping)
         )]
     );
 }
