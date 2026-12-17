@@ -1,4 +1,5 @@
-// The popover: the task field, refusals, the target picker and the cards.
+// The popover: the task field, refusals, the target picker, the cards, and
+// the companion when it cannot float.
 import QtQuick
 import QtTest
 import ".."
@@ -36,6 +37,12 @@ Item {
         signalName: "closeRequested"
     }
 
+    SignalSpy {
+        id: pillAnswered
+        target: popover
+        signalName: "pillAnswered"
+    }
+
     function card(aid, status, queued) {
         return {
             aid: aid,
@@ -63,6 +70,11 @@ Item {
             popover.mode = "dry-run";
             popover.privateMode = false;
             theme.reduceMotion = false;
+            popover.listening = false;
+            popover.companionInside = false;
+            popover.drops = [];
+            popover.pills = [];
+            pillAnswered.clear();
             findChild(popover, "field").text = "";
             // Cards removed above go at the next turn of the event loop.
             wait(0);
@@ -161,6 +173,48 @@ Item {
             theme.reduceMotion = true;
             verify(!glass.animated);
             verify(!dot.breathing);
+        }
+
+        function test_no_layer_shell_moves_the_companion_into_the_popover() {
+            const companion = findChild(popover, "companion");
+            popover.companionNote = "Floating companion unavailable on this desktop";
+            popover.drops = [{
+                    aid: 0,
+                    number: 1,
+                    numbered: false,
+                    say: "Opening Files",
+                    label: ""
+                }];
+            popover.pills = [{
+                    aid: 0,
+                    number: 1,
+                    numbered: false,
+                    confirm_id: "c1",
+                    summary: "Delete 12 files",
+                    countdown_s: 30
+                }];
+            verify(!companion.visible, "it floats: nothing here");
+            verify(findChild(popover, "pill-0") === null);
+
+            popover.companionInside = true;
+            verify(companion.visible);
+            compare(findChild(popover, "companionNote").text, "Floating companion unavailable on this desktop");
+            tryVerify(() => findChild(popover, "companionLine-0") !== null, 1000, "the drop's words");
+            const pill = findChild(popover, "pill-0");
+            verify(pill !== null, "the pill");
+            compare(findChild(pill, "summary").text, "Delete 12 files");
+            mouseClick(findChild(pill, "approve"));
+            compare(pillAnswered.count, 1);
+            compare(pillAnswered.signalArguments[0][0], 0);
+            compare(pillAnswered.signalArguments[0][1], "c1");
+            compare(pillAnswered.signalArguments[0][2], true);
+        }
+
+        function test_listening_shows_on_the_mic_and_in_the_field() {
+            compare(findChild(popover, "mic").Accessible.name, "Hold to talk");
+            popover.listening = true;
+            compare(findChild(popover, "placeholder").text, "Listening");
+            compare(findChild(popover, "mic").Accessible.name, "Listening");
         }
     }
 }

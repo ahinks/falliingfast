@@ -23,6 +23,17 @@ Item {
     property string refusal: ""
     property string headline: "Ready"
     property string headlineTone: "idle"
+    // Push to talk is listening.
+    property bool listening: false
+    // Without a floating companion (Wayland without the layer shell), the
+    // drops' words and the confirm pills show here, under this note. Drops
+    // and pills as in ui.rs OverlayView.
+    property bool companionInside: false
+    property string companionNote: ""
+    property var drops: []
+    property var pills: []
+    property real confirmSeconds: 10
+    property var assistiveCheck: () => false
 
     signal submitted(string text)
     signal modePicked(string mode)
@@ -35,6 +46,8 @@ Item {
     signal settingsRequested
     signal talkPressed
     signal talkReleased
+    // A pill shown here was answered; running out answers No.
+    signal pillAnswered(int aid, string confirmId, bool approved)
 
     readonly property var captions: ({
             "dry-run": "Plans every click and key. Posts nothing.",
@@ -65,8 +78,46 @@ Item {
             cardModel.remove(list.length);
     }
 
+    // Pills keep their delegate (and their countdown) while the view is
+    // published again.
+    onPillsChanged: {
+        const list = companionInside ? (pills || []) : [];
+        for (let i = pillModel.count - 1; i >= 0; --i) {
+            const id = pillModel.get(i).confirmId;
+            if (!list.some(p => p.confirm_id === id))
+                pillModel.remove(i);
+        }
+        for (const p of list) {
+            let at = 0;
+            while (at < pillModel.count && pillModel.get(at).confirmId !== p.confirm_id)
+                ++at;
+            if (at === pillModel.count)
+                pillModel.append({
+                    aid: p.aid,
+                    number: p.number,
+                    numbered: p.numbered,
+                    confirmId: p.confirm_id,
+                    summary: p.summary,
+                    countdown: p.countdown_s
+                });
+        }
+    }
+    onCompanionInsideChanged: pillsChanged()
+
+    // What each drop would say beside itself: its label or its words.
+    readonly property var companionLines: (drops || []).filter(d => (d.say || d.label || "") !== "").map(d => ({
+                aid: d.aid,
+                number: d.number,
+                numbered: d.numbered,
+                text: d.say || d.label
+            }))
+
     ListModel {
         id: cardModel
+    }
+
+    ListModel {
+        id: pillModel
     }
 
     Glass {
@@ -196,11 +247,12 @@ Item {
                         implicitWidth: 38
                         implicitHeight: 38
                         radius: 19
-                        color: popover.theme.mic
+                        objectName: "mic"
+                        color: popover.listening ? popover.theme.micRing : popover.theme.mic
                         border.width: 2
                         border.color: popover.theme.micRing
                         Accessible.role: Accessible.Button
-                        Accessible.name: "Hold to talk"
+                        Accessible.name: popover.listening ? "Listening" : "Hold to talk"
 
                         Shape {
                             anchors.centerIn: parent
@@ -256,7 +308,7 @@ Item {
                             anchors.right: parent.right
                             anchors.verticalCenter: parent.verticalCenter
                             visible: field.text === "" && !field.inputMethodComposing
-                            text: "Ask Freefall anything"
+                            text: popover.listening ? "Listening" : "Ask Freefall anything"
                             color: popover.theme.placeholder
                             font.pixelSize: 15
                             elide: Text.ElideRight
@@ -369,6 +421,84 @@ Item {
             ColumnLayout {
                 Layout.fillWidth: true
                 spacing: 10
+
+                // The companion, when it cannot float.
+                ColumnLayout {
+                    objectName: "companion"
+                    Layout.fillWidth: true
+                    visible: popover.companionInside
+                    spacing: 8
+
+                    Text {
+                        objectName: "companionNote"
+                        Layout.fillWidth: true
+                        text: popover.companionNote
+                        color: popover.theme.textSecondary
+                        font.pixelSize: 12
+                        wrapMode: Text.WordWrap
+                    }
+
+                    Repeater {
+                        model: popover.companionInside ? popover.companionLines : []
+
+                        RowLayout {
+                            id: line
+                            required property var modelData
+                            objectName: "companionLine-" + modelData.aid
+                            Layout.fillWidth: true
+                            spacing: 8
+
+                            // The drop, small.
+                            Rectangle {
+                                implicitWidth: 18
+                                implicitHeight: 18
+                                radius: 9
+                                color: popover.theme.drop
+                                border.width: 1
+                                border.color: popover.theme.dropRim
+                                Accessible.ignored: true
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    visible: line.modelData.numbered
+                                    text: line.modelData.number
+                                    color: popover.theme.badgeText
+                                    font.pixelSize: 10
+                                    font.weight: Font.Bold
+                                }
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: line.modelData.text
+                                color: popover.theme.text
+                                font.pixelSize: 13
+                                wrapMode: Text.WordWrap
+                            }
+                        }
+                    }
+
+                    Repeater {
+                        model: pillModel
+
+                        ConfirmPill {
+                            required property int aid
+                            required property string confirmId
+                            required property real countdown
+                            required summary
+                            required number
+                            required numbered
+                            objectName: "pill-" + aid
+                            Layout.fillWidth: true
+                            stacked: true
+                            theme: popover.theme
+                            settingSeconds: popover.confirmSeconds
+                            brainSeconds: countdown
+                            assistiveCheck: popover.assistiveCheck
+                            onAnswered: approved => popover.pillAnswered(aid, confirmId, approved)
+                        }
+                    }
+                }
 
                 Repeater {
                     objectName: "cards"

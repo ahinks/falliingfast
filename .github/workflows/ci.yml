@@ -169,10 +169,10 @@ jobs:
     container:
       image: archlinux:base-devel
     steps:
-      - name: System packages (Qt 6, LayerShellQt, KF6 WindowSystem, rustup, lld, Python, a font for offscreen text)
+      - name: System packages (Qt 6, LayerShellQt, KF6 WindowSystem, PipeWire and clang for Wayland capture, rustup, lld, Python, a font for offscreen text)
         run: |
           pacman -Syu --noconfirm --needed rustup lld qt6-base qt6-declarative qt6-speech \
-            qt6-multimedia qt6-shadertools qt6-svg layer-shell-qt kwindowsystem python ttf-dejavu
+            qt6-multimedia qt6-shadertools qt6-svg layer-shell-qt kwindowsystem pipewire clang python ttf-dejavu
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
@@ -183,6 +183,10 @@ jobs:
       - name: The brain, for the assistant tests (.venv)
         run: make venv
       - name: Tray tests (offscreen launch, assistants against the brain) and clippy (warnings are errors)
+        # The build fails without LayerShellQt or KF6 WindowSystem instead of
+        # quietly leaving out the floating companion and the blur.
+        env:
+          FREEFALL_REQUIRE_KDE: "1"
         run: make test-tray clippy-tray
 
   tray-windows:

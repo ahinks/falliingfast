@@ -10,8 +10,9 @@
 //
 // The popover closes when an assistant starts acting, so the app's own
 // windows stay out of the frames it sends (Linux cannot exclude them).
-// Without an overlay layer (`available` false, Task 12's fallback) nothing
-// shows here and the popover stays open.
+// Without an overlay layer (`available` false: Wayland without the layer
+// shell) nothing shows here; the popover stays open and shows the drops'
+// words and the pills itself.
 pragma ComponentBehavior: Bound
 import QtQuick
 
@@ -32,8 +33,9 @@ Item {
     property Window popover: null
     property var screens: Application.screens
     property int lingerMs: 4000
-    // Main's answers from the platform, asked when needed (no polling): the
-    // primary screen's name, and whether an assistive technology is on.
+    // Main's answers from the platform, asked when needed: the primary
+    // screen's name, and whether an assistive technology is on (asked when
+    // a pill appears and at each tick of its countdown).
     property var primaryName: () => ""
     property var assistiveCheck: () => false
 
@@ -291,11 +293,7 @@ Item {
             numbered: pillWindow.numbered
             settingSeconds: overlay.confirmSeconds
             brainSeconds: pillWindow.countdown
-            // Asked once, when the pill appears.
-            assistiveTech: {
-                const ask = overlay.assistiveCheck;
-                return ask();
-            }
+            assistiveCheck: overlay.assistiveCheck
             onAnswered: approved => overlay.answered(pillWindow.aid, pillWindow.confirmId, approved)
         }
     }

@@ -1,10 +1,11 @@
 // The tray icon, the glass popover and the companion overlay. The
-// assistants' side (ui.rs) holds the state; these windows only show it and
-// pass requests on.
+// assistants' side (ui.rs) holds the state and the desktop's side
+// (desktop.rs) the platform; these windows only show it and pass requests on.
+pragma ComponentBehavior: Bound
 import QtQuick
 import Qt.labs.platform as Platform
-// The module's own C++ types (AssistantsModel, OverlayHost); qmllint finds them in the
-// build's module folder (make test-tray).
+// The module's own C++ types (AssistantsModel, OverlayHost, Desktop); qmllint
+// finds them in the build's module folder (make test-tray).
 import org.freefall.tray
 
 Window {
@@ -17,38 +18,81 @@ Window {
     color: "transparent"
     flags: Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
 
-    function toggle() {
+    // What is behind the glass: "KWin", "Acrylic" or "TintOnly" (the
+    // platform answers once the window is on screen).
+    property string blurKind: "TintOnly"
+    readonly property var overlayView: JSON.parse(backend.overlay || "{}")
+    // Some assistant is acting: Esc twice is watched, and the popover hides
+    // (when the companion floats).
+    readonly property bool acting: overlayView.acting || false
+    // The oldest assistant whose pill waits for an answer, or -1.
+    readonly property int askingAid: {
+        const pills = overlayView.pills || [];
+        return pills.length > 0 ? Math.min(...pills.map(p => p.aid)) : -1;
+    }
+
+    // A toggle (tray icon, a tap of the push to talk key). The tray click
+    // that first took the focus from an open popover closes it, so it does
+    // not open again at once.
+    function toggle(token: string) {
         if (visible) {
             hide();
-        } else {
-            show();
-            raise();
-            requestActivate();
+        } else if (desktop.toggleOpens(false)) {
+            open(token);
         }
     }
 
-    onActiveChanged: if (!active)
-        hide()
+    function open(token: string) {
+        desktop.refreshMotion();
+        backend.refreshSettings();
+        desktop.activate(popoverWindow, token);
+    }
+
+    function applyBlur() {
+        if (visible)
+            blurKind = desktop.blur(popoverWindow, Qt.rect(popover.x, popover.y, popover.width, popover.height), theme.radius, theme.smoked);
+    }
+
+    onActiveChanged: if (!active && visible) {
+        hide();
+        desktop.popoverHidden(true);
+    }
+    onVisibleChanged: if (visible)
+        applyBlur()
+    onHeightChanged: applyBlur()
+    onActingChanged: desktop.watchEscape(acting)
 
     AssistantsModel {
         id: backend
+        onSettingsNeeded: popoverWindow.open("")
     }
 
     OverlayHost {
         id: host
     }
 
+    Desktop {
+        id: desktop
+        onTalkTapped: token => popoverWindow.toggle(token)
+        // Listening shows in the popover (Task 13 sends the voice).
+        onTalkStarted: if (!popoverWindow.visible)
+            popoverWindow.open("")
+        onStopPressed: backend.stopAll()
+    }
+
     // Drops, pills, bubbles and ink over every app, one window per screen.
     Overlay {
         id: overlay
-        theme: theme
-        view: JSON.parse(backend.overlay || "{}")
+        // The overlay has no blur behind it: its own theme keeps the
+        // stronger floor.
+        theme: overlayTheme
+        view: popoverWindow.overlayView
         confirmSeconds: backend.confirmSeconds
         popover: popoverWindow
         // Wayland needs LayerShellQt and a compositor with the layer shell
-        // (GNOME has none). Without it nothing floats and the popover stays
-        // open; Task 12 shows the drop and pill inside the popover then.
-        available: !Qt.platform.pluginName.startsWith("wayland") || host.layerShell()
+        // (GNOME has none). Without it nothing floats, the popover stays
+        // open and shows the drops' words and the pills.
+        available: desktop.overlaySupported()
         primaryName: () => host.primaryScreen()
         assistiveCheck: () => host.accessibilityActive()
         onAnswered: (aid, confirmId, approved) => backend.answer(aid, confirmId, approved)
@@ -61,6 +105,17 @@ Window {
         id: theme
         look: backend.look
         systemDark: Application.styleHints.colorScheme === Qt.ColorScheme.Dark
+        reduceMotion: desktop.reduceMotion
+        // With blur behind it the glass is clearer (a lighter floor).
+        blurBehind: popoverWindow.blurKind !== "TintOnly"
+        onSmokedChanged: popoverWindow.applyBlur()
+    }
+
+    Theme {
+        id: overlayTheme
+        look: backend.look
+        systemDark: theme.systemDark
+        reduceMotion: desktop.reduceMotion
     }
 
     // A click on the shadow, outside the glass, closes the popover.
@@ -85,17 +140,77 @@ Window {
         refusal: backend.refusal
         headline: backend.headline
         headlineTone: backend.headlineTone
+        listening: desktop.listening
+        companionInside: !overlay.available
+        companionNote: desktop.companionNote()
+        drops: popoverWindow.overlayView.drops || []
+        pills: popoverWindow.overlayView.pills || []
+        confirmSeconds: backend.confirmSeconds
+        assistiveCheck: () => host.accessibilityActive()
         onSubmitted: text => backend.submit(text)
         onModePicked: mode => backend.setMode(mode)
+        onDriveLockedPicked: backend.driveLocked()
         onPrivateToggled: on => backend.setPrivate(on)
+        onChooseTarget: targetMenu.offer()
         onStopRequested: aid => backend.stop(aid)
         onCloseRequested: aid => backend.close(aid)
         onCardHovered: (aid, hovered) => backend.hover(aid, hovered)
+        // The settings file until the Settings window (Task 17); the popover
+        // reads it again when it next opens.
+        onSettingsRequested: {
+            const file = backend.settingsFile();
+            if (file !== "")
+                Qt.openUrlExternally(file);
+        }
+        onTalkPressed: desktop.talkPressed()
+        onTalkReleased: desktop.talkReleased()
+        onPillAnswered: (aid, confirmId, approved) => backend.answer(aid, confirmId, approved)
 
         // Clicks on the glass stay on the glass.
         MouseArea {
             z: -1
             anchors.fill: parent
+        }
+    }
+
+    // The keyboard's answer to the oldest pill: Ctrl+Enter approves, Esc
+    // cancels (Esc closes the popover when nothing asks).
+    Shortcut {
+        sequences: ["Ctrl+Return", "Ctrl+Enter"]
+        enabled: popoverWindow.askingAid >= 0
+        onActivated: backend.approve(popoverWindow.askingAid)
+    }
+
+    Shortcut {
+        sequence: "Escape"
+        onActivated: popoverWindow.askingAid >= 0 ? backend.cancel(popoverWindow.askingAid) : popoverWindow.hide()
+    }
+
+    // The apps to pick from (Background, Private), listed when asked.
+    Platform.Menu {
+        id: targetMenu
+        property var apps: []
+
+        function offer() {
+            apps = JSON.parse(backend.apps() || "[]");
+            open();
+        }
+
+        Instantiator {
+            model: targetMenu.apps
+            delegate: Platform.MenuItem {
+                required property var modelData
+                text: modelData.name
+                onTriggered: backend.setTarget(modelData.pid, modelData.start, modelData.name)
+            }
+            onObjectAdded: (index, object) => targetMenu.insertItem(index, object as Platform.MenuItem)
+            onObjectRemoved: (index, object) => targetMenu.removeItem(object as Platform.MenuItem)
+        }
+
+        Platform.MenuItem {
+            enabled: false
+            visible: targetMenu.apps.length === 0
+            text: "No apps with a window"
         }
     }
 
@@ -112,6 +227,7 @@ Window {
         host.prepare(popoverWindow, 2);
         backend.setScreens(overlay.screensJson, Qt.platform.pluginName);
         backend.start();
+        desktop.startHotkeys();
     }
 
     Platform.SystemTrayIcon {
@@ -120,13 +236,13 @@ Window {
         tooltip: "Freefall"
         onActivated: reason => {
             if (reason === Platform.SystemTrayIcon.Trigger)
-                popoverWindow.toggle();
+                popoverWindow.toggle("");
         }
 
         menu: Platform.Menu {
             Platform.MenuItem {
                 text: "Open Freefall"
-                onTriggered: popoverWindow.toggle()
+                onTriggered: popoverWindow.toggle("")
             }
             Platform.MenuItem {
                 text: "Quit Freefall"

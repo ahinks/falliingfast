@@ -141,6 +141,61 @@ Item {
             compare(answered.signalArguments[0][0], true);
         }
 
+        function test_assistive_tech_turning_on_while_it_counts_pauses_it() {
+            let on = false;
+            const p = createTemporaryObject(pillComponent, root, {
+                brainSeconds: 0.6,
+                assistiveCheck: () => on
+            });
+            const answered = createTemporaryObject(spyComponent, root, {
+                target: p
+            });
+            verify(!p.assistiveTech, "off when it appeared");
+            tryVerify(() => p.remaining < 0.55, 1000, "counting down");
+            on = true;
+            tryVerify(() => p.assistiveTech, 500, "seen at the next tick");
+            const held = p.remaining;
+            wait(800);
+            compare(answered.count, 0, "no expiry once a screen reader is on");
+            compare(p.remaining, held, "the clock stopped");
+            verify(findChild(p, "asks").text.indexOf("Waiting for your answer") >= 0);
+        }
+
+        function test_assistive_tech_already_on_is_seen_when_it_appears() {
+            const p = createTemporaryObject(pillComponent, root, {
+                brainSeconds: 0.3,
+                assistiveCheck: () => true
+            });
+            verify(p.assistiveTech);
+        }
+
+        function test_an_expanded_question_scrolls_past_its_maximum_height() {
+            const sentence = "Delete the 12 files in Downloads that are older than a year, including the two zip archives. ";
+            const q = createTemporaryObject(pillComponent, root, {
+                summary: sentence.repeat(16),
+                maxSummaryHeight: 120
+            });
+            const view = findChild(q, "summaryView");
+            mouseClick(findChild(q, "showAll"));
+            const text = findChild(q, "summary");
+            tryVerify(() => !text.truncated, 1000, "all of it");
+            tryVerify(() => view.height === 120, 1000, "capped at its maximum: " + view.height);
+            verify(view.contentHeight > view.height, "the rest scrolls");
+            verify(view.interactive);
+            verify(q.height < 120 + 80, "the pill stays on screen: " + q.height);
+        }
+
+        function test_stacked_buttons_sit_under_the_question() {
+            const p = createTemporaryObject(pillComponent, root, {
+                stacked: true,
+                width: 320
+            });
+            const summary = findChild(p, "summary");
+            const approve = findChild(p, "approve");
+            const top = approve.mapToItem(p, 0, 0).y;
+            verify(top > summary.mapToItem(p, 0, 0).y + summary.height - 1, "under the words");
+        }
+
         function test_screen_readers_hear_the_question() {
             const p = pill(10, 8);
             compare(p.Accessible.role, Accessible.AlertMessage);

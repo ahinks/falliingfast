@@ -20,7 +20,7 @@ use std::thread;
 use std::time::Instant;
 
 use cxx_qt::{CxxQtType, Threading};
-use cxx_qt_lib::QString;
+use cxx_qt_lib::{QString, QUrl};
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::{ConfirmRequest, DisplayInfo, Mode, Target as Spot};
 use serde::Serialize;
@@ -30,6 +30,7 @@ use crate::capture::SharedCapture;
 use crate::coordinator::{AssistantId, AssistantState, Coordinator, ModeChange, Route};
 use crate::lease::{Lease, LeaseDecision};
 use crate::overlay::{self, Mark, QtScreen};
+use crate::platform::App;
 use crate::platform_flags;
 use crate::settings::{self, Look, Settings};
 
@@ -41,6 +42,11 @@ pub const NO_APP_CHOSEN: &str = "Choose an app for Private mode first.";
 pub const HEARD: &str = "Yes, I can hear you.";
 /// A card before its first task.
 pub const NO_TASK: &str = "No task yet";
+/// A tap on Drive while it is locked on this desktop (its real-desktop
+/// checks have not passed yet).
+pub const DRIVE_LOCKED_HERE: &str = "Drive is not available on this desktop yet.";
+/// A tap on Drive before the user agreed to it.
+pub const DRIVE_NEEDS_CONSENT: &str = "Drive needs your consent first.";
 
 /// The app a Background or Private session is bound to.
 #[derive(Clone, Debug, PartialEq)]
@@ -472,6 +478,11 @@ impl Assistants {
     }
 
     /// The last refusal, until the next request.
+    /// Show `why` where refusals show (until the next request).
+    pub fn refuse(&mut self, why: &str) {
+        self.refusal = Some(why.into());
+    }
+
     pub fn refusal(&self) -> Option<&str> {
         self.refusal.as_deref()
     }
@@ -841,9 +852,32 @@ fn look_name(look: Look) -> &'static str {
 
 // ------------------------------------------------------------------ starting
 
+/// Settings changed (look, consent, the brain's provider, model, keys or
+/// pointer): new sessions use them, and a brain the app started restarts
+/// when its own settings changed. Returns at once.
+pub type SettingsChanged = Box<dyn Fn(Settings) + Send>;
+
+/// Apps with a window, for the target picker.
+pub type Apps = Box<dyn Fn() -> Result<Vec<App>, String> + Send>;
+
+/// The assistants, started, and what the app does with them later.
+pub struct Started {
+    pub assistants: Assistants,
+    pub settings_changed: SettingsChanged,
+    pub apps: Apps,
+}
+
+/// Why the assistants did not start, in plain words, and whether Settings
+/// is where to fix it (a missing key).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Offline {
+    pub message: String,
+    pub opens_settings: bool,
+}
+
 /// Starts the brain and the first assistant, off the GUI thread (starting a
 /// brain blocks). `Notify` wakes the GUI thread after each assistant event.
-pub type Launch = Box<dyn FnOnce(Notify) -> Result<Assistants, String> + Send>;
+pub type Launch = Box<dyn FnOnce(Notify) -> Result<Started, Offline> + Send>;
 
 static LAUNCH: Mutex<Option<Launch>> = Mutex::new(None);
 
@@ -934,6 +968,36 @@ pub mod qobject {
         #[qinvokable]
         fn dismiss_ink(self: Pin<&mut AssistantsModel>, id: i32);
 
+        /// Read Settings again (when the popover opens, and after Settings
+        /// saves): the look, Drive consent and the pill's countdown apply at
+        /// once, and the brain the app started restarts if its own settings
+        /// changed.
+        #[qinvokable]
+        fn refresh_settings(self: Pin<&mut AssistantsModel>);
+
+        /// The settings file's URL, written with the defaults first if there
+        /// is none (until the Settings window, Task 17).
+        #[qinvokable]
+        fn settings_file(self: &AssistantsModel) -> QString;
+
+        /// A tap on the locked Drive segment: why it is locked.
+        #[qinvokable]
+        fn drive_locked(self: Pin<&mut AssistantsModel>);
+
+        /// Apps with a window for the target picker: JSON `[{pid, start,
+        /// name}]` (`start` is a string: Windows' are too big for a JS number).
+        #[qinvokable]
+        fn apps(self: &AssistantsModel) -> QString;
+
+        /// The app Background and Private act on, from `apps`.
+        #[qinvokable]
+        fn set_target(self: Pin<&mut AssistantsModel>, pid: i32, start: &QString, name: &QString);
+
+        /// The assistants could not start and Settings is where to fix it
+        /// (a missing key): the popover opens with the message.
+        #[qsignal]
+        fn settings_needed(self: Pin<&mut AssistantsModel>);
+
         /// Qt's screens: JSON `[{x, y, w, h, ratio, primary}]`
         /// (Screen.virtualX, virtualY, width, height, devicePixelRatio, and
         /// whether it is the primary screen) and Qt's platform name.
@@ -960,6 +1024,11 @@ pub struct AssistantsModelRust {
     overlay: QString,
     confirm_seconds: f64,
     ui: Option<Assistants>,
+    /// From the start: applies changed Settings, lists apps.
+    settings_changed: Option<SettingsChanged>,
+    apps: Option<Apps>,
+    /// The Settings last read.
+    settings: Settings,
     /// Kept for the assistants when they start.
     screens: Vec<DisplayInfo>,
     primary: usize,
@@ -989,6 +1058,9 @@ impl Default for AssistantsModelRust {
             overlay: QString::default(),
             confirm_seconds: settings.confirm_countdown(),
             ui: None,
+            settings_changed: None,
+            apps: None,
+            settings,
             screens: Vec::new(),
             primary: 0,
             offline: String::new(),
@@ -1042,17 +1114,27 @@ impl qobject::AssistantsModel {
             let started = launch(notify);
             let _ = qt.queue(move |mut model| {
                 match started {
-                    Ok(mut ui) => {
-                        ui.set_screens(model.screens.clone(), model.primary);
-                        model.as_mut().rust_mut().ui = Some(ui);
+                    Ok(Started {
+                        mut assistants,
+                        settings_changed,
+                        apps,
+                    }) => {
+                        assistants.set_screens(model.screens.clone(), model.primary);
+                        let mut rust = model.as_mut().rust_mut();
+                        rust.ui = Some(assistants);
+                        rust.settings_changed = Some(settings_changed);
+                        rust.apps = Some(apps);
                         // The assistants may have reported (Connected, or a
                         // brain that is down) before this ran; their wake-up
                         // found no `ui` then. Apply what waits now.
                         model.drain();
                     }
-                    Err(e) => {
-                        model.as_mut().rust_mut().offline = e;
-                        model.publish();
+                    Err(offline) => {
+                        model.as_mut().rust_mut().offline = offline.message;
+                        model.as_mut().publish();
+                        if offline.opens_settings {
+                            model.settings_needed();
+                        }
                     }
                 }
             });
@@ -1149,6 +1231,113 @@ impl qobject::AssistantsModel {
     fn dismiss_ink(mut self: Pin<&mut Self>, id: i32) {
         if let (Some(ui), Ok(id)) = (self.as_mut().rust_mut().ui.as_mut(), u8::try_from(id)) {
             ui.dismiss_ink(AssistantId(id));
+        }
+        self.publish();
+    }
+
+    fn refresh_settings(mut self: Pin<&mut Self>) {
+        let Some(read) = settings::settings_path().map(|p| Settings::load(&p)) else {
+            return;
+        };
+        let settings = match read {
+            Ok(settings) => settings,
+            Err(e) => {
+                // Shown where refusals are; the old settings stay.
+                self.as_mut().tell(&format!("Settings could not be read: {e}"));
+                return;
+            }
+        };
+        if settings == self.settings {
+            return;
+        }
+        let look = QString::from(look_name(settings.look));
+        if self.look != look {
+            self.as_mut().rust_mut().look = look;
+            self.as_mut().look_changed();
+        }
+        if self.drive_consent != settings.drive_consent {
+            self.as_mut().rust_mut().drive_consent = settings.drive_consent;
+            self.as_mut().drive_consent_changed();
+        }
+        let seconds = settings.confirm_countdown();
+        if self.confirm_seconds != seconds {
+            self.as_mut().rust_mut().confirm_seconds = seconds;
+            self.as_mut().confirm_seconds_changed();
+        }
+        if let Some(changed) = &self.settings_changed {
+            changed(settings.clone());
+        }
+        // Consent taken back: an assistant may not be left in Drive.
+        let allowed = settings.drive_consent && self.drive_platform;
+        if !allowed
+            && let Some(ui) = self.as_mut().rust_mut().ui.as_mut()
+            && ui.mode() == Mode::Drive
+        {
+            ui.set_mode(Mode::DryRun, false);
+        }
+        self.as_mut().rust_mut().settings = settings;
+        self.publish();
+    }
+
+    fn settings_file(&self) -> QString {
+        let Some(path) = settings::settings_path() else {
+            return QString::default();
+        };
+        if !path.exists() && Settings::default().save(&path).is_err() {
+            return QString::default();
+        }
+        let url = QUrl::from_local_file(&QString::from(path.display().to_string().as_str()));
+        url.to_qstring()
+    }
+
+    fn drive_locked(self: Pin<&mut Self>) {
+        let why = if !self.drive_platform {
+            DRIVE_LOCKED_HERE
+        } else {
+            DRIVE_NEEDS_CONSENT
+        };
+        self.tell(why);
+    }
+
+    /// Show `why` where refusals show.
+    fn tell(mut self: Pin<&mut Self>, why: &str) {
+        match self.as_mut().rust_mut().ui.as_mut() {
+            Some(ui) => ui.refuse(why),
+            None => self.as_mut().rust_mut().offline = why.into(),
+        }
+        self.publish();
+    }
+
+    fn apps(&self) -> QString {
+        let list = match &self.apps {
+            Some(apps) => apps().unwrap_or_else(|e| {
+                eprintln!("freefall-tray: no apps to choose from: {e}");
+                Vec::new()
+            }),
+            None => Vec::new(),
+        };
+        let json: Vec<serde_json::Value> = list
+            .iter()
+            .map(|a| {
+                serde_json::json!({
+                    "pid": a.binding.pid,
+                    "start": a.binding.start_time.to_string(),
+                    "name": a.name,
+                })
+            })
+            .collect();
+        QString::from(serde_json::Value::from(json).to_string().as_str())
+    }
+
+    fn set_target(mut self: Pin<&mut Self>, pid: i32, start: &QString, name: &QString) {
+        let (Ok(pid), Ok(start_time)) = (u32::try_from(pid), start.to_string().parse::<u64>()) else {
+            return;
+        };
+        if let Some(ui) = self.as_mut().rust_mut().ui.as_mut() {
+            ui.set_target(Some(Target {
+                binding: TargetBinding { pid, start_time },
+                name: name.to_string(),
+            }));
         }
         self.publish();
     }

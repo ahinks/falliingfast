@@ -1,0 +1,189 @@
+//! How the app starts its assistants (`ui::install`): the brain, reused or
+//! started with the provider's key from the keyring, then the first
+//! assistant, with the platform's real capture, accessibility and input, or
+//! core's fakes (`--fake`). It runs off the GUI thread (starting a brain
+//! blocks).
+//!
+//! The backends are made once per kind and shared: one capture stream for
+//! the full screen and one per bound app (`capture::Captures`), each on a
+//! thread of its own; one OS input behind the input lease. Accessibility and
+//! the process probe are each session's own, made on its thread.
+
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+
+use freefall_client_core::ClientConfig;
+use freefall_client_core::backend::{Accessibility, Capture};
+use freefall_client_core::fakes::{FakeAccessibility, FakeCapture, FakeProbe};
+use freefall_client_core::privacy::{CaptureScope, ProcessProbe, TargetBinding};
+use freefall_client_core::protocol::Mode;
+use freefall_client_core::runner::FAKE_TARGET;
+use freefall_client_core::safety::ConfirmPolicy;
+
+use crate::assistant::{AssistantHandle, leased_backends};
+use crate::brain::BrainSupervisor;
+use crate::capture::{self, Captures, OpenSource};
+use crate::lease::{Lease, shared_input};
+use crate::platform::{self, App, NoInput};
+use crate::secrets::Secrets;
+use crate::settings::{self, Settings};
+use crate::ui::{Launch, Offline, SessionSpec, Spawn, Started};
+
+/// Where the assistants' capture, accessibility and input come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backends {
+    /// The desktop's own (freefall-linux, freefall-windows).
+    Real,
+    /// Core's fakes: a fixture frame, no input, one pretend app.
+    Fake,
+}
+
+/// `session.create`'s client name.
+pub fn client_name() -> String {
+    format!("freefall-tray/{}", env!("CARGO_PKG_VERSION"))
+}
+
+/// The platform the brain plans for, always sent.
+pub const PLATFORM: &str = if cfg!(windows) { "windows" } else { "linux" };
+
+/// The session an assistant opens for `spec`.
+pub fn client_config(spec: &SessionSpec, drive_consent: bool) -> ClientConfig {
+    let mut cfg = ClientConfig::new(&client_name());
+    cfg.platform = Some(PLATFORM.into());
+    cfg.confirm = ConfirmPolicy::Ask;
+    cfg.mode = spec.mode;
+    cfg.drive_consent = drive_consent;
+    if let Some(target) = &spec.target {
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: target.binding,
+            name: target.name.clone(),
+        };
+    }
+    cfg
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn open_source(backends: Backends, app: Option<TargetBinding>) -> OpenSource {
+    match backends {
+        Backends::Real => Box::new(move || platform::open_capture(app)),
+        Backends::Fake => Box::new(|| Ok(Box::new(FakeCapture::new()) as Box<dyn Capture>)),
+    }
+}
+
+fn own(backends: Backends, app: Option<TargetBinding>) -> (Box<dyn Accessibility>, Box<dyn ProcessProbe>) {
+    match backends {
+        Backends::Real => platform::own(app),
+        Backends::Fake => {
+            let probe = FakeProbe::default();
+            probe.alive.borrow_mut().insert(FAKE_TARGET.pid, FAKE_TARGET.start_time);
+            (Box::new(FakeAccessibility::default()), Box::new(probe))
+        }
+    }
+}
+
+fn apps(backends: Backends) -> Result<Vec<App>, String> {
+    match backends {
+        Backends::Real => platform::apps(),
+        Backends::Fake => Ok(vec![App {
+            binding: FAKE_TARGET,
+            name: "Fake app".into(),
+        }]),
+    }
+}
+
+/// The app's start, for `ui::install`.
+pub fn launch(backends: Backends) -> Launch {
+    Box::new(move |notify| {
+        let settings = match settings::settings_path() {
+            Some(path) => Settings::load(&path).map_err(|e| Offline {
+                message: format!("Settings could not be read: {e}"),
+                opens_settings: true,
+            })?,
+            None => Settings::default(),
+        };
+        let mut brain = BrainSupervisor::new(Secrets::os());
+        let url = brain.ensure(&settings).map_err(|e| Offline {
+            message: e.to_string(),
+            opens_settings: e.opens_settings(),
+        })?;
+        let lease = Arc::new(Mutex::new(Lease::new()));
+        let input = shared_input(match backends {
+            Backends::Real => platform::input(),
+            Backends::Fake => Box::new(NoInput),
+        });
+        let mut captures = Captures::new(Box::new(move |app| {
+            Ok(capture::on_own_thread(open_source(backends, app)))
+        }));
+        let consent = Arc::new(Mutex::new(settings.drive_consent));
+        let (spawn_lease, spawn_consent) = (lease.clone(), consent.clone());
+        let spawn: Spawn = Box::new(move |id, spec| {
+            let app = spec.target.as_ref().map(|t| t.binding);
+            let stream = captures.get(app)?;
+            let cfg = client_config(spec, *lock(&spawn_consent));
+            let made = leased_backends(id, stream.clone(), input.clone(), spawn_lease.clone(), move || {
+                own(backends, app)
+            });
+            let handle = AssistantHandle::spawn_notifying(id, cfg, url.as_str(), made, notify.clone());
+            Ok((handle, stream))
+        });
+        let assistants = crate::ui::Assistants::new(Mode::DryRun, lease, spawn).map_err(|message| Offline {
+            message,
+            opens_settings: false,
+        })?;
+        let brain = Arc::new(Mutex::new(brain));
+        Ok(Started {
+            assistants,
+            settings_changed: Box::new(move |settings: Settings| {
+                *lock(&consent) = settings.drive_consent;
+                let brain = brain.clone();
+                // Restarts the brain the app started when its model, a key or
+                // the pointer changed (a brain someone else started is left
+                // alone); the assistants reconnect by themselves.
+                thread::spawn(move || {
+                    if let Err(e) = lock(&brain).ensure(&settings) {
+                        eprintln!("freefall-tray: the brain: {e}");
+                    }
+                });
+            }),
+            apps: Box::new(move || apps(backends)),
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::Target;
+
+    #[test]
+    fn sessions_name_the_tray_and_its_platform_and_ask_before_risky_steps() {
+        let spec = SessionSpec {
+            mode: Mode::Background,
+            target: Some(Target {
+                binding: TargetBinding { pid: 7, start_time: 9 },
+                name: "gedit".into(),
+            }),
+        };
+        let cfg = client_config(&spec, false);
+        assert_eq!(cfg.client_name, format!("freefall-tray/{}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(cfg.platform.as_deref(), Some(PLATFORM));
+        assert_eq!(cfg.confirm, ConfirmPolicy::Ask);
+        assert_eq!(cfg.mode, Mode::Background);
+        assert!(!cfg.drive_consent);
+        assert_eq!(cfg.scope.binding(), Some(TargetBinding { pid: 7, start_time: 9 }));
+
+        let full = client_config(
+            &SessionSpec {
+                mode: Mode::Drive,
+                target: None,
+            },
+            true,
+        );
+        assert_eq!(full.scope, CaptureScope::FullScreen { display: 1 });
+        assert!(full.drive_consent);
+    }
+}

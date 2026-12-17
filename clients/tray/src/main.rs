@@ -1,13 +1,20 @@
 //! Freefall tray app: a tray icon and a glass popover (QML), Rust underneath.
 //!
-//! `--self-test` loads the UI offscreen, prints `ok` and exits; `--version`
+//! With no arguments it runs the app until Quit: the brain (reused or
+//! started), the assistants with the desktop's own capture, accessibility
+//! and input, and the global keys. `--fake` runs it with core's fake
+//! backends instead (a fixture frame, no input).
+//!
+//! `--self-test` loads the UI offscreen (no brain, no global keys), checks
+//! the desktop's answers, prints `ok` and exits; `--version`
 //! prints the version; `--render <popover|overlay> <light|dark>
 //! <background.png> <out.png> [peak] [blur]` renders the popover, or the
 //! overlay's drops, pill, bubbles and ink, offscreen in one look, with
 //! the sheen at its peak everywhere and the floor for a blurred desktop when
-//! asked (for `scripts/contrast.py`). Anything else runs the app until Quit.
+//! asked (for `scripts/contrast.py`).
 
-use freefall_tray::app;
+use freefall_tray::launch::{self, Backends};
+use freefall_tray::{app, platform, ui};
 
 use std::env;
 use std::path::Path;
@@ -31,7 +38,8 @@ struct Render {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let argv: Vec<String> = env::args().collect();
+    let args: Vec<String> = argv.iter().skip(1).cloned().collect();
     let (self_test, render) = match args.first().map(String::as_str) {
         Some("--version") => {
             println!("freefall-tray {}", env!("CARGO_PKG_VERSION"));
@@ -45,14 +53,28 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
-        _ => (false, None),
+        Some("--fake") => {
+            ui::install(launch::launch(Backends::Fake));
+            platform::go_live();
+            (false, None)
+        }
+        Some(other) if other.starts_with("--") => {
+            eprintln!("freefall-tray: unknown argument {other} (--fake, --self-test, --version, --render)");
+            return ExitCode::FAILURE;
+        }
+        // No arguments, or Qt's own (such as -platform).
+        _ => {
+            ui::install(launch::launch(Backends::Real));
+            platform::go_live();
+            (false, None)
+        }
     };
     if (self_test || render.is_some()) && env::var_os("QT_QPA_PLATFORM").is_none() {
         // SAFETY: no other thread exists yet; Qt reads this when the app is created.
         unsafe { env::set_var("QT_QPA_PLATFORM", "offscreen") };
     }
 
-    let mut app = app::new_application();
+    let mut app = app::new_application(&argv);
     let mut engine = QQmlApplicationEngine::new();
     let (Some(mut app_ref), Some(mut engine_ref)) = (app.as_mut(), engine.as_mut()) else {
         eprintln!("freefall-tray: Qt did not start");
@@ -96,6 +118,13 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     if self_test {
+        // The desktop's answers, as the app would get them here.
+        let facts = platform::facts();
+        eprintln!("freefall-tray: {facts}");
+        if facts.platform == "offscreen" && (facts.blur != platform::BlurKind::TintOnly || !facts.companion_floats) {
+            eprintln!("freefall-tray: offscreen there is no blur and the companion floats");
+            return ExitCode::FAILURE;
+        }
         println!("ok");
         return ExitCode::SUCCESS;
     }

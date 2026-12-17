@@ -29,6 +29,20 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     let shaders = compile_shaders(&out);
     let layer_shell = layer_shell_qt();
+    let kwindowsystem = kwindowsystem();
+    // CI's Linux build must have both, or the app would quietly lose the
+    // floating companion (Wayland) and the blur.
+    println!("cargo::rerun-if-env-changed=FREEFALL_REQUIRE_KDE");
+    if env::var_os("FREEFALL_REQUIRE_KDE").is_some_and(|v| v == "1") {
+        assert!(
+            layer_shell.is_some(),
+            "FREEFALL_REQUIRE_KDE=1: LayerShellQt (and wayland-client.h) not found"
+        );
+        assert!(
+            kwindowsystem.is_some(),
+            "FREEFALL_REQUIRE_KDE=1: KF6 WindowSystem not found"
+        );
+    }
     let builder = CxxQtBuilder::new_qml_module(QmlModule::new("org.freefall.tray").qml_files(QML))
         .qrc_resources(["qml/icons/tray.svg", "qml/shadows/liquid.png", "qml/shadows/smoked.png"])
         .qrc(shaders)
@@ -38,13 +52,18 @@ fn main() {
         .file("src/app.rs")
         .file("src/ui.rs")
         .file("src/overlay.rs")
+        .file("src/desktop.rs")
         .cpp_file("src/app.cpp")
-        .cpp_file("src/overlay.cpp");
-    // SAFETY: only adds an include folder and a define for overlay.cpp.
+        .cpp_file("src/overlay.cpp")
+        .cpp_file("src/desktop.cpp");
+    // SAFETY: only adds include folders and defines for the C++ files.
     let builder = unsafe {
         builder.cc_builder(|cc| {
             if let Some(include) = &layer_shell {
                 cc.include(include).define("FREEFALL_LAYER_SHELL", None);
+            }
+            if let Some(include) = &kwindowsystem {
+                cc.include(include).define("FREEFALL_KWINDOWSYSTEM", None);
             }
         })
     };
@@ -54,10 +73,35 @@ fn main() {
         // To ask the compositor whether it offers the layer shell.
         println!("cargo::rustc-link-lib=wayland-client");
     }
+    if kwindowsystem.is_some() {
+        // KWindowEffects (blur behind) and xdg-activation tokens.
+        println!("cargo::rustc-link-lib=KF6WindowSystem");
+    }
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         // SetWindowDisplayAffinity
         println!("cargo::rustc-link-lib=user32");
     }
+}
+
+/// KF6 WindowSystem's include folder (KDE's kwindowsystem), on Linux: KWin's
+/// blur behind the glass and activation tokens. Without it the glass is tint
+/// only. `KWINDOWSYSTEM_INCLUDE` points elsewhere; empty builds without it.
+fn kwindowsystem() -> Option<PathBuf> {
+    println!("cargo::rerun-if-env-changed=KWINDOWSYSTEM_INCLUDE");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
+        return None;
+    }
+    let folders = match env::var("KWINDOWSYSTEM_INCLUDE") {
+        Ok(folder) if folder.is_empty() => return None,
+        Ok(folder) => vec![PathBuf::from(folder)],
+        Err(_) => vec![
+            PathBuf::from("/usr/include/KF6/KWindowSystem"),
+            PathBuf::from("/usr/local/include/KF6/KWindowSystem"),
+        ],
+    };
+    folders
+        .into_iter()
+        .find(|folder| folder.join("KWindowEffects").is_file())
 }
 
 /// LayerShellQt's include folder (KDE's layer-shell-qt), on Linux, where

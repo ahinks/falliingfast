@@ -21,8 +21,16 @@ Glass {
     property real brainSeconds: 10
     // A screen reader or other assistive technology is on: no countdown.
     property bool assistiveTech: false
-    // The whole question is shown (after "Show all").
+    // Asks the platform whether one is on: when the pill appears and at
+    // every tick of the countdown, since a screen reader may turn on (or
+    // first ask, on Windows) while it counts. Once on, the pill waits.
+    property var assistiveCheck: () => false
+    // The whole question is shown (after "Show all"), scrolling past this
+    // height.
     property bool expanded: false
+    property int maxSummaryHeight: 220
+    // Buttons under the question (in the popover, which is narrow).
+    property bool stacked: false
 
     // A setting that is not a positive number is the default (10 s).
     readonly property real seconds: {
@@ -55,7 +63,16 @@ Glass {
     Accessible.name: (numbered ? "Assistant " + number + " asks: " : "Freefall asks: ") + summary
     Accessible.description: assistiveTech ? "Waiting for your answer. Approve or Cancel." : "Approve or Cancel. No answer in " + Math.ceil(seconds) + " seconds means Cancel."
 
-    Component.onCompleted: pill.Accessible.announce(pill.Accessible.name, Accessible.Assertive)
+    function checkAssistiveTech() {
+        const ask = assistiveCheck;
+        if (!assistiveTech && ask())
+            assistiveTech = true;
+    }
+
+    Component.onCompleted: {
+        checkAssistiveTech();
+        pill.Accessible.announce(pill.Accessible.name, Accessible.Assertive);
+    }
 
     HoverHandler {
         id: hover
@@ -71,6 +88,9 @@ Glass {
         running: pill.visible && !pill.hovered && !pill.done && !pill.assistiveTech
         onRunningChanged: last = Date.now()
         onTriggered: {
+            pill.checkAssistiveTech();
+            if (pill.assistiveTech)
+                return;
             const now = Date.now();
             pill.remaining = Math.max(0, pill.remaining - (now - last) / 1000);
             last = now;
@@ -79,12 +99,14 @@ Glass {
         }
     }
 
-    RowLayout {
+    GridLayout {
         id: row
         anchors.verticalCenter: parent.verticalCenter
         x: 12
         width: pill.width - 24
-        spacing: 12
+        columns: pill.stacked ? 2 : 3
+        columnSpacing: 12
+        rowSpacing: 10
 
         // The countdown ring, with the seconds left in it.
         Item {
@@ -149,18 +171,31 @@ Glass {
                 font.weight: Font.DemiBold
             }
 
-            Text {
-                id: summaryText
-                objectName: "summary"
+            // The question; when expanded, a long one scrolls.
+            Flickable {
+                id: summaryView
+                objectName: "summaryView"
                 Layout.fillWidth: true
-                Layout.preferredWidth: Math.min(300, implicitWidth)
-                text: pill.summary
-                color: pill.theme.text
-                font.pixelSize: 14
-                font.weight: Font.DemiBold
-                wrapMode: Text.Wrap
-                maximumLineCount: pill.expanded ? 1000 : 3
-                elide: pill.expanded ? Text.ElideNone : Text.ElideRight
+                Layout.preferredWidth: Math.min(300, summaryText.implicitWidth)
+                Layout.preferredHeight: Math.min(pill.maxSummaryHeight, summaryText.height)
+                contentWidth: width
+                contentHeight: summaryText.height
+                clip: true
+                interactive: contentHeight > height
+                boundsBehavior: Flickable.StopAtBounds
+
+                Text {
+                    id: summaryText
+                    objectName: "summary"
+                    width: summaryView.width
+                    text: pill.summary
+                    color: pill.theme.text
+                    font.pixelSize: 14
+                    font.weight: Font.DemiBold
+                    wrapMode: Text.Wrap
+                    maximumLineCount: pill.expanded ? 1000 : 3
+                    elide: pill.expanded ? Text.ElideNone : Text.ElideRight
+                }
             }
 
             Text {
@@ -181,22 +216,28 @@ Glass {
             }
         }
 
-        PillButton {
-            objectName: "cancel"
-            label: "Cancel"
-            fill: pill.theme.button
-            rim: pill.theme.buttonRim
-            textColor: pill.theme.text
-            onActivated: pill.answer(false)
-        }
+        RowLayout {
+            Layout.columnSpan: pill.stacked ? 2 : 1
+            Layout.alignment: Qt.AlignRight | Qt.AlignVCenter
+            spacing: 12
 
-        PillButton {
-            objectName: "approve"
-            label: "Approve"
-            fill: pill.theme.approve
-            rim: "transparent"
-            textColor: pill.theme.approveText
-            onActivated: pill.answer(true)
+            PillButton {
+                objectName: "cancel"
+                label: "Cancel"
+                fill: pill.theme.button
+                rim: pill.theme.buttonRim
+                textColor: pill.theme.text
+                onActivated: pill.answer(false)
+            }
+
+            PillButton {
+                objectName: "approve"
+                label: "Approve"
+                fill: pill.theme.approve
+                rim: "transparent"
+                textColor: pill.theme.approveText
+                onActivated: pill.answer(true)
+            }
         }
     }
 

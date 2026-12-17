@@ -10,11 +10,18 @@ pub mod brain;
 pub mod capture;
 pub mod coordinator;
 pub mod cue;
+// As for `overlay`.
+#[allow(clippy::missing_safety_doc)]
+pub mod desktop;
+pub mod launch;
 pub mod lease;
 // cxx-qt's wrappers of the bridge's unsafe functions drop their `# Safety`
 // docs (the declarations have them), and the bridge takes no attributes.
 #[allow(clippy::missing_safety_doc)]
 pub mod overlay;
+// Its blur takes a raw window pointer, as the bridges do.
+#[allow(clippy::missing_safety_doc)]
+pub mod platform;
 pub mod platform_flags;
 pub mod secrets;
 pub mod settings;

@@ -9,7 +9,9 @@
 //! assistants cost nothing.
 
 use std::collections::HashMap;
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::{Capture, Frame};
@@ -142,7 +144,7 @@ impl Capture for Handle {
 }
 
 /// Opens the capture source for the full screen (None) or for one app.
-pub type OpenCapture = Box<dyn FnMut(Option<TargetBinding>) -> Result<Box<dyn Capture + Send>, String>>;
+pub type OpenCapture = Box<dyn FnMut(Option<TargetBinding>) -> Result<Box<dyn Capture + Send>, String> + Send>;
 
 /// The open streams: at most one for the full screen and one per bound app.
 /// A stream opens when the first assistant needs it and closes when the last
@@ -174,6 +176,83 @@ impl Captures {
         };
         self.live.insert(app, Arc::downgrade(&shared));
         Ok(shared)
+    }
+}
+
+// ------------------------------------------------------------------ a source on its own thread
+
+/// Opens a capture source on the thread that makes it.
+pub type OpenSource = Box<dyn FnOnce() -> Result<Box<dyn Capture>, String> + Send>;
+
+enum Ask {
+    Displays(Sender<Vec<DisplayInfo>>),
+    Bounds(u32, Sender<Option<[f64; 4]>>),
+    Windows(Sender<Vec<WindowInfo>>),
+    Grab(u32, CapturePlan, Sender<Result<Frame, String>>),
+}
+
+/// A capture source that lives on a thread of its own: the platform's
+/// sources may hold objects that must stay on the thread that made them
+/// (COM on Windows), and opening one may wait for the user (the screen
+/// sharing portal on Wayland). It opens on that thread at once; whoever asks
+/// meanwhile waits for it, and a source that failed to open answers every
+/// grab with its error. The thread sleeps between asks and ends with the
+/// last handle.
+pub fn on_own_thread(open: OpenSource) -> Box<dyn Capture + Send> {
+    let (tx, rx) = channel::<Ask>();
+    let serve = move || {
+        let mut source = open();
+        for ask in rx {
+            // A closed reply channel is an asker that gave up: nothing to do.
+            match (&mut source, ask) {
+                (Ok(s), Ask::Displays(reply)) => drop(reply.send(s.displays())),
+                (Ok(s), Ask::Bounds(display, reply)) => drop(reply.send(s.display_bounds(display))),
+                (Ok(s), Ask::Windows(reply)) => drop(reply.send(s.windows())),
+                (Ok(s), Ask::Grab(display, plan, reply)) => drop(reply.send(s.grab(display, &plan))),
+                (Err(_), Ask::Displays(reply)) => drop(reply.send(Vec::new())),
+                (Err(_), Ask::Bounds(_, reply)) => drop(reply.send(None)),
+                (Err(_), Ask::Windows(reply)) => drop(reply.send(Vec::new())),
+                (Err(e), Ask::Grab(_, _, reply)) => drop(reply.send(Err(e.clone()))),
+            }
+        }
+    };
+    let started = thread::Builder::new().name("capture".into()).spawn(serve);
+    Box::new(Threaded {
+        tx,
+        failed: started.err().map(|e| format!("the capture could not start: {e}")),
+    })
+}
+
+struct Threaded {
+    tx: Sender<Ask>,
+    failed: Option<String>,
+}
+
+impl Threaded {
+    fn ask<T>(&self, ask: impl FnOnce(Sender<T>) -> Ask) -> Option<T> {
+        let (reply, answer) = channel();
+        self.tx.send(ask(reply)).ok()?;
+        answer.recv().ok()
+    }
+}
+
+impl Capture for Threaded {
+    fn displays(&self) -> Vec<DisplayInfo> {
+        self.ask(Ask::Displays).unwrap_or_default()
+    }
+    fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+        self.ask(|reply| Ask::Bounds(display, reply)).flatten()
+    }
+    fn windows(&self) -> Vec<WindowInfo> {
+        self.ask(Ask::Windows).unwrap_or_default()
+    }
+    fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+        if let Some(e) = &self.failed {
+            return Err(e.clone());
+        }
+        let plan = plan.clone();
+        self.ask(|reply| Ask::Grab(display, plan, reply))
+            .unwrap_or_else(|| Err("the capture stopped".into()))
     }
 }
 
@@ -352,5 +431,61 @@ mod tests {
         let handle = shared.handle();
         assert_eq!(handle.display_bounds(1), Some([0.0, 0.0, 1280.0, 800.0]));
         assert!(handle.windows().is_empty() && handle.displays().is_empty());
+    }
+
+    /// Not `Send` (an `Rc`), and it checks it is used where it was made.
+    struct Pinned(std::rc::Rc<thread::ThreadId>);
+
+    impl Capture for Pinned {
+        fn displays(&self) -> Vec<DisplayInfo> {
+            vec![DisplayInfo {
+                id: 1,
+                width_pt: 1280.0,
+                height_pt: 800.0,
+                scale: 1.0,
+                origin: [0.0, 0.0],
+            }]
+        }
+        fn display_bounds(&self, _display: u32) -> Option<[f64; 4]> {
+            Some([0.0, 0.0, 1280.0, 800.0])
+        }
+        fn windows(&self) -> Vec<WindowInfo> {
+            Vec::new()
+        }
+        fn grab(&mut self, _display: u32, _plan: &CapturePlan) -> Result<Frame, String> {
+            if *self.0 != thread::current().id() {
+                return Err("used away from its thread".into());
+            }
+            Ok(Frame {
+                jpeg: vec![1],
+                width: 2,
+                height: 2,
+                owner: None,
+            })
+        }
+    }
+
+    #[test]
+    fn a_source_on_its_own_thread_stays_there_and_a_failed_open_answers_every_grab() {
+        let open: OpenSource =
+            Box::new(|| Ok(Box::new(Pinned(std::rc::Rc::new(thread::current().id()))) as Box<dyn Capture>));
+        let mut source = on_own_thread(open);
+        let asked_from = thread::spawn(move || {
+            assert_eq!(source.displays().len(), 1);
+            assert_eq!(source.display_bounds(1), Some([0.0, 0.0, 1280.0, 800.0]));
+            source.grab(1, &plan(0.0))
+        });
+        assert_eq!(asked_from.join().expect("asker").map(|f| f.jpeg), Ok(vec![1]));
+
+        let mut broken = on_own_thread(Box::new(|| Err("the user said no".to_string())));
+        assert!(broken.displays().is_empty());
+        assert_eq!(
+            broken.grab(1, &plan(0.0)).map(|f| f.jpeg),
+            Err("the user said no".to_string())
+        );
+        assert_eq!(
+            broken.grab(1, &plan(0.0)).map(|f| f.jpeg),
+            Err("the user said no".to_string())
+        );
     }
 }
