@@ -1,0 +1,63 @@
+"""What one task has used: model calls, tokens and cost, as the providers
+reported them. A number nobody reported stays unknown (None); nothing is
+estimated and there is no price table."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+POINTERS = ("dexter", "vlm")
+
+
+@dataclass
+class TaskUsage:
+    model_calls: int = 0
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cost_usd: float | None = None
+    pointer: str | None = None  # the pointer lane that ran, if one did
+
+    def add_call(self, timing) -> None:
+        """One finished model call; `timing` is the provider's StreamTiming (or None)."""
+        self.model_calls += 1
+        for field in ("input_tokens", "output_tokens", "cost_usd"):
+            value = getattr(timing, field, None)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                setattr(self, field, (getattr(self, field) or 0) + value)
+
+    def note_pointer(self, name: str) -> None:
+        if name in POINTERS:
+            self.pointer = name
+
+    def wire(self, elapsed_ms: int, instant: bool) -> dict:
+        """The `usage` object of `task.updated`: unknown numbers are left out."""
+        out: dict = {"model_calls": self.model_calls, "elapsed_ms": max(0, int(elapsed_ms)), "instant": instant}
+        for field in ("input_tokens", "output_tokens", "cost_usd", "pointer"):
+            if (value := getattr(self, field)) is not None:
+                out[field] = value
+        return out
+
+
+class TaskRun:
+    """One task's usage and wall time, across every run of it (a re-activated
+    task keeps adding to the same numbers)."""
+
+    def __init__(self, clock, instant: bool) -> None:
+        self.clock = clock
+        self.usage = TaskUsage()
+        self.instant = instant
+        self.elapsed_s = 0.0
+        self.started: float | None = None
+
+    def start(self, instant: bool) -> None:
+        self.instant = instant
+        self.started = self.clock.now()
+
+    def finish(self) -> None:
+        if self.started is not None:
+            self.elapsed_s += self.clock.now() - self.started
+            self.started = None
+
+    def wire(self) -> dict:
+        running = self.clock.now() - self.started if self.started is not None else 0.0
+        return self.usage.wire((self.elapsed_s + running) * 1000, self.instant)

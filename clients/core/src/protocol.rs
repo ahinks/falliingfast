@@ -395,6 +395,27 @@ pub struct TaskUpdated {
     pub task_id: Value,
     pub state: String,
     pub title: String,
+    /// What the task has used so far (cumulative). Absent from older brains.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TaskUsage>,
+}
+
+/// Cumulative use of one task. Tokens and cost are present only when the
+/// provider reported them; nothing is estimated.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TaskUsage {
+    pub model_calls: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    pub elapsed_ms: u64,
+    pub instant: bool,
+    /// "dexter" or "vlm": the pointer lane that ran, if one did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer: Option<String>,
 }
 
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.

@@ -28,6 +28,7 @@ from ..decide import Question, get_decider
 from ..providers import get_provider
 from ..redact import redact
 from ..tasks import TaskStore
+from ..usage import TaskRun
 from ..elements import ElementStore
 from ..types import Frame
 from .dispatch import DryRunOnly, SessionBrain, WireGate, WireSink, scripted
@@ -214,6 +215,7 @@ class Session:
         # the app with memory.set. Held in this session only, never written
         # here; it reaches only the planner prompt.
         self.memory = ""
+        self.runs = {}  # task id -> TaskRun: usage and time of tasks run in this session
         self.user_tasks = set()  # task ids the user started in the app (origin "user")
         self.displays = {}  # display id -> session.create display info (origin, size in points)
         self.last_scroll = None  # (brain clock, dx, dy) of the last scroll that ran: "again"
@@ -565,7 +567,7 @@ class Session:
     def describe(self, t):
         if t is None:
             raise ValueError("unknown task")
-        return dict(
+        out = dict(
             task_id=t.id,
             title=t.title,
             state="stopped" if t.id in self.stopped else t.status,
@@ -574,6 +576,19 @@ class Session:
             # memory keeps only these, never a task the model added.
             origin="user" if t.id in self.user_tasks else "model",
         )
+        if run := self.runs.get(t.id):
+            out["usage"] = run.wire()
+        return out
+
+    def begin_run(self, t, instant):
+        """Start (or resume) counting this task's usage; returns its TaskUsage."""
+        run = self.runs.setdefault(t.id, TaskRun(self.clock, instant))
+        run.start(instant)
+        return run.usage
+
+    def end_run(self, t):
+        if run := self.runs.get(t.id):
+            run.finish()
 
     async def publish_tasks(self):
         for t in self.tasks.list():
@@ -721,6 +736,7 @@ class Session:
             self.telemetry.event("task_start", task_id=t.id, mode=self.mode)
         if user:
             self.user_tasks.add(t.id)
+        b.usage = self.begin_run(t, instant=False)
         self.stopped.discard(t.id)
         self.current = t.id
         self.job = asyncio.create_task(self.plan(b, t))
@@ -775,6 +791,7 @@ class Session:
         except Exception as exc:
             await self.task_crashed(t, exc)
         self.tasks.done(t.id)
+        self.end_run(t)
         self.current = None
         await self.publish_tasks()
         await self.label("Listening")
@@ -804,6 +821,7 @@ class Session:
             self.user_tasks.add(t.id)
         if self.telemetry:
             self.telemetry.event("task_start", task_id=t.id, mode=self.mode, instant=intent.kind)
+        self.begin_run(t, instant=True)
         self.stopped.discard(t.id)
         self.current = t.id
         self.job = asyncio.create_task(self.run_instant(t, intent, decider))
@@ -858,6 +876,7 @@ class Session:
         except Exception as exc:
             await self.task_crashed(t, exc)
         self.tasks.done(t.id)
+        self.end_run(t)
         self.current = None
         await self.publish_tasks()
         await self.label("Listening")
@@ -1019,6 +1038,7 @@ class Session:
         if self.current:
             self.stopped.add(self.current)
             self.tasks.done(self.current)
+            self.end_run(self.tasks.get(self.current))
             self.current = None
         self.stopping = False
         if notify:

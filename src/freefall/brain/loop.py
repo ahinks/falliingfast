@@ -43,6 +43,7 @@ from ..safety.killswitch import KillSwitch
 from ..tasks import TaskStore
 from ..telemetry import Telemetry
 from ..types import Frame
+from ..usage import TaskUsage
 from ..platforms import resolve_platform
 from .prompt import build_context, system_prompt
 
@@ -240,6 +241,7 @@ class Brain:
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
         self._turn_mutated = False
         self.last_point = None  # PointResult of the last `point` line
+        self.usage = TaskUsage()  # model calls, tokens and cost so far (the session may share one across runs)
         self._inspected = False  # guide: this turn asked to inspect, so another turn follows
         self._showed = False  # guide: this turn had a line that was not refused
         self._refused_turn = False  # background: a global shortcut was refused, skip the rest of the turn
@@ -586,6 +588,7 @@ class Brain:
             return last is t and t.extra.get("verdict") != "deny" and not t.extra.get("error")
 
         instruction = cmd.args["text"]
+        self.usage.note_pointer(self.pointer.name)
         self.print(f"point: {instruction!r} -> {self.pointer.name}")
         result = await self.pointer.point(
             instruction,
@@ -873,6 +876,7 @@ class Brain:
         ttft = None
         if pt is not None and pt.first_token_at is not None:
             ttft = (pt.first_token_at - pt.request_start) * 1000
+        self.usage.add_call(pt)
         self._log(
             "turn_done",
             turn=turn,

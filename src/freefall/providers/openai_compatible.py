@@ -103,9 +103,13 @@ class OpenAICompatibleProvider:
                     yield text
             usage = ev.get("usage")
             if usage:
-                self.timing.input_tokens = usage.get("prompt_tokens")
-                self.timing.output_tokens = usage.get("completion_tokens")
+                self.read_usage(usage)
         self.timing.mark_done()
+
+    def read_usage(self, usage: dict) -> None:
+        """Copy the stream's `usage` object into `self.timing`."""
+        self.timing.input_tokens = usage.get("prompt_tokens")
+        self.timing.output_tokens = usage.get("completion_tokens")
 
 
 def is_ollama(vendor: str, base_url: str) -> bool:

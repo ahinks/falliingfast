@@ -26,6 +26,12 @@ class OpenRouterProvider(OpenAICompatibleProvider):
         p["usage"] = {"include": True}
         return p
 
+    def read_usage(self, usage: dict) -> None:
+        super().read_usage(usage)
+        cost = usage.get("cost")  # credits charged, in USD; absent for free or unbilled calls
+        if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0:
+            self.timing.cost_usd = float(cost)
+
 
 async def list_models(base_url: str = "https://openrouter.ai/api/v1") -> list[dict]:
     """Public model list (no key needed)."""
