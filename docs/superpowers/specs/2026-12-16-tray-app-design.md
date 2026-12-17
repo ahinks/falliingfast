@@ -291,11 +291,14 @@ shadow. They differ in tokens:
 | Rim | 1 px, bright, brighter at the top | 1 px hairline `rgba(255,255,255,0.08..0.14)` |
 | Shadow | soft | deep `0 24px 60px rgba(0,0,0,0.55)` |
 | Text | dark | `#f4f4f7`, secondary `#b9bbc8` |
-| Accent | cool highlight | warm orange `#ff7a44` (countdown ring, Now) |
+| Accent | deep purple `#6d28d9` (marks `#7c3aed`) | violet `#a78bfa` (marks `#8b5cf6`, fills `#7c3aed`) |
 | Motion | slow diagonal sheen (one pass about every 8 s) | soft glow and shimmer, same pace |
 
 Exact light values for Liquid Glass come from `Main.dc.html`; exact dark
 values from `Smoke.dc.html`. Animations pause when the window is hidden.
+
+Accent (owner decision, after the Task 11 renders): one deep purple in both
+looks replaces the orange; amber stays for waiting, red for stop and errors.
 
 Readability floor (owner decision, after the Task 10 renders): AA text
 contrast must hold over any wallpaper, including pure white or black, so a
