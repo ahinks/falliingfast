@@ -101,13 +101,65 @@ def test_run_phrases(text, name, values):
         "run the tests",
         "run workflow",
         "run workflow in Slack and send it",
-        "run workflow reply with name Ann",
         'run workflow reply with name "Ann" then click send',
         'run workflow reply with name "A" and name "B"',
         "run a workflow for my taxes please summarize",
     ],
 )
 def test_run_phrases_that_look_like_tasks_go_to_the_model(text):
+    assert instant.match(text) is None
+
+
+def test_run_with_one_unquoted_value_or_json():
+    m = instant.match("run workflow reply with Ann Lee")
+    assert m.values == (("", "Ann Lee"),)
+    assert instant.match('run workflow reply with "Ann"').values == (("", "Ann"),)
+    assert instant.match('run workflow reply with {"name": "Ann", "note": "hi"}').values == (
+        ("name", "Ann"),
+        ("note", "hi"),
+    )
+    for bad in ('run workflow reply with {"n": 3}', "run workflow reply with {oops", "run workflow reply with {}"):
+        assert instant.match(bad) is None, bad
+
+
+def test_single_value_fills_the_single_field_only(tmp_path):
+    w = store(tmp_path)
+    w.save("one", json.dumps(['type "Hi {{name}} {{name}}"']))
+    w.save("two", json.dumps(['type "{{a}} {{b}}"']))
+    w.save("none", json.dumps(["next tab"]))
+    assert w.run("one", {"": "Ann {{x}}"})[0].intent.text == "Hi Ann {{x}} Ann {{x}}"
+    with pytest.raises(WorkflowError, match=r"several fields \(a, b\).*JSON"):
+        w.run("two", {"": "x"})
+    with pytest.raises(WorkflowError, match="no field to fill"):
+        w.run("none", {"": "x"})
+    assert w.run("two", {"a": "1", "b": "2"})[0].intent.text == "1 2"
+
+
+@pytest.mark.parametrize(
+    "text, kind, name",
+    [
+        ('save workflow Hello ["next tab"]', "wf_save", "hello"),
+        ("list workflows", "wf_list", ""),
+        ("List my workflows.", "wf_list", ""),
+        ("delete workflow Morning Report", "wf_delete", "morning-report"),
+    ],
+)
+def test_management_phrases(text, kind, name):
+    m = instant.match(text)
+    assert m.kind == kind and m.text == name
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "save workflow x",
+        "save this workflow for later",
+        "list workflows in Notes",
+        "delete workflow x and y please do it",
+        "delete the workflow in Slack",
+    ],
+)
+def test_management_phrases_that_look_like_tasks_go_to_the_model(text):
     assert instant.match(text) is None
 
 
@@ -122,7 +174,7 @@ class Fake:
     def __init__(self, ws, screen):
         self.ws, self.screen = ws, screen
         self.commands, self.queries, self.fail = [], 0, {}
-        self.errors = []
+        self.errors, self.said = [], []
         self.task = asyncio.create_task(self.loop())
 
     async def loop(self):
@@ -140,6 +192,8 @@ class Fake:
                 self.queries += 1
                 els = self.screen() if callable(self.screen) else self.screen
                 await send(self.ws, "ax.result", query_id=d["query_id"], app="Fix", elements=els)
+            elif ev["type"] == "say":
+                self.said.append(d["text"])
             elif ev["type"] == "error":
                 self.errors.append(d["message"])
             elif ev["type"] == "task.updated":
@@ -315,5 +369,45 @@ def test_unknown_workflow_and_missing_capability_say_so(tmp_path):
             await fake.say("run workflow c")
             await fake.done()
             assert "cannot look up controls by name" in fake.errors[1] and fake.commands == []
+
+    asyncio.run(run())
+
+
+def test_save_list_delete_by_phrase_run_nothing(tmp_path):
+    async def run():
+        async with client(tmp_path) as (fake, s):
+            await fake.say('save workflow Demo ["next tab", "type \\"hi {{who}}\\""]')
+            await fake.done()
+            assert any("Saved workflow demo with 2 steps." in t for t in fake.said)
+            assert Workflows(tmp_path / "workflows.json").list()[0]["name"] == "demo"
+            await fake.say("list workflows")
+            await fake.done()
+            assert "Saved workflows: demo." in fake.said[-1]
+            await fake.say("run workflow demo with Ann")
+            await fake.done()
+            assert fake.lines == ["press control+tab", 'type "hi Ann"']
+            await fake.say("delete workflow demo")
+            await fake.done()
+            assert "Deleted workflow demo." in fake.said[-1]
+            await fake.say("delete workflow demo")
+            await fake.done()
+            assert "No saved workflow named demo." in fake.said[-1]
+            await fake.say("list workflows")
+            await fake.done()
+            assert "No saved workflows yet." in fake.said[-1] and not fake.errors
+
+    asyncio.run(run())
+
+
+def test_save_by_phrase_refuses_nine_steps_and_bad_names(tmp_path):
+    async def run():
+        async with client(tmp_path) as (fake, s):
+            await fake.say("save workflow nine " + json.dumps(["next tab"] * 9))
+            await fake.done()
+            assert "at most 8" in fake.errors[0]
+            await fake.say('save workflow Bad_Name ["next tab"]')
+            await fake.done()
+            assert "name" in fake.errors[1]
+            assert Workflows(tmp_path / "workflows.json").list() == [] and fake.commands == []
 
     asyncio.run(run())

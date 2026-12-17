@@ -12,8 +12,10 @@
     again | a little more      -> within 15 s of a scroll: the same scroll
                                   (a little more: half of it)
     another page | one more page -> the same scroll again within 15 s, else one page down
-    run workflow <name> [with <field> "<value>" [and ...]]
+    run workflow <name> [with <value> | <field> "<value>" [and ...] | {json}]
                                -> a saved workflow (workflows.py), replayed without a model
+    save workflow <name> [<steps JSON array>] | list workflows | delete workflow <name>
+                               -> manage saved workflows; nothing runs
 
 A match becomes ordinary command lines. The session runs them through the
 safety gate and its mode (dry-run, background, drive) exactly like lines a
@@ -25,6 +27,7 @@ needed for a match.
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from dataclasses import dataclass
@@ -70,6 +73,10 @@ _WORKFLOW = re.compile(
 _FIELD_VALUE = r"([a-z][a-z0-9_]{0,31})\s+(?:\"([^\"\n]*)\"|“([^”\n]*)”)"
 _FIELD_VALUES = re.compile(rf"^{_FIELD_VALUE}(?:\s*(?:,|,?\s+and)\s+{_FIELD_VALUE})*$", re.I)
 _FIELD_VALUE_ITER = re.compile(_FIELD_VALUE, re.I)
+_WF_SAVE = re.compile(r"^save\s+workflow\s+([^\s\[]{1,60})\s+(\[.*\])$", re.I)
+_WF_LIST = re.compile(r"^list\s+(?:my\s+|saved\s+|the\s+)?workflows$", re.I)
+_WF_DELETE = re.compile(r"^delete\s+(?:the\s+|my\s+)?workflow\s+([\w -]{1,60})$", re.I)
+MAX_SAVE_CHARS = 4000
 _TAB = re.compile(r"^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?(next|previous|prev)\s+tab$", re.I)
 _ZOOM = re.compile(r"^zoom\s+(in|out)$", re.I)
 _CLICK = re.compile(r"^(double[\s-]?click|right[\s-]?click|click)(?:\s+(?:here|there|it|that))?$", re.I)
@@ -86,7 +93,7 @@ class InstantError(ValueError):
 
 @dataclass(frozen=True)
 class Intent:
-    kind: str  # open | scroll | press | click | type | repeat | workflow
+    kind: str  # open | scroll | press | click | type | repeat | workflow | wf_save | wf_list | wf_delete
     text: str = ""  # open: the name; type: the text
     keys: tuple[str, ...] = ()
     dx: int = 0
@@ -95,7 +102,8 @@ class Intent:
     count: int = 1
     scale: float = 1.0  # repeat: 1 = again, 0.5 = a little more
     pages: float = 0.0  # scroll: signed pages (down > 0); plan() turns it into pixels of the frame
-    values: tuple[tuple[str, str], ...] = ()  # workflow: (field, value) pairs; text is the workflow name
+    values: tuple[tuple[str, str], ...] = ()  # workflow: (field, value) pairs; field "" is the single field
+    payload: str = ""  # wf_save: the steps JSON; text is the workflow name
 
 
 def _clean(text: str) -> str:
@@ -114,6 +122,33 @@ def _quoted(s: str) -> str | None:
     return None
 
 
+def _workflow_name(raw: str) -> str | None:
+    name = re.sub(r"\s+", "-", raw.strip().lower())
+    if not WORKFLOW_NAME.match(name) or len(name.split("-")) > 4 or _TASKY.search(raw):
+        return None
+    return name
+
+
+def _run_values(tail: str) -> tuple[tuple[str, str], ...]:
+    """The values after `with`: field "value" pairs, a JSON object of strings,
+    or one value for the workflow's single field (field ""). () is no match."""
+    if _FIELD_VALUES.match(tail):
+        pairs = tuple((f.lower(), a if a is not None else b) for f, a, b in _FIELD_VALUE_ITER.findall(tail))
+        return pairs if len({f for f, _ in pairs}) == len(pairs) else ()
+    if re.match(r"^[a-z][a-z0-9_]*\s+[\"“]", tail, re.I):
+        return ()  # a field "value" list that is not a clean one: the model reads it
+    if tail.startswith("{"):
+        try:
+            obj = json.loads(tail)
+        except ValueError:
+            return ()
+        ok = isinstance(obj, dict) and obj and all(isinstance(k, str) and isinstance(v, str) for k, v in obj.items())
+        return tuple(obj.items()) if ok else ()
+    if len(tail) >= 2 and tail[0] == tail[-1] and tail[0] in "\"'":
+        tail = tail[1:-1]
+    return (("", tail),) if tail else ()
+
+
 def match(
     text: str,
     *,
@@ -127,7 +162,10 @@ def match(
     session; "again" and "a little more" match only within 15 s of it.
     `platform` (session.create; None: the brain's own OS): zoom uses ctrl off macOS.
     """
-    if not isinstance(text, str) or "\n" in text.strip() or len(text) > MAX_TYPE_CHARS + 16:
+    if not isinstance(text, str) or "\n" in text.strip():
+        return None
+    limit = MAX_SAVE_CHARS if text.lstrip()[:5].lower() == "save " else MAX_TYPE_CHARS + 16
+    if len(text) > limit:
         return None
     s = _clean(text)
     if not s:
@@ -169,21 +207,25 @@ def match(
 
     m = _WORKFLOW.match(s)
     if m:
-        name = re.sub(r"\s+", "-", (m.group(1) or m.group(2)).strip().lower())
-        if not WORKFLOW_NAME.match(name) or len(name.split("-")) > 4 or _TASKY.search(m.group(1) or m.group(2)):
+        name = _workflow_name(m.group(1) or m.group(2))
+        if name is None:
             return None
         values: tuple[tuple[str, str], ...] = ()
         if m.group(3):
-            tail = m.group(3).strip()
-            if not _FIELD_VALUES.match(tail):
-                return None
-            values = tuple(
-                (f.lower(), a if a is not None else b)
-                for f, a, b in ((g[0], g[1], g[2]) for g in _FIELD_VALUE_ITER.findall(tail))
-            )
-            if len({f for f, _ in values}) != len(values):
+            values = _run_values(m.group(3).strip())
+            if not values:
                 return None
         return Intent("workflow", text=name, values=values)
+
+    m = _WF_SAVE.match(s)
+    if m:
+        return Intent("wf_save", text=m.group(1).lower(), payload=m.group(2))
+    if _WF_LIST.match(s):
+        return Intent("wf_list")
+    m = _WF_DELETE.match(s)
+    if m:
+        name = _workflow_name(m.group(1))
+        return Intent("wf_delete", text=name) if name else None
 
     m = _SCROLL.match(low)
     if m:
@@ -293,7 +335,7 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
         return ["type " + quote(intent.text)]
     if k == "open":
         return ["open " + quote(intent.text)]
-    if k == "workflow":
+    if k in ("workflow", "wf_save", "wf_list", "wf_delete"):
         raise InstantError("a workflow is played step by step (workflows.py)")
     if k == "click":
         if pointer is None:

@@ -849,19 +849,38 @@ class Session:
         )
         return self.INSTANT_ERRORS.get(why.split(":")[0], why)
 
+    @staticmethod
+    def manage_workflows(store, intent):
+        """save, list or delete a workflow; the sentence to say. Runs nothing."""
+        name = intent.text
+        if intent.kind == "wf_save":
+            store.save(name, intent.payload)
+            return f"Saved workflow {name} with {len(json.loads(intent.payload))} steps."
+        if intent.kind == "wf_delete":
+            return f"Deleted workflow {name}." if store.delete(name) else f"No saved workflow named {name}."
+        names = store.names()
+        return "Saved workflows: " + ", ".join(names) + "." if names else "No saved workflows yet."
+
     async def run_instant(self, t, intent, decider=None):
         """The matched lines go through the same safety gate, mode checks and
         client acknowledgements as a model's lines; no model is called."""
         try:
             async with asyncio.timeout(self.cfg.max_seconds):
                 await self.fresh()
+                store = Workflows(Path(self.cfg.data_dir).expanduser() / "workflows.json")
+                if intent.kind in ("wf_save", "wf_list", "wf_delete"):
+                    await self.emit("say", text=self.manage_workflows(store, intent))
+                    self.tasks.done(t.id)
+                    self.end_run(t.id)
+                    self.current = None
+                    await self.publish_tasks()
+                    await self.label("Listening")
+                    return
                 frame = self.ring.newest() or await self.ring.wait_first()
                 if frame is None:
                     raise instant.InstantError("No screen frame yet: Freefall needs Screen Recording to act.")
                 if intent.kind == "workflow":
-                    steps = Workflows(Path(self.cfg.data_dir).expanduser() / "workflows.json").run(
-                        intent.text, dict(intent.values), self.platform
-                    )
+                    steps = store.run(intent.text, dict(intent.values), self.platform)
                     b = self.brain(decider=decider, model=NoModel())
                     await self.publish_tasks()
                     why = await workflows.play(steps, self, b)

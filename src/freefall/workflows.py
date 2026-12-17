@@ -38,8 +38,8 @@ from .instant import Intent, InstantError, match, plan
 MAX_STEPS = 8
 MAX_STEP_CHARS = 200
 MAX_NAME_CHARS = 80
-WAIT_S = 1.0  # a bare `wait`
-WAIT_FOR_S = 10.0  # `wait for <name>` gives up after this
+WAIT_S = 0.4  # a bare `wait`
+WAIT_FOR_S = 4.0  # `wait for <name>` gives up after this
 POLL_S = 0.5
 
 _FIELD = re.compile(r"\{\{([a-z][a-z0-9_]{0,31})\}\}")
@@ -184,10 +184,24 @@ class Workflows:
             steps = [parse_step(t, platform) for t in texts]
         except WorkflowError:
             raise WorkflowError(f"The saved workflow {name} is damaged.") from None
-        return [fill_step(s, values or {}) for s in steps]
+        values = dict(values or {})
+        if "" in values:  # `run workflow x with <value>`: the workflow's one field
+            fields = sorted(set(_FIELD.findall(" ".join(texts))))
+            if len(fields) != 1:
+                raise WorkflowError(
+                    f"The workflow {name} has no field to fill."
+                    if not fields
+                    else f"The workflow {name} has several fields ({', '.join(fields)}). "
+                    "Give them as JSON: run workflow " + name + ' with {"' + fields[0] + '": "..."}'
+                )
+            values[fields[0]] = values.pop("")
+        return [fill_step(s, values) for s in steps]
 
     def list(self) -> list[dict]:
         return [{"name": n, "steps": list(t)} for n, t in sorted(self._load().items())]
+
+    def names(self) -> list[str]:
+        return sorted(self._load())
 
     def delete(self, name: str) -> bool:
         flows = self._load()
