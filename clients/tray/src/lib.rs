@@ -26,3 +26,4 @@ pub mod platform_flags;
 pub mod secrets;
 pub mod settings;
 pub mod ui;
+pub mod voice;

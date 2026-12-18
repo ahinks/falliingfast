@@ -238,6 +238,17 @@ Item {
             compare(findChild(popover, "mic").Accessible.name, "Listening");
         }
 
+        function test_the_header_says_listening_in_the_accent_while_the_microphone_is_open() {
+            popover.headline = "Ready";
+            compare(findChild(popover, "headline").text, "Ready");
+            popover.listening = true;
+            compare(findChild(popover, "headline").text, "Listening");
+            compare(findChild(popover, "headline").color, popover.theme.accent);
+            popover.listening = false;
+            compare(findChild(popover, "headline").text, "Ready");
+            verify(findChild(popover, "headline").color !== popover.theme.accent);
+        }
+
         function test_the_keyboard_answers_the_lowest_numbered_pill() {
             const asking = (aid, id) => ({
                     aid: aid,

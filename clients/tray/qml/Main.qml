@@ -76,9 +76,14 @@ Window {
             if (!overlay.focusLowestPill(token))
                 popoverWindow.toggle(token);
         }
-        // Listening shows in the popover (Task 13 sends the voice).
-        onTalkStarted: if (!popoverWindow.visible)
-            popoverWindow.open("")
+        // The microphone opens while the key is held, and shows in the
+        // popover's header and the tray icon while it is open.
+        onTalkStarted: {
+            backend.listenStart();
+            if (!popoverWindow.visible)
+                popoverWindow.open("");
+        }
+        onTalkEnded: backend.listenEnd()
         onStopPressed: backend.stopAll()
     }
 
@@ -143,7 +148,7 @@ Window {
         refusal: backend.refusal
         headline: backend.headline
         headlineTone: backend.headlineTone
-        listening: desktop.listening
+        listening: backend.listening
         keysProblem: desktop.keysProblem
         companionInside: !overlay.available
         companionNote: desktop.companionNote()
@@ -226,7 +231,7 @@ Window {
 
     Platform.SystemTrayIcon {
         visible: available
-        icon.source: "icons/tray.svg"
+        icon.source: backend.listening ? "icons/tray-listening.svg" : "icons/tray.svg"
         tooltip: "Freefall"
         onActivated: reason => {
             if (reason === Platform.SystemTrayIcon.Trigger)

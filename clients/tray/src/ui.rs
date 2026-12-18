@@ -33,6 +33,7 @@ use crate::overlay::{self, Mark, QtScreen};
 use crate::platform::App;
 use crate::platform_flags;
 use crate::settings::{self, Look, Settings};
+use crate::voice::{self, Voice};
 
 /// Every card says this while its brain is away (and the popover's headline).
 pub const BRAIN_DISCONNECTED: &str = "Brain disconnected";
@@ -40,6 +41,9 @@ pub const BRAIN_DISCONNECTED: &str = "Brain disconnected";
 pub const NO_APP_CHOSEN: &str = "Choose an app for Private mode first.";
 /// The app's own answer to "can you hear me" while the assistant is busy.
 pub const HEARD: &str = "Yes, I can hear you.";
+/// Speech that nothing can take to the brain: shown and spoken.
+pub const NOT_CONNECTED_YET: &str = "Brain disconnected. I cannot hear you yet.";
+pub const LOST_WHILE_LISTENING: &str = "Brain disconnected before I heard you. Say it again once it is back.";
 /// A card before its first task.
 pub const NO_TASK: &str = "No task yet";
 /// A tap on Drive while it is locked on this desktop (its real-desktop
@@ -264,6 +268,11 @@ pub struct Assistants {
     screens: Vec<DisplayInfo>,
     /// Where drops without a place rest (an index into `screens`).
     primary: usize,
+    /// The microphone and the speaker.
+    voice: Voice,
+    /// Assistants whose session is transcribing speech, one entry per
+    /// utterance sent and not yet answered.
+    awaiting: Vec<AssistantId>,
 }
 
 impl Assistants {
@@ -280,6 +289,8 @@ impl Assistants {
             refusal: None,
             screens: Vec::new(),
             primary: 0,
+            voice: Voice::none(),
+            awaiting: Vec::new(),
         };
         let first = ui.coordinator.selected();
         let spec = ui.spec_for(first);
@@ -287,7 +298,7 @@ impl Assistants {
         Ok(ui)
     }
 
-    /// A typed (or, from Task 13, spoken) request.
+    /// A typed or spoken request.
     pub fn submit(&mut self, text: &str, now: f64) {
         let text = text.trim();
         if text.is_empty() {
@@ -296,7 +307,7 @@ impl Assistants {
         self.refusal = None;
         if self.private && self.target.is_none() {
             // Without an app, a Private session would see the whole screen.
-            self.refusal = Some(NO_APP_CHOSEN.into());
+            self.refuse_aloud(NO_APP_CHOSEN);
             return;
         }
         match self.coordinator.route(text, None, now) {
@@ -312,9 +323,86 @@ impl Assistants {
                 }
             }
             Route::Queue(..) => {}
-            Route::Refuse(copy) => self.refusal = Some(copy.into()),
+            Route::Refuse(copy) => self.refuse_aloud(copy),
         }
         self.settle();
+    }
+
+    // ------------------------------------------------------------ voice
+
+    /// The microphone and the speaker (the app gives Qt's; until then there
+    /// is none).
+    pub fn set_voice(&mut self, voice: Voice) {
+        self.voice = voice;
+    }
+
+    /// Settings' "speak replies" changed.
+    pub fn set_speak_replies(&mut self, on: bool) {
+        self.voice.speaker().set_enabled(on);
+    }
+
+    /// A session is open, so speech can be turned into words.
+    pub fn connected(&self) -> bool {
+        self.slots.values().any(|s| s.connected == Some(true))
+    }
+
+    /// The microphone is open (the popover says "Listening").
+    pub fn listening(&self) -> bool {
+        self.voice.listening()
+    }
+
+    /// Push to talk is held: speech is cut off and the microphone opens.
+    pub fn listen(&mut self) {
+        self.refusal = None;
+        if let Err(e) = self.voice.listen() {
+            self.refuse_aloud(&format!("The microphone is not available. {e}"));
+        }
+    }
+
+    /// Push to talk was let go: the microphone closes and what it heard goes
+    /// to the first connected assistant's session to be turned into words;
+    /// they come back through `drain` and are routed like typed ones.
+    pub fn listen_end(&mut self) {
+        if !self.voice.listening() {
+            // Stopped while held: nothing was kept.
+            return;
+        }
+        let pcm = self.voice.finish();
+        let min = (voice::MIN_SPEECH.as_secs_f64() * f64::from(voice::SAMPLE_RATE)) as usize * 2;
+        if pcm.len() < min {
+            self.refuse_aloud(voice::NOT_HEARD);
+            return;
+        }
+        let first = self.slots.iter().find(|(_, s)| s.connected == Some(true));
+        let Some((id, slot)) = first else {
+            self.refuse_aloud(NOT_CONNECTED_YET);
+            return;
+        };
+        self.refusal = None;
+        slot.handle.send_audio(pcm);
+        slot.handle.end_audio(true);
+        self.awaiting.push(*id);
+    }
+
+    /// What the person said, in words: a stop word stops the selected
+    /// assistant, anything else is a request.
+    fn spoken(&mut self, words: &str, now: f64) {
+        if voice::is_stop(words) {
+            self.refusal = None;
+            let selected = self.coordinator.selected();
+            self.stop(selected, now);
+        } else {
+            self.submit(words, now);
+        }
+    }
+
+    /// Show `copy` where refusals show, and say it (the selected assistant's
+    /// voice): nothing a person asked for is dropped silently.
+    fn refuse_aloud(&mut self, copy: &str) {
+        self.refusal = Some(copy.into());
+        let selected = self.coordinator.selected();
+        self.voice.speaker().select(selected);
+        self.voice.speaker().say(selected, copy);
     }
 
     /// The mode switch. Drive only with the person's consent and Drive
@@ -358,6 +446,10 @@ impl Assistants {
     /// Stop on a card: its task is cancelled and its queue cleared (its
     /// session answers a waiting pill No).
     pub fn stop(&mut self, id: AssistantId, now: f64) {
+        self.awaiting.retain(|a| *a != id);
+        if id == self.coordinator.selected() {
+            self.voice.speaker().stop();
+        }
         if let Some(slot) = self.slots.get_mut(&id) {
             slot.waiting = None;
             slot.end_task();
@@ -366,10 +458,14 @@ impl Assistants {
         self.settle();
     }
 
-    /// Esc twice, Super+Esc or a spoken stop (Task 12 and 13 call this):
+    /// Esc twice or Super+Esc:
     /// every task stops, every queue clears, nobody holds input, every pill
     /// is answered No and every drawing goes.
     pub fn stop_all(&mut self, now: f64) {
+        // Nothing is heard or said any more.
+        self.awaiting.clear();
+        self.voice.cancel();
+        self.voice.speaker().stop();
         let handles = self.slots.values().map(|s| &s.handle);
         stop_everything(handles, &mut self.coordinator, &self.lease, now);
         for slot in self.slots.values_mut() {
@@ -457,6 +553,7 @@ impl Assistants {
     /// Apply what the assistants sent.
     pub fn drain(&mut self, now: f64) {
         let ids: Vec<AssistantId> = self.slots.keys().copied().collect();
+        let mut heard = Vec::new();
         for id in ids {
             // The slot can change (a reopen) or go while its events apply.
             while let Some(slot) = self.slots.get_mut(&id) {
@@ -469,10 +566,34 @@ impl Assistants {
                     continue;
                 }
                 slot.show(&event.event, was_busy, now);
+                match &event.event {
+                    AssistantEvent::Say(text) => {
+                        let selected = self.coordinator.selected();
+                        self.voice.speaker().select(selected);
+                        self.voice.speaker().say(id, text);
+                    }
+                    AssistantEvent::Transcript(text) => {
+                        if let Some(at) = self.awaiting.iter().position(|a| *a == id) {
+                            self.awaiting.remove(at);
+                            heard.push(text.clone());
+                        }
+                    }
+                    AssistantEvent::Disconnected => {
+                        let before = self.awaiting.len();
+                        self.awaiting.retain(|a| *a != id);
+                        if self.awaiting.len() != before {
+                            self.refuse_aloud(LOST_WHILE_LISTENING);
+                        }
+                    }
+                    _ => {}
+                }
                 if let Outcome::RunNext(request) = outcome {
                     self.start(id, request, now);
                 }
             }
+        }
+        for words in heard {
+            self.spoken(&words, now);
         }
         self.settle();
     }
@@ -940,6 +1061,8 @@ pub mod qobject {
         #[qproperty(i32, next_close_ms, READ, NOTIFY)]
         #[qproperty(QString, overlay, READ, NOTIFY)]
         #[qproperty(f64, confirm_seconds, READ, NOTIFY)]
+        /// The microphone is open (push to talk is held and recording).
+        #[qproperty(bool, listening, READ, NOTIFY)]
         type AssistantsModel = super::AssistantsModelRust;
 
         /// Start the brain and the first assistant (once).
@@ -983,6 +1106,14 @@ pub mod qobject {
         /// Esc twice, Super+Esc or a spoken stop: everything stops.
         #[qinvokable]
         fn stop_all(self: Pin<&mut AssistantsModel>);
+
+        /// Push to talk is held: open the microphone.
+        #[qinvokable]
+        fn listen_start(self: Pin<&mut AssistantsModel>);
+
+        /// Push to talk was let go: close it and send what it heard.
+        #[qinvokable]
+        fn listen_end(self: Pin<&mut AssistantsModel>);
 
         /// `id`'s drawings go now.
         #[qinvokable]
@@ -1049,6 +1180,7 @@ pub struct AssistantsModelRust {
     next_close_ms: i32,
     overlay: QString,
     confirm_seconds: f64,
+    listening: bool,
     ui: Option<Assistants>,
     /// From the start: applies changed Settings, lists apps.
     settings_changed: Option<SettingsChanged>,
@@ -1085,6 +1217,7 @@ impl Default for AssistantsModelRust {
             next_close_ms: -1,
             overlay: QString::default(),
             confirm_seconds: settings.confirm_countdown(),
+            listening: false,
             ui: None,
             settings_changed: None,
             apps: None,
@@ -1152,6 +1285,7 @@ impl qobject::AssistantsModel {
                         displays,
                     }) => {
                         assistants.set_screens(model.screens.clone(), model.primary);
+                        assistants.set_voice(Voice::qt(model.settings.speak_replies));
                         *displays.lock().unwrap_or_else(PoisonError::into_inner) = model.screens.clone();
                         let mut rust = model.as_mut().rust_mut();
                         rust.displays = Some(displays);
@@ -1181,6 +1315,20 @@ impl qobject::AssistantsModel {
         match self.as_mut().rust_mut().ui.as_mut() {
             Some(ui) => ui.submit(&text.to_string(), now),
             None => self.as_mut().rust_mut().offline = BRAIN_DISCONNECTED.into(),
+        }
+        self.publish();
+    }
+
+    fn listen_start(mut self: Pin<&mut Self>) {
+        if let Some(ui) = self.as_mut().rust_mut().ui.as_mut() {
+            ui.listen();
+        }
+        self.publish();
+    }
+
+    fn listen_end(mut self: Pin<&mut Self>) {
+        if let Some(ui) = self.as_mut().rust_mut().ui.as_mut() {
+            ui.listen_end();
         }
         self.publish();
     }
@@ -1299,6 +1447,9 @@ impl qobject::AssistantsModel {
             self.as_mut().rust_mut().confirm_seconds = seconds;
             self.as_mut().confirm_seconds_changed();
         }
+        if let Some(ui) = self.as_mut().rust_mut().ui.as_mut() {
+            ui.set_speak_replies(settings.speak_replies);
+        }
         if let Some(changed) = &self.settings_changed {
             changed(settings.clone());
         }
@@ -1405,6 +1556,11 @@ impl qobject::AssistantsModel {
         if self.overlay != overlay {
             self.as_mut().rust_mut().overlay = overlay;
             self.as_mut().overlay_changed();
+        }
+        let listening = self.ui.as_ref().is_some_and(Assistants::listening);
+        if self.listening != listening {
+            self.as_mut().rust_mut().listening = listening;
+            self.as_mut().listening_changed();
         }
         let (cards, (headline, tone), refusal, mode, private, target, next) = match &self.ui {
             Some(ui) => (

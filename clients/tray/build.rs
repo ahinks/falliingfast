@@ -44,18 +44,27 @@ fn main() {
         );
     }
     let builder = CxxQtBuilder::new_qml_module(QmlModule::new("org.freefall.tray").qml_files(QML))
-        .qrc_resources(["qml/icons/tray.svg", "qml/shadows/liquid.png", "qml/shadows/smoked.png"])
+        .qrc_resources([
+            "qml/icons/tray.svg",
+            "qml/icons/tray-listening.svg",
+            "qml/shadows/liquid.png",
+            "qml/shadows/smoked.png",
+        ])
         .qrc(shaders)
         .qt_module("Gui")
         .qt_module("Widgets")
         .qt_module("Quick")
+        .qt_module("Multimedia")
+        .qt_module("TextToSpeech")
         .file("src/app.rs")
         .file("src/ui.rs")
         .file("src/overlay.rs")
         .file("src/desktop.rs")
+        .file("src/voice.rs")
         .cpp_file("src/app.cpp")
         .cpp_file("src/overlay.cpp")
-        .cpp_file("src/desktop.cpp");
+        .cpp_file("src/desktop.cpp")
+        .cpp_file("src/voice.cpp");
     // SAFETY: only adds include folders and defines for the C++ files.
     let builder = unsafe {
         builder.cc_builder(|cc| {

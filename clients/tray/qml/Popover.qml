@@ -19,11 +19,11 @@ Item {
     property string targetName: ""
     property bool driveConsent: false
     property bool drivePlatform: false
-    // A refusal to show (and, from Task 13, to speak), or "".
+    // A refusal to show (it is spoken too), or "".
     property string refusal: ""
     property string headline: "Ready"
     property string headlineTone: "idle"
-    // Push to talk is listening.
+    // The microphone is open (push to talk is held).
     property bool listening: false
     // The global keys could not be bound: said under the header, or "".
     property string keysProblem: ""
@@ -203,13 +203,14 @@ Item {
                     implicitWidth: 8
                     implicitHeight: 8
                     radius: 4
-                    color: popover.theme.toneColor(popover.headlineTone)
+                    color: popover.listening ? popover.theme.accent : popover.theme.toneColor(popover.headlineTone)
                 }
 
                 Text {
                     objectName: "headline"
-                    text: popover.headline
-                    color: popover.theme.text
+                    // The microphone is open: said here, in the accent, whatever else is going on.
+                    text: popover.listening ? "Listening" : popover.headline
+                    color: popover.listening ? popover.theme.accent : popover.theme.text
                     font.pixelSize: 13
                     font.weight: Font.Medium
                 }
