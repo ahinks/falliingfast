@@ -1,4 +1,4 @@
-// `freefall-tray --render <popover|settings|overlay> <light|dark> <background.png>
+// `freefall-tray --render <popover|activity|settings|overlay> <light|dark> <background.png>
 // <out.png> [peak] [blur]`: the popover, the Settings window (every section
 // open), or the overlay's pieces (drops in
 // three states with labels and bubbles, a confirm pill, ink), over a
@@ -57,6 +57,40 @@ Window {
         refusal: "Already 3 requests waiting. Wait or say stop."
         headline: "Waiting for you"
         headlineTone: "approval"
+        // `activity`: the Activity view, with every kind of row it shows.
+        activityShown: scene.component === "activity"
+        activity: [
+            {
+                title: "Open the downloads folder",
+                state: "done",
+                time: "140 ms",
+                calls: "No model",
+                tokens: "",
+                scope: "",
+                cost: "",
+                badges: ["Instant"]
+            },
+            {
+                title: "Find the invoice from March and click Download",
+                state: "done",
+                time: "8.2 s",
+                calls: "4 model calls",
+                tokens: "at least 5,200 tokens in, 310 out",
+                scope: "Main model + pointer",
+                cost: "at least $0.0042",
+                badges: ["Local pointer"]
+            },
+            {
+                title: "Empty the trash",
+                state: "stopped",
+                time: "1 min 12 s",
+                calls: "3 model calls",
+                tokens: "12,480 tokens in, 920 out",
+                scope: "Main model",
+                cost: "",
+                badges: ["Dexter"]
+            }
+        ]
         cards: [
             {
                 aid: 0,
@@ -67,7 +101,8 @@ Window {
                 detail: "Typed \"Jev\"",
                 queued: 2,
                 busy: true,
-                closable: false
+                closable: false,
+                instant: true
             },
             {
                 aid: 1,
@@ -78,7 +113,8 @@ Window {
                 detail: "Delete 12 files",
                 queued: 0,
                 busy: true,
-                closable: true
+                closable: true,
+                instant: false
             },
             {
                 aid: 2,
@@ -89,7 +125,8 @@ Window {
                 detail: "",
                 queued: 0,
                 busy: false,
-                closable: true
+                closable: true,
+                instant: false
             }
         ]
     }

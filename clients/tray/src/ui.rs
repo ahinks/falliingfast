@@ -25,6 +25,7 @@ use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::{ConfirmRequest, DisplayInfo, Mode, Target as Spot};
 use serde::Serialize;
 
+use crate::activity::{self, Activity, Source};
 use crate::assistant::{AssistantEvent, AssistantHandle, Notify, Outcome, on_event, stop_everything};
 use crate::capture::{KnownDisplays, SharedCapture};
 use crate::coordinator::{AssistantId, AssistantState, Coordinator, ModeChange, Route};
@@ -95,6 +96,8 @@ pub struct Card {
     pub queued: usize,
     pub busy: bool,
     pub closable: bool,
+    /// Its last task ran without a model (the Instant badge).
+    pub instant: bool,
 }
 
 /// What the overlay shows: a drop per assistant that has something to show,
@@ -171,6 +174,10 @@ pub const INK_HOLD_S: f64 = 60.0;
 /// One open assistant: its session and what its card and drop show.
 struct Slot {
     handle: AssistantHandle,
+    /// Which session this is, for the Activity view (task ids count per session).
+    session: u64,
+    /// The last task ran without a model.
+    instant: bool,
     capture: Arc<SharedCapture>,
     spec: SessionSpec,
     /// None until its session reports in.
@@ -223,7 +230,14 @@ impl Slot {
                 self.confirm = Some(request.clone());
             }
             AssistantEvent::Answered { .. } => self.confirm = None,
-            AssistantEvent::Task(task) if !task.title.is_empty() => self.title = task.title.clone(),
+            AssistantEvent::Task(task) => {
+                if !task.title.is_empty() {
+                    self.title = task.title.clone();
+                }
+                if task.usage.is_some() {
+                    self.instant = activity::instant(task.usage.as_ref());
+                }
+            }
             AssistantEvent::Point(spot) => self.point = Some(*spot),
             AssistantEvent::Ink(Mark::Clear) => self.clear_ink(),
             AssistantEvent::Ink(mark) => {
@@ -285,6 +299,8 @@ pub struct Assistants {
     /// A task failed since Settings last asked (the pointer server it used
     /// may have gone).
     failed_task: bool,
+    /// The last requests and what they used (memory only).
+    activity: Activity,
 }
 
 impl Assistants {
@@ -305,6 +321,7 @@ impl Assistants {
             awaiting: Vec::new(),
             drive_needs_full_screen: false,
             failed_task: false,
+            activity: Activity::default(),
         };
         let first = ui.coordinator.selected();
         let spec = ui.spec_for(first);
@@ -628,7 +645,12 @@ impl Assistants {
                     continue;
                 }
                 slot.show(&event.event, was_busy, now);
+                let source = Source {
+                    aid: id.0,
+                    session: slot.session,
+                };
                 match &event.event {
+                    AssistantEvent::Task(task) => self.activity.push(source, task),
                     AssistantEvent::Say(text) => {
                         let selected = self.coordinator.selected();
                         self.voice.speaker().select(selected);
@@ -701,6 +723,16 @@ impl Assistants {
         }
     }
 
+    /// The Activity view's rows, newest first.
+    pub fn activity(&self) -> Vec<activity::Row> {
+        self.activity.rows()
+    }
+
+    /// The Activity view's Clear.
+    pub fn clear_activity(&mut self) {
+        self.activity.clear();
+    }
+
     /// Whether a task failed since this was last asked.
     pub fn take_failed_task(&mut self) -> bool {
         std::mem::take(&mut self.failed_task)
@@ -738,6 +770,7 @@ impl Assistants {
                     queued: a.queued(),
                     busy: busy(a.state()),
                     closable: at > 0,
+                    instant: slot.is_some_and(|s| s.instant),
                 }
             })
             .collect();
@@ -834,6 +867,8 @@ impl Assistants {
     fn open(&mut self, id: AssistantId, spec: SessionSpec) -> Result<(), String> {
         let (handle, capture) = (self.spawn)(id, &spec)?;
         let mut slot = Slot {
+            session: handle.generation(),
+            instant: false,
             handle,
             capture,
             spec,
@@ -898,6 +933,7 @@ impl Assistants {
         let Some(slot) = self.slots.get_mut(&id) else { return };
         slot.title = request.clone();
         slot.detail.clear();
+        slot.instant = false;
         // The drop flies on from where it was; what it said and drew goes.
         slot.say.clear();
         slot.end_task();
@@ -1193,6 +1229,8 @@ pub mod qobject {
         #[qproperty(QString, settings_view, READ, NOTIFY)]
         /// The microphone is open (push to talk is held and recording).
         #[qproperty(bool, listening, READ, NOTIFY)]
+        /// The Activity view's rows as JSON (activity.rs `Row`), newest first.
+        #[qproperty(QString, activity, READ, NOTIFY)]
         type AssistantsModel = super::AssistantsModelRust;
 
         /// Start the brain and the first assistant (once).
@@ -1252,6 +1290,10 @@ pub mod qobject {
         /// `id`'s drawings go now.
         #[qinvokable]
         fn dismiss_ink(self: Pin<&mut AssistantsModel>, id: i32);
+
+        /// The Activity view's Clear: the list is forgotten.
+        #[qinvokable]
+        fn clear_activity(self: Pin<&mut AssistantsModel>);
 
         /// Read Settings again (when the popover opens, and after Settings
         /// saves): the look, Drive consent and the pill's countdown apply at
@@ -1355,6 +1397,7 @@ pub struct AssistantsModelRust {
     confirm_seconds: f64,
     settings_view: QString,
     listening: bool,
+    activity: QString,
     ui: Option<Assistants>,
     /// From the start: applies changed Settings, lists apps.
     settings_changed: Option<SettingsChanged>,
@@ -1401,6 +1444,7 @@ impl Default for AssistantsModelRust {
             confirm_seconds: settings.confirm_countdown(),
             settings_view: QString::default(),
             listening: false,
+            activity: QString::from("[]"),
             ui: None,
             settings_changed: None,
             brain_changed: None,
@@ -1432,6 +1476,7 @@ fn offline_cards() -> Vec<Card> {
         queued: 0,
         busy: false,
         closable: false,
+        instant: false,
     }]
 }
 
@@ -1649,6 +1694,13 @@ impl qobject::AssistantsModel {
     fn dismiss_ink(mut self: Pin<&mut Self>, id: i32) {
         if let (Some(ui), Ok(id)) = (self.as_mut().rust_mut().ui.as_mut(), u8::try_from(id)) {
             ui.dismiss_ink(AssistantId(id));
+        }
+        self.publish();
+    }
+
+    fn clear_activity(mut self: Pin<&mut Self>) {
+        if let Some(ui) = self.as_mut().rust_mut().ui.as_mut() {
+            ui.clear_activity();
         }
         self.publish();
     }
@@ -2099,6 +2151,12 @@ impl qobject::AssistantsModel {
         if self.overlay != overlay {
             self.as_mut().rust_mut().overlay = overlay;
             self.as_mut().overlay_changed();
+        }
+        let rows = self.ui.as_ref().map(Assistants::activity).unwrap_or_default();
+        let activity = QString::from(serde_json::to_string(&rows).unwrap_or_else(|_| "[]".into()).as_str());
+        if self.activity != activity {
+            self.as_mut().rust_mut().activity = activity;
+            self.as_mut().activity_changed();
         }
         let listening = self.ui.as_ref().is_some_and(Assistants::listening);
         if self.listening != listening {

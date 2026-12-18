@@ -183,6 +183,8 @@ Window {
         pills: popoverWindow.overlayView.pills || []
         confirmSeconds: backend.confirmSeconds
         assistiveCheck: () => host.accessibilityActive()
+        activity: JSON.parse(backend.activity || "[]")
+        onActivityCleared: backend.clearActivity()
         onSubmitted: text => backend.submit(text)
         onModePicked: mode => backend.setMode(mode)
         onDriveLockedPicked: backend.driveLocked()

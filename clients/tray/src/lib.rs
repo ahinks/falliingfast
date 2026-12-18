@@ -4,6 +4,7 @@
 //! them, the input lease and the shared capture. The binary (`main.rs`) loads
 //! the QML and runs the app.
 
+pub mod activity;
 pub mod app;
 pub mod assistant;
 pub mod brain;

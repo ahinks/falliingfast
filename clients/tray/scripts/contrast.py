@@ -3,7 +3,7 @@
 
 Renders the popover, the Settings window and the overlay's pieces (drops with
 labels and say bubbles, the confirm pill) offscreen with the app itself
-(`freefall-tray --render <popover|settings|overlay> <light|dark>
+(`freefall-tray --render <popover|activity|settings|overlay> <light|dark>
 <background.png> <out.png> [peak]`)
 over each background in `tests/backgrounds/`, and checks every text run
 against what is behind it.
@@ -48,9 +48,9 @@ import zlib
 from pathlib import Path
 
 AA = 4.5
-COMPONENTS = ("popover", "settings", "overlay")
+COMPONENTS = ("popover", "activity", "settings", "overlay")
 # Glass with blur behind it (the overlay has none).
-BLURRED = ("popover", "settings")
+BLURRED = ("popover", "activity", "settings")
 LOOKS = ("light", "dark")
 BACKGROUNDS = ("busy", "plain")
 SHEEN = ("still", "peak")

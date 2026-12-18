@@ -71,7 +71,8 @@ Item {
             detail: "",
             queued: queued,
             busy: true,
-            closable: aid > 0
+            closable: aid > 0,
+            instant: false
         };
     }
 
@@ -99,6 +100,16 @@ Item {
             findChild(popover, "field").text = "";
             // Cards removed above go at the next turn of the event loop.
             wait(0);
+        }
+
+        function test_a_card_marks_a_request_that_ran_without_a_model() {
+            const plain = root.card(0, "Done", 0);
+            const quick = root.card(1, "Done", 0);
+            quick.instant = true;
+            popover.cards = [plain, quick];
+            wait(0);
+            verify(!findChild(popover, "instant-0").visible);
+            verify(findChild(popover, "instant-1").visible, "Instant badge");
         }
 
         function test_placeholder_is_ask_freefall_anything() {

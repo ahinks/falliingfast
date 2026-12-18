@@ -144,6 +144,10 @@ fn serve(stream: TcpStream, log: Arc<Mutex<Vec<Vec<Value>>>>) {
                 send(&mut ws, "task.updated", active).and_then(|()| {
                     if title.starts_with("finish") {
                         send(&mut ws, "task.updated", done)
+                    } else if title.starts_with("instant") {
+                        let usage = json!({"model_calls": 0, "elapsed_ms": 120, "instant": true, "scope": ["planner"]});
+                        let done = json!({"task_id": task, "state": "done", "title": title, "usage": usage});
+                        send(&mut ws, "task.updated", done)
                     } else if title.starts_with("draw") {
                         if title.starts_with("drawclear") {
                             clears_at_next_frame = true;
@@ -375,6 +379,31 @@ fn requests_fill_cards_sorted_by_id_with_queue_counts() {
     assert_eq!(ids(&h.ui.cards()), [0, 1, 2]);
     assert_eq!(card(&h.ui.cards(), 2).title, "hold five");
     assert_eq!(card(&h.ui.cards(), 1).title, "hold six");
+}
+
+#[test]
+fn activity_lists_requests_newest_first_and_marks_instant_ones() {
+    let brain = Brain::start();
+    let mut h = Harness::new(&brain.url, Mode::DryRun);
+    h.submit("finish the first");
+    h.until("first done", |c| c[0].status == "Done");
+    h.submit("instant open downloads");
+    h.until("instant done", |c| c[0].status == "Done" && c[0].instant);
+    let rows = h.ui.activity();
+    let titles: Vec<&str> = rows.iter().map(|r| r.title.as_str()).collect();
+    assert_eq!(titles, ["instant open downloads", "finish the first"]);
+    assert_eq!(rows[0].badges, ["Instant"]);
+    assert_eq!(rows[0].calls, "No model");
+    assert!(
+        rows[1].badges.is_empty() && rows[1].calls.is_empty(),
+        "no usage: nothing claimed"
+    );
+    // The next request clears the card's badge until it reports.
+    h.submit("hold on");
+    h.until("working", |c| c[0].status == "Working");
+    assert!(!h.ui.cards()[0].instant);
+    h.ui.clear_activity();
+    assert!(h.ui.activity().is_empty());
 }
 
 #[test]

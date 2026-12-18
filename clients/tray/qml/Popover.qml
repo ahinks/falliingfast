@@ -41,6 +41,10 @@ Item {
     property var pills: []
     property real confirmSeconds: 10
     property var assistiveCheck: () => false
+    // The Activity view's rows (activity.rs `Row`), newest first.
+    property var activity: []
+    // The Activity view shows in place of the rest.
+    property bool activityShown: false
 
     signal submitted(string text)
     signal modePicked(string mode)
@@ -64,6 +68,8 @@ Item {
     signal pillCancelled(int aid)
     // Esc with nothing asking: close the popover.
     signal dismissed
+    // The Activity view's Clear.
+    signal activityCleared
 
     // The lowest-numbered assistant whose pill waits for an answer, or -1.
     readonly property int lowestAskingAid: (pills || []).length > 0 ? Math.min(...pills.map(p => p.aid)) : -1
@@ -76,13 +82,15 @@ Item {
         })
 
     implicitWidth: 360
-    implicitHeight: (consentAsked ? consentSheet.implicitHeight : column.implicitHeight) + 36
+    implicitHeight: (consentAsked ? consentSheet.implicitHeight : (activityShown ? activityView.implicitHeight : column.implicitHeight)) + 36
 
     onDriveConsentChanged: if (driveConsent)
         consentAsked = false
     // A sheet left open is not waiting when the popover comes back.
-    onVisibleChanged: if (!visible)
-        consentAsked = false
+    onVisibleChanged: if (!visible) {
+        consentAsked = false;
+        activityShown = false;
+    }
 
     // Cards keep their delegate (and its hover) while others come and go.
     onCardsChanged: {
@@ -155,6 +163,8 @@ Item {
                 popover.pillCancelled(popover.lowestAskingAid);
             else if (popover.consentAsked)
                 popover.consentAsked = false;
+            else if (popover.activityShown)
+                popover.activityShown = false;
             else
                 popover.dismissed();
         }
@@ -187,12 +197,26 @@ Item {
             onDeclined: popover.consentAsked = false
         }
 
+        Activity {
+            id: activityView
+            objectName: "activityView"
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.margins: 18
+            visible: popover.activityShown && !popover.consentAsked
+            theme: popover.theme
+            rows: popover.activity
+            onCleared: popover.activityCleared()
+            onClosed: popover.activityShown = false
+        }
+
         ColumnLayout {
             id: column
             anchors.fill: parent
             anchors.margins: 18
             spacing: 14
-            visible: !popover.consentAsked
+            visible: !popover.consentAsked && !popover.activityShown
 
             // Mark, name, what is happening, settings.
             RowLayout {
@@ -593,6 +617,14 @@ Item {
                         onHoverChanged: hovered => popover.cardHovered(aid, hovered)
                     }
                 }
+            }
+
+            GlassButton {
+                objectName: "activityOpen"
+                Layout.alignment: Qt.AlignRight
+                theme: popover.theme
+                label: "Activity"
+                onClicked: popover.activityShown = true
             }
         }
     }

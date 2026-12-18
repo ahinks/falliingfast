@@ -18,6 +18,8 @@ Rectangle {
     required property int queued
     required property bool busy
     required property bool closable
+    // Its last task ran without a model.
+    required property bool instant
     // With more than one card, each shows its number (as its drop does).
     property bool numbered: false
 
@@ -138,6 +140,28 @@ Rectangle {
                 color: card.theme.text
                 font.pixelSize: 13
                 font.weight: Font.DemiBold
+            }
+
+            Rectangle {
+                objectName: "instant-" + card.aid
+                visible: card.instant
+                implicitWidth: instantLabel.implicitWidth + 14
+                implicitHeight: 20
+                radius: 10
+                color: card.theme.chip
+                border.width: 1
+                border.color: card.theme.chipRim
+                Accessible.role: Accessible.StaticText
+                Accessible.name: "Instant, no model ran"
+
+                Text {
+                    id: instantLabel
+                    anchors.centerIn: parent
+                    text: "Instant"
+                    color: card.theme.chipText
+                    font.pixelSize: 11
+                    font.weight: Font.DemiBold
+                }
             }
 
             Text {
