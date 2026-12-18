@@ -80,6 +80,13 @@ pub enum Decision {
     KillAll,
 }
 
+/// While the agent is busy, this many user pointer moves within
+/// `TAKEOVER_WINDOW_S` seconds are the user taking over (fewer are a nudge).
+/// A monitor that knows the user took over (the tray's Wayland cursor watch)
+/// reports this many moves at once.
+pub const TAKEOVER_MOVES: usize = 3;
+pub const TAKEOVER_WINDOW_S: f64 = 0.25;
+
 #[derive(Debug, Clone, Default)]
 pub struct InputArbiter {
     pub kill: KillSwitch,
@@ -113,9 +120,9 @@ impl InputArbiter {
         match e.kind {
             UserEventKind::KeyDown { .. } | UserEventKind::MouseDown | UserEventKind::Scroll => Decision::Interrupt,
             UserEventKind::MouseMove => {
-                self.moves.retain(|t| e.t - t <= 0.25);
+                self.moves.retain(|t| e.t - t <= TAKEOVER_WINDOW_S);
                 self.moves.push(e.t);
-                if self.moves.len() >= 3 {
+                if self.moves.len() >= TAKEOVER_MOVES {
                     Decision::Interrupt
                 } else {
                     Decision::Ignore

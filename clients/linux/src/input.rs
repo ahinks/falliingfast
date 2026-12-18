@@ -186,10 +186,12 @@ impl<H: Hid> Input for HidInput<H> {
         let mut failed = None;
         // Each one is tried, so one that fails does not keep the rest down.
         for event in &releases {
-            for op in ops(std::slice::from_ref(event))? {
-                if let Err(e) = self.hid.send(&op) {
-                    failed.get_or_insert(e);
-                }
+            let results: Vec<Result<(), String>> = match ops(std::slice::from_ref(event)) {
+                Ok(list) => list.iter().map(|op| self.hid.send(op)).collect(),
+                Err(e) => vec![Err(e)],
+            };
+            for e in results.into_iter().filter_map(Result::err) {
+                failed.get_or_insert(e);
             }
         }
         if let Err(e) = self.hid.flush() {
@@ -323,6 +325,20 @@ mod tests {
         );
         assert!(input.held().is_empty());
         assert_eq!(input.release_all(), Ok(Vec::new()), "nothing twice");
+
+        // One release the server refuses does not keep the others down.
+        input.post(&hold, Mode::Drive, None).unwrap();
+        input.hid.fail_at = Some(input.hid.sent.len());
+        assert_eq!(input.release_all(), Err("the server went away".into()));
+        assert_eq!(
+            input.hid.sent.last(),
+            Some(&Op::Key {
+                keysym: 0xffe1,
+                press: false
+            }),
+            "the button's release failed; shift still went up"
+        );
+        assert!(input.held().is_empty());
 
         // A key let go of by the plan is no longer held.
         input
