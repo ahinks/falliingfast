@@ -74,6 +74,8 @@ pub enum AssistantEvent {
         failed: bool,
     },
     Error(String),
+    /// The brain could not turn the speech into words (silence, no key, too long).
+    AudioFailed(String),
     /// The brain is gone: its task and any pill with it. Reported once per
     /// outage, and again for each request sent during it (which is dropped);
     /// the assistant reconnects by itself.
@@ -726,6 +728,7 @@ impl Worker {
                     }
                 }
             }
+            BrainEvent::Error(e) if e.code == "audio" => emit(AssistantEvent::AudioFailed(e.message)),
             BrainEvent::Error(e) => {
                 emit(AssistantEvent::Error(e.message));
                 if s.task.running() {

@@ -41,9 +41,6 @@ pub const BRAIN_DISCONNECTED: &str = "Brain disconnected";
 pub const NO_APP_CHOSEN: &str = "Choose an app for Private mode first.";
 /// The app's own answer to "can you hear me" while the assistant is busy.
 pub const HEARD: &str = "Yes, I can hear you.";
-/// Speech that nothing can take to the brain: shown and spoken.
-pub const NOT_CONNECTED_YET: &str = "Brain disconnected. I cannot hear you yet.";
-pub const LOST_WHILE_LISTENING: &str = "Brain disconnected before I heard you. Say it again once it is back.";
 /// A card before its first task.
 pub const NO_TASK: &str = "No task yet";
 /// A tap on Drive while it is locked on this desktop (its real-desktop
@@ -300,6 +297,12 @@ impl Assistants {
 
     /// A typed or spoken request.
     pub fn submit(&mut self, text: &str, now: f64) {
+        self.request(text, now, false);
+    }
+
+    /// `spoken`: the person said it, so a refusal is said back to them
+    /// whatever Settings say about replies.
+    fn request(&mut self, text: &str, now: f64, aloud: bool) {
         let text = text.trim();
         if text.is_empty() {
             return;
@@ -307,7 +310,7 @@ impl Assistants {
         self.refusal = None;
         if self.private && self.target.is_none() {
             // Without an app, a Private session would see the whole screen.
-            self.refuse_aloud(NO_APP_CHOSEN);
+            self.refuse_aloud(NO_APP_CHOSEN, aloud);
             return;
         }
         match self.coordinator.route(text, None, now) {
@@ -323,7 +326,7 @@ impl Assistants {
                 }
             }
             Route::Queue(..) => {}
-            Route::Refuse(copy) => self.refuse_aloud(copy),
+            Route::Refuse(copy) => self.refuse_aloud(copy, aloud),
         }
         self.settle();
     }
@@ -355,7 +358,7 @@ impl Assistants {
     pub fn listen(&mut self) {
         self.refusal = None;
         if let Err(e) = self.voice.listen() {
-            self.refuse_aloud(&format!("The microphone is not available. {e}"));
+            self.refuse_aloud(&format!("{} {e}", voice::MIC_UNAVAILABLE), true);
         }
     }
 
@@ -370,12 +373,12 @@ impl Assistants {
         let pcm = self.voice.finish();
         let min = (voice::MIN_SPEECH.as_secs_f64() * f64::from(voice::SAMPLE_RATE)) as usize * 2;
         if pcm.len() < min {
-            self.refuse_aloud(voice::NOT_HEARD);
+            self.refuse_aloud(voice::NOT_HEARD, true);
             return;
         }
         let first = self.slots.iter().find(|(_, s)| s.connected == Some(true));
         let Some((id, slot)) = first else {
-            self.refuse_aloud(NOT_CONNECTED_YET);
+            self.refuse_aloud(voice::NOT_CONNECTED_YET, true);
             return;
         };
         self.refusal = None;
@@ -392,17 +395,37 @@ impl Assistants {
             let selected = self.coordinator.selected();
             self.stop(selected, now);
         } else {
-            self.submit(words, now);
+            self.request(words, now, true);
         }
     }
 
     /// Show `copy` where refusals show, and say it (the selected assistant's
     /// voice): nothing a person asked for is dropped silently.
-    fn refuse_aloud(&mut self, copy: &str) {
+    /// `forced`: even with replies off (the refusal is of the person's own speech).
+    fn refuse_aloud(&mut self, copy: &str, forced: bool) {
         self.refusal = Some(copy.into());
         let selected = self.coordinator.selected();
-        self.voice.speaker().select(selected);
-        self.voice.speaker().say(selected, copy);
+        let speaker = self.voice.speaker();
+        speaker.select(selected);
+        if forced {
+            speaker.say_forced(selected, copy);
+        } else {
+            speaker.say(selected, copy);
+        }
+    }
+
+    /// The recording reached its longest and the microphone closed: what it
+    /// heard goes on, and the person is told why it ended.
+    pub fn mic_full(&mut self) {
+        if self.voice.listening() {
+            self.listen_end();
+            self.refuse_aloud(voice::RECORDING_CAP, true);
+        }
+    }
+
+    /// Close the microphone and keep nothing (the app is quitting).
+    pub fn stop_listening(&mut self) {
+        self.voice.cancel();
     }
 
     /// The mode switch. Drive only with the person's consent and Drive
@@ -446,7 +469,12 @@ impl Assistants {
     /// Stop on a card: its task is cancelled and its queue cleared (its
     /// session answers a waiting pill No).
     pub fn stop(&mut self, id: AssistantId, now: f64) {
+        let before = self.awaiting.len();
         self.awaiting.retain(|a| *a != id);
+        if self.awaiting.len() != before {
+            // Its words are dropped when they arrive: say so.
+            self.refusal = Some(voice::STOPPED_LISTENING.into());
+        }
         if id == self.coordinator.selected() {
             self.voice.speaker().stop();
         }
@@ -463,7 +491,10 @@ impl Assistants {
     /// is answered No and every drawing goes.
     pub fn stop_all(&mut self, now: f64) {
         // Nothing is heard or said any more.
-        self.awaiting.clear();
+        if !self.awaiting.is_empty() {
+            self.awaiting.clear();
+            self.refusal = Some(voice::STOPPED_LISTENING.into());
+        }
         self.voice.cancel();
         self.voice.speaker().stop();
         let handles = self.slots.values().map(|s| &s.handle);
@@ -578,11 +609,19 @@ impl Assistants {
                             heard.push(text.clone());
                         }
                     }
+                    AssistantEvent::AudioFailed(why) => {
+                        // The brain could not make words of it (silence, no
+                        // key, too long): that ends this utterance.
+                        if let Some(at) = self.awaiting.iter().position(|a| *a == id) {
+                            self.awaiting.remove(at);
+                            self.refuse_aloud(why, true);
+                        }
+                    }
                     AssistantEvent::Disconnected => {
                         let before = self.awaiting.len();
                         self.awaiting.retain(|a| *a != id);
                         if self.awaiting.len() != before {
-                            self.refuse_aloud(LOST_WHILE_LISTENING);
+                            self.refuse_aloud(voice::LOST_WHILE_LISTENING, true);
                         }
                     }
                     _ => {}
@@ -1115,6 +1154,10 @@ pub mod qobject {
         #[qinvokable]
         fn listen_end(self: Pin<&mut AssistantsModel>);
 
+        /// The app is quitting: close the microphone, keep nothing.
+        #[qinvokable]
+        fn listen_cancel(self: Pin<&mut AssistantsModel>);
+
         /// `id`'s drawings go now.
         #[qinvokable]
         fn dismiss_ink(self: Pin<&mut AssistantsModel>, id: i32);
@@ -1286,6 +1329,10 @@ impl qobject::AssistantsModel {
                     }) => {
                         assistants.set_screens(model.screens.clone(), model.primary);
                         assistants.set_voice(Voice::qt(model.settings.speak_replies));
+                        let again = model.qt_thread();
+                        voice::on_mic_full(move || {
+                            let _ = again.queue(|model| model.mic_full());
+                        });
                         *displays.lock().unwrap_or_else(PoisonError::into_inner) = model.screens.clone();
                         let mut rust = model.as_mut().rust_mut();
                         rust.displays = Some(displays);
@@ -1329,6 +1376,21 @@ impl qobject::AssistantsModel {
     fn listen_end(mut self: Pin<&mut Self>) {
         if let Some(ui) = self.as_mut().rust_mut().ui.as_mut() {
             ui.listen_end();
+        }
+        self.publish();
+    }
+
+    fn listen_cancel(mut self: Pin<&mut Self>) {
+        if let Some(ui) = self.as_mut().rust_mut().ui.as_mut() {
+            ui.stop_listening();
+        }
+        self.publish();
+    }
+
+    /// The recording reached its longest (see `voice::on_mic_full`).
+    fn mic_full(mut self: Pin<&mut Self>) {
+        if let Some(ui) = self.as_mut().rust_mut().ui.as_mut() {
+            ui.mic_full();
         }
         self.publish();
     }

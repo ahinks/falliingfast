@@ -47,6 +47,11 @@ mod ffi {
         #[namespace = "freefall"]
         #[cxx_name = "voiceMicKind"]
         fn voice_mic_kind() -> i32;
+        /// `callback` runs on the GUI thread when a recording reaches its
+        /// longest (the microphone is closed by then).
+        #[namespace = "freefall"]
+        #[cxx_name = "voiceOnMicFull"]
+        fn voice_on_mic_full(callback: fn());
         #[namespace = "freefall"]
         #[cxx_name = "voiceSay"]
         fn voice_say(text: &QString) -> bool;
@@ -65,7 +70,19 @@ pub const SAMPLE_RATE: u32 = 24_000;
 pub const TAIL: Duration = Duration::from_millis(400);
 /// Less than this recorded is no speech.
 pub const MIN_SPEECH: Duration = Duration::from_millis(150);
+
+// Everything the voice says about itself, in one place. Refusals of the
+// person's own speech are spoken whatever Settings say about replies.
 pub const NOT_HEARD: &str = "I did not hear anything.";
+/// Speech that nothing can take to the brain.
+pub const NOT_CONNECTED_YET: &str = "Brain disconnected. I cannot hear you yet.";
+pub const LOST_WHILE_LISTENING: &str = "Brain disconnected before I heard you. Say it again once it is back.";
+/// The microphone ran for `voice.cpp`'s longest recording and was closed.
+pub const RECORDING_CAP: &str = "Recording stopped at 2 minutes.";
+/// Stopped while the words were still being worked out.
+pub const STOPPED_LISTENING: &str = "Stopped";
+/// Before the reason the microphone did not open.
+pub const MIC_UNAVAILABLE: &str = "The microphone is not available.";
 
 // ------------------------------------------------------------------ the microphone
 
@@ -189,6 +206,23 @@ impl Drop for Mic {
     }
 }
 
+static MIC_FULL: std::sync::Mutex<Option<Box<dyn Fn() + Send>>> = std::sync::Mutex::new(None);
+
+/// `then` runs (on the GUI thread) when a recording reaches its longest and
+/// the microphone has been closed.
+pub fn on_mic_full(then: impl Fn() + Send + 'static) {
+    *MIC_FULL.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(then));
+    ffi::voice_on_mic_full(|| {
+        if let Some(then) = MIC_FULL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            then();
+        }
+    });
+}
+
 /// Qt's microphone: one at a time (the state is in `voice.cpp`).
 struct QtMic;
 
@@ -297,7 +331,18 @@ impl Speaker {
     /// replies are on, and the microphone is shut (else it waits for that).
     /// True when it was spoken now.
     pub fn say(&mut self, id: AssistantId, text: &str) -> bool {
-        if id != self.selected || !self.enabled || text.trim().is_empty() {
+        self.speak(id, text, false)
+    }
+
+    /// As `say`, whatever Settings say about replies: for what the person
+    /// must hear (their own speech was refused). Still waits for the
+    /// microphone to shut.
+    pub fn say_forced(&mut self, id: AssistantId, text: &str) -> bool {
+        self.speak(id, text, true)
+    }
+
+    fn speak(&mut self, id: AssistantId, text: &str, forced: bool) -> bool {
+        if id != self.selected || !(self.enabled || forced) || text.trim().is_empty() {
             return false;
         }
         if self.listening {

@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <limits>
 #include <memory>
+#include <optional>
 
 namespace freefall {
 
@@ -24,7 +25,10 @@ struct Mic {
   QIODevice* io = nullptr;
   QByteArray data;
   qsizetype limit = 0;
+  bool full = false;
 };
+
+std::optional<rust::Fn<void()>> onFull;
 
 // Heap state, so nothing here is destroyed after the application is gone.
 Mic* mic = nullptr;
@@ -83,6 +87,14 @@ QString voiceMicOpen()
     if (raw->data.size() < raw->limit) {
       raw->data.append(chunk.left(raw->limit - raw->data.size()));
     }
+    if (raw->data.size() >= raw->limit && !raw->full) {
+      // The longest recording: the microphone is closed, not just ignored.
+      raw->full = true;
+      raw->source->stop();
+      if (onFull) {
+        (*onFull)();
+      }
+    }
   });
   mic = state.release();
   return QString();
@@ -95,7 +107,7 @@ QByteArray voiceMicClose()
   }
   std::unique_ptr<Mic> state(mic);
   mic = nullptr;
-  if (state->io != nullptr && state->data.size() < state->limit) {
+  if (state->io != nullptr && !state->full) {
     state->data.append(state->io->readAll().left(state->limit - state->data.size()));
   }
   state->source->stop();
@@ -115,6 +127,11 @@ std::int32_t voiceMicChannels()
 std::int32_t voiceMicKind()
 {
   return kindOf(micFormat.sampleFormat());
+}
+
+void voiceOnMicFull(rust::Fn<void()> callback)
+{
+  onFull = callback;
 }
 
 bool voiceSay(const QString& text)

@@ -67,6 +67,14 @@ Window {
         id: host
     }
 
+    // Quitting while the key is held: the microphone is let go of.
+    Connections {
+        target: Qt.application
+        function onAboutToQuit() {
+            backend.listenCancel();
+        }
+    }
+
     Desktop {
         id: desktop
         // A tap then hands the keyboard to the lowest-numbered pill.

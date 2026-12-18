@@ -22,8 +22,11 @@ use freefall_tray::assistant::{AssistantHandle, leased_backends};
 use freefall_tray::capture::SharedCapture;
 use freefall_tray::coordinator::{ALL_BUSY, AssistantId, QUEUE_FULL};
 use freefall_tray::lease::{Lease, shared_input};
-use freefall_tray::ui::{Assistants, Card, LOST_WHILE_LISTENING, NOT_CONNECTED_YET, Spawn};
-use freefall_tray::voice::{Kind, MicDevice, NOT_HEARD, Recording, Speaker, TAIL, Voice, Voicebox};
+use freefall_tray::ui::{Assistants, BRAIN_DISCONNECTED, Card, Spawn};
+use freefall_tray::voice::{
+    Kind, LOST_WHILE_LISTENING, MicDevice, NOT_CONNECTED_YET, NOT_HEARD, RECORDING_CAP, Recording, STOPPED_LISTENING,
+    Speaker, TAIL, Voice, Voicebox,
+};
 use serde_json::{Value, json};
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -107,6 +110,9 @@ fn serve(stream: TcpStream, n: usize, script: Script, audio: Arc<AtomicUsize>, e
             Some("input.text.append") => {
                 task += 1;
                 let title = event["data"]["text"].as_str().unwrap_or("").to_string();
+                if title == "dropsession" {
+                    return;
+                }
                 let active = json!({"task_id": task, "state": "active", "title": title});
                 send(&mut ws, "task.updated", active).and_then(|()| match title.strip_prefix("say ") {
                     Some(words) => send(&mut ws, "say", json!({"text": words})).and_then(|()| {
@@ -128,6 +134,12 @@ fn serve(stream: TcpStream, n: usize, script: Script, audio: Arc<AtomicUsize>, e
                 match next {
                     // The brain goes away before it answers.
                     Some((words, _)) if words == "<drop>" => return,
+                    // The brain could not make words of it.
+                    Some((words, _)) if words.starts_with("<error>") => send(
+                        &mut ws,
+                        "error",
+                        json!({"code": "audio", "message": words.trim_start_matches("<error>")}),
+                    ),
                     Some((words, reply)) => {
                         let said = json!({"role": "user", "text": words, "final": true});
                         send(&mut ws, "live.transcript", said).and_then(|()| match reply {
@@ -528,11 +540,67 @@ fn speech_that_cannot_be_used_is_said_not_dropped() {
     assert!(h.devices.said.spoke(NOT_HEARD));
     assert_eq!(brain.audio.load(Ordering::SeqCst), 0, "nothing was sent");
 
-    // Replies off: shown, not spoken.
+    // Replies off: a refusal of the person's own speech is still said (they
+    // just spoke and may not be looking), a normal reply is not.
     let mut quiet = Harness::new(&brain.url, 0.05, false);
     quiet.talk();
     assert_eq!(quiet.ui.refusal(), Some(NOT_HEARD));
-    assert!(quiet.devices.said.all().iter().all(|s| s == "<stop>"));
+    assert!(quiet.devices.said.spoke(NOT_HEARD), "{:?}", quiet.devices.said.all());
+    quiet.submit("say hello from one");
+    let said = quiet.devices.said.clone();
+    quiet.until("the reply showed", |_, c| card(c, 0).detail == "hello from one");
+    assert!(!said.spoke("hello from one"), "replies are off: {:?}", said.all());
+    // A typed refusal obeys the setting too.
+    let before = said.all().len();
+    quiet.submit("hold one");
+    for n in 0..4 {
+        quiet.submit(&format!("hold queued {n}"));
+    }
+    assert_eq!(quiet.ui.refusal(), Some(QUEUE_FULL));
+    assert_eq!(said.all().len(), before, "typed refusals stay silent with replies off");
+}
+
+#[test]
+fn the_brain_failing_to_hear_ends_the_wait_and_is_said() {
+    let brain = Brain::start();
+    let mut h = Harness::new(&brain.url, 0.5, true);
+    brain.hear("<error>No speech heard", None);
+    h.talk();
+    h.until("the reason is shown", |ui, _| ui.refusal() == Some("No speech heard"));
+    assert!(h.devices.said.spoke("No speech heard"));
+    // The utterance is over: a later loss of the brain is not blamed on it.
+    h.submit("dropsession");
+    h.until("the brain is away", |_, c| card(c, 0).status == BRAIN_DISCONNECTED);
+    assert_ne!(h.ui.refusal(), Some(LOST_WHILE_LISTENING));
+    assert!(!h.devices.said.spoke(LOST_WHILE_LISTENING));
+}
+
+#[test]
+fn a_recording_that_reaches_its_longest_closes_the_microphone_and_says_so() {
+    let brain = Brain::start();
+    let mut h = Harness::new(&brain.url, 0.5, true);
+    brain.hear("hold more", None);
+    h.ui.listen();
+    h.ui.mic_full();
+    assert!(!h.ui.listening());
+    assert!(h.devices.closed.load(Ordering::SeqCst));
+    assert_eq!(h.ui.refusal(), Some(RECORDING_CAP));
+    assert!(h.devices.said.spoke(RECORDING_CAP));
+    // What it heard still goes on.
+    h.until("heard", |_, c| card(c, 0).title == "hold more");
+    // Letting go afterwards does nothing more.
+    h.ui.listen_end();
+}
+
+#[test]
+fn stopping_the_assistant_that_is_transcribing_says_stopped() {
+    let brain = Brain::start();
+    let mut h = Harness::new(&brain.url, 0.5, true);
+    // The brain does not answer.
+    h.talk();
+    let now = h.now();
+    h.ui.stop(AssistantId(0), now);
+    assert_eq!(h.ui.refusal(), Some(STOPPED_LISTENING));
 }
 
 #[test]

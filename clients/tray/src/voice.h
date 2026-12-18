@@ -5,6 +5,8 @@
 
 #include <cstdint>
 
+#include "rust/cxx.h"
+
 namespace freefall {
 
 // The microphone, open only between voiceMicOpen and voiceMicClose. Returns
@@ -22,6 +24,10 @@ QByteArray voiceMicClose();
 std::int32_t voiceMicRate();
 std::int32_t voiceMicChannels();
 std::int32_t voiceMicKind();
+
+// Runs the callback (GUI thread) when a recording reaches its longest: the
+// microphone has stopped by then; voiceMicClose still returns what it heard.
+void voiceOnMicFull(rust::Fn<void()> callback);
 
 // Speaks the text, replacing what is being spoken. The speech engine is
 // created on the first call. False when there is no engine to speak with.
