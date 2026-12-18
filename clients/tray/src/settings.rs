@@ -2,6 +2,7 @@
 //! live in the OS keyring (`secrets.rs`); this module also decides which of
 //! them, and which addresses, the brain the app starts gets in its environment.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -323,6 +324,76 @@ fn env_dir(name: &str) -> Option<PathBuf> {
     std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute())
 }
 
+/// `portal-tokens.toml` beside the settings: Wayland's restore tokens.
+pub fn portal_tokens_path() -> Option<PathBuf> {
+    settings_path().map(|p| p.with_file_name("portal-tokens.toml"))
+}
+
+/// The screen sharing portal's restore tokens, one per stream kind (the full
+/// screen, with or without Drive's remote desktop, and each app by name), so
+/// the compositor's dialog shows once per app, across restarts too. They
+/// reopen what the user shared, so they live in a file of their own that
+/// only the user can read (0600), written whole through a temporary file
+/// and a rename, and are never logged.
+#[derive(Default)]
+pub struct PortalTokens {
+    path: Option<PathBuf>,
+    tokens: BTreeMap<String, String>,
+}
+
+impl PortalTokens {
+    /// The tokens kept at `path`; a missing or unreadable file is none.
+    pub fn load(path: Option<PathBuf>) -> PortalTokens {
+        let tokens = path
+            .as_deref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|text| toml::from_str(&text).ok())
+            .unwrap_or_default();
+        PortalTokens { path, tokens }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.tokens.get(key).map(String::as_str)
+    }
+
+    /// Keep `token` under `key` (None forgets it) and save.
+    pub fn set(&mut self, key: &str, token: Option<String>) -> Result<(), String> {
+        let changed = match token {
+            Some(t) => self.tokens.insert(key.to_string(), t.clone()).as_ref() != Some(&t),
+            None => self.tokens.remove(key).is_some(),
+        };
+        match (&self.path, changed) {
+            (Some(path), true) => {
+                let text =
+                    toml::to_string(&self.tokens).map_err(|e| format!("Could not write the portal's choices: {e}"))?;
+                write_private(path, &text)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Write `text` to `path` readable by the user only, whole or not at all.
+fn write_private(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    let fail = |e: std::io::Error| format!("Could not write {}: {e}", path.display());
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(fail)?;
+    }
+    let temp = path.with_extension("toml.tmp");
+    let _ = std::fs::remove_file(&temp);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&temp).map_err(fail)?;
+    file.write_all(text.as_bytes())
+        .and_then(|_| file.sync_all())
+        .map_err(fail)?;
+    drop(file);
+    std::fs::rename(&temp, path).map_err(fail)
+}
+
 /// `~/.config/freefall/tray.toml`, or `%APPDATA%\Freefall\tray.toml`.
 pub fn settings_path() -> Option<PathBuf> {
     if cfg!(windows) {
@@ -501,6 +572,33 @@ mod tests {
 
     fn get<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
         env.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn portal_tokens_round_trip_readable_by_the_user_only() {
+        let dir = temp("tokens");
+        let path = dir.join("portal-tokens.toml");
+        let mut tokens = PortalTokens::load(Some(path.clone()));
+        assert_eq!(tokens.get("screen"), None, "no file: no tokens");
+        tokens.set("screen", Some("t1".into())).unwrap();
+        tokens.set("app:gedit", Some("t2".into())).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert!(!dir.join("portal-tokens.toml.tmp").exists(), "written through a rename");
+        let again = PortalTokens::load(Some(path.clone()));
+        assert_eq!((again.get("screen"), again.get("app:gedit")), (Some("t1"), Some("t2")));
+        tokens.set("screen", None).unwrap();
+        assert_eq!(PortalTokens::load(Some(path.clone())).get("screen"), None);
+        std::fs::write(&path, "[[[").unwrap();
+        assert_eq!(
+            PortalTokens::load(Some(path)).get("app:gedit"),
+            None,
+            "a broken file is none"
+        );
     }
 
     #[test]

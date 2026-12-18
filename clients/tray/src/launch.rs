@@ -81,9 +81,9 @@ pub fn fake_capture_opens() -> usize {
     FAKE_OPENS.load(Ordering::SeqCst)
 }
 
-fn open_source(backends: Backends, app: Option<TargetBinding>) -> OpenSource {
+fn open_source(backends: Backends, app: Option<TargetBinding>, name: Option<String>) -> OpenSource {
     match backends {
-        Backends::Real => Box::new(move || platform::open_capture(app)),
+        Backends::Real => Box::new(move || platform::open_capture(app, name.as_deref())),
         Backends::Fake => Box::new(|| {
             FAKE_OPENS.fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(FakeCapture::new()) as Box<dyn Capture>)
@@ -157,8 +157,11 @@ fn start(
     // session starts (the model keeps them current).
     let displays: KnownDisplays = Arc::new(Mutex::new(screens));
     let known = displays.clone();
-    let mut captures = Captures::new(Box::new(move |app| {
-        Ok(capture::on_own_thread(open_source(backends, app), known.clone()))
+    let mut captures = Captures::new(Box::new(move |app, name| {
+        Ok(capture::on_own_thread(
+            open_source(backends, app, name.map(str::to_string)),
+            known.clone(),
+        ))
     }));
     let consent = Arc::new(Mutex::new(settings.drive_consent));
     let (spawn_lease, spawn_consent) = (lease.clone(), consent.clone());
@@ -167,7 +170,7 @@ fn start(
         if spec.mode == Mode::Drive && backends == Backends::Real {
             platform::drive_picked();
         }
-        let stream = captures.get(app)?;
+        let stream = captures.get_named(app, spec.target.as_ref().map(|t| t.name.as_str()))?;
         let cfg = client_config(spec, *lock(&spawn_consent));
         let made = leased_backends(id, stream.clone(), input.clone(), spawn_lease.clone(), move || {
             own(backends, app)

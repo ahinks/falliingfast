@@ -26,7 +26,8 @@ use freefall_tray::overlay::{QtScreen, screens};
 use freefall_tray::secrets::Secrets;
 use freefall_tray::settings::Settings;
 use freefall_tray::ui::{
-    Assistants, BRAIN_DISCONNECTED, Card, INK_HOLD_S, NO_APP_CHOSEN, OverlayView, SessionSpec, Spawn, Target,
+    Assistants, BRAIN_DISCONNECTED, Card, DRIVE_NEEDS_FULL_SCREEN, INK_HOLD_S, NO_APP_CHOSEN, OverlayView, SessionSpec,
+    Spawn, Target,
 };
 use serde_json::{Value, json};
 
@@ -448,6 +449,23 @@ fn drive_needs_consent_and_the_platform_flag() {
     assert!(!h.ui.set_mode(Mode::Drive, false));
     assert_eq!(h.ui.mode(), Mode::DryRun);
     assert_eq!(h.opened().len(), 1, "nothing reopened");
+}
+
+#[test]
+fn drive_and_private_refuse_each_other_where_drive_needs_the_whole_screen() {
+    let brain = Brain::start();
+    let mut h = Harness::new(&brain.url, Mode::DryRun);
+    h.ui.set_drive_needs_full_screen(true);
+    h.ui.set_private(true);
+    assert!(!h.ui.set_mode(Mode::Drive, true));
+    assert_eq!(h.ui.refusal(), Some(DRIVE_NEEDS_FULL_SCREEN));
+    assert_eq!(h.ui.mode(), Mode::DryRun);
+    h.ui.set_private(false);
+    assert!(h.ui.set_mode(Mode::Drive, true));
+    h.ui.set_private(true);
+    assert!(!h.ui.private(), "Drive stays on the whole screen");
+    assert_eq!(h.ui.refusal(), Some(DRIVE_NEEDS_FULL_SCREEN));
+    assert!(!DRIVE_NEEDS_FULL_SCREEN.contains('\u{2014}'));
 }
 
 #[test]

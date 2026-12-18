@@ -30,7 +30,7 @@ use crate::capture::{KnownDisplays, SharedCapture};
 use crate::coordinator::{AssistantId, AssistantState, Coordinator, ModeChange, Route};
 use crate::lease::{Lease, LeaseDecision};
 use crate::overlay::{self, Mark, QtScreen};
-use crate::platform::App;
+use crate::platform::{self, App};
 use crate::platform_flags;
 use crate::settings::{self, Look, Settings};
 use crate::voice::{self, Voice};
@@ -48,6 +48,9 @@ pub const NO_TASK: &str = "No task yet";
 pub const DRIVE_LOCKED_HERE: &str = "Drive is not available on this desktop yet.";
 /// A tap on Drive before the user agreed to it.
 pub const DRIVE_NEEDS_CONSENT: &str = "Drive needs your consent first.";
+/// Drive with Private mode where Drive needs the whole screen (Wayland).
+pub const DRIVE_NEEDS_FULL_SCREEN: &str =
+    "On this desktop Drive works on the whole screen, not in Private mode. Turn Private off to use Drive.";
 /// The consent sheet's Allow could not be kept (followed by why).
 pub const CONSENT_NOT_SAVED: &str = "Drive's consent could not be saved:";
 
@@ -272,6 +275,9 @@ pub struct Assistants {
     /// Assistants whose session is transcribing speech, one entry per
     /// utterance sent and not yet answered.
     awaiting: Vec<AssistantId>,
+    /// Drive acts through the whole screen's sharing session (Wayland), so
+    /// it cannot run in Private mode.
+    drive_needs_full_screen: bool,
 }
 
 impl Assistants {
@@ -290,6 +296,7 @@ impl Assistants {
             primary: 0,
             voice: Voice::none(),
             awaiting: Vec::new(),
+            drive_needs_full_screen: false,
         };
         let first = ui.coordinator.selected();
         let spec = ui.spec_for(first);
@@ -436,6 +443,10 @@ impl Assistants {
         if mode == Mode::Drive && !drive_allowed {
             return false;
         }
+        if mode == Mode::Drive && self.private && self.drive_needs_full_screen {
+            self.refuse(DRIVE_NEEDS_FULL_SCREEN);
+            return false;
+        }
         self.mode = mode;
         let id = self.coordinator.selected();
         if self.coordinator.set_mode(id, mode) == ModeChange::Reopen {
@@ -450,12 +461,22 @@ impl Assistants {
 
     /// Private mode: every session sees only the chosen app.
     pub fn set_private(&mut self, on: bool) {
+        if on && self.mode == Mode::Drive && self.drive_needs_full_screen {
+            self.refuse(DRIVE_NEEDS_FULL_SCREEN);
+            return;
+        }
         self.private = on;
         self.reopen_if_idle(self.coordinator.selected());
     }
 
     pub fn private(&self) -> bool {
         self.private
+    }
+
+    /// Drive acts through the whole screen here (Wayland): Drive and
+    /// Private mode refuse each other, saying why.
+    pub fn set_drive_needs_full_screen(&mut self, on: bool) {
+        self.drive_needs_full_screen = on;
     }
 
     /// The app for Background and Private sessions.
@@ -1337,6 +1358,7 @@ impl qobject::AssistantsModel {
                     }) => {
                         assistants.set_screens(model.screens.clone(), model.primary);
                         assistants.set_voice(Voice::qt(model.settings.speak_replies));
+                        assistants.set_drive_needs_full_screen(platform::drive_needs_full_screen());
                         let again = model.qt_thread();
                         voice::on_mic_full(move || {
                             let _ = again.queue(|model| model.mic_full());

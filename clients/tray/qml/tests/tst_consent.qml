@@ -113,6 +113,16 @@ Item {
             compare(given.count, 0);
         }
 
+        function test_hiding_the_popover_closes_the_sheet() {
+            mouseClick(findChild(popover, "mode-drive"));
+            verify(popover.consentAsked);
+            popover.visible = false;
+            verify(!popover.consentAsked);
+            popover.visible = true;
+            verify(!findChild(popover, "consentSheet").visible);
+            compare(given.count, 0);
+        }
+
         function test_no_sheet_where_drive_is_locked_on_this_desktop() {
             popover.drivePlatform = false;
             mouseClick(findChild(popover, "mode-drive"));

@@ -80,6 +80,9 @@ Item {
 
     onDriveConsentChanged: if (driveConsent)
         consentAsked = false
+    // A sheet left open is not waiting when the popover comes back.
+    onVisibleChanged: if (!visible)
+        consentAsked = false
 
     // Cards keep their delegate (and its hover) while others come and go.
     onCardsChanged: {

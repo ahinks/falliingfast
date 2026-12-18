@@ -20,7 +20,7 @@ use freefall_client_core::backend::Input;
 use freefall_client_core::plan::PlannedEvent;
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
-use freefall_client_core::safety::{UserEvent, UserEventKind};
+use freefall_client_core::safety::{TAKEOVER_MOVES, UserEvent, UserEventKind};
 
 use crate::coordinator::AssistantId;
 use crate::lease::Lease;
@@ -39,14 +39,18 @@ pub fn moved(last_agent: Option<(f64, f64)>, cursor: (f64, f64)) -> bool {
 }
 
 /// A takeover as the session's user monitor reports it. The session counts
-/// three pointer moves within a quarter second as the user moving (one
-/// alone is a nudge); a cursor 24 px away from Drive's is already that.
-pub fn user_moved(t: f64) -> [UserEvent; 3] {
-    [UserEvent {
-        kind: UserEventKind::MouseMove,
-        tag: 0,
-        t,
-    }; 3]
+/// `TAKEOVER_MOVES` pointer moves within a short window as the user taking
+/// over (fewer are a nudge); a cursor 24 px away from Drive's is already
+/// that, so the monitor reports them all at once.
+pub fn user_moved(t: f64) -> Vec<UserEvent> {
+    vec![
+        UserEvent {
+            kind: UserEventKind::MouseMove,
+            tag: 0,
+            t,
+        };
+        TAKEOVER_MOVES
+    ]
 }
 
 /// Where the stream's cursor was in global points, and when that came.
@@ -87,6 +91,13 @@ impl Pointer {
     /// Drive put the pointer here (global points).
     pub fn agent_moved(&self, to: (f64, f64)) {
         self.state().agent = Some((to, Instant::now()));
+    }
+
+    /// Drive let go of the pointer (its task ended, was stopped or taken
+    /// over): where it last put it says nothing about the next task, so the
+    /// user moving the pointer meanwhile is no takeover.
+    pub fn forget(&self) {
+        self.state().agent = None;
     }
 
     /// Read the cursor through `probe` from now on; None while no stream
@@ -164,7 +175,10 @@ impl Input for Tracked {
         self.inner.held()
     }
 
+    /// Core lets go of everything when a task ends, is stopped or the user
+    /// takes over: Drive's position goes with it.
     fn release_all(&mut self) -> Result<Vec<String>, String> {
+        self.pointer.forget();
         self.inner.release_all()
     }
 }
@@ -265,7 +279,7 @@ mod tests {
         let (watched, holder) = (pointer.clone(), lease.clone());
         client.set_user_monitor(Box::new(move || {
             if holder_took_over(&watched, &holder, FIRST) {
-                user_moved(0.0).to_vec()
+                user_moved(0.0)
             } else {
                 Vec::new()
             }
@@ -392,6 +406,38 @@ mod tests {
         assert!(!pointer.took_over(), "the batch's last move is where the pointer is");
         cursor.at(40.0, 70.0, Instant::now() + SETTLE);
         assert!(pointer.took_over());
+    }
+
+    #[test]
+    fn a_finished_tasks_position_is_no_takeover_for_the_next() {
+        let pointer = Arc::new(Pointer::new());
+        let lease = Arc::new(Mutex::new(Lease::new()));
+        let os = shared_input(Box::new(Tracked::new(Box::new(Posts), pointer.clone())));
+        let mut drive = LeasedInput::new(os, lease.clone(), FIRST);
+        let cursor = Cursor::new();
+        pointer.watch(Some(cursor.probe()));
+
+        lease.lock().unwrap().request(FIRST, Mode::Drive, None);
+        drive
+            .post(&[PlannedEvent::MouseMove { x: 10.0, y: 10.0 }], Mode::Drive, None)
+            .unwrap();
+        // The task ends: core lets go of everything, then the grant goes.
+        drive.release_all().unwrap();
+        lease.lock().unwrap().release(FIRST);
+
+        // Between tasks the user moves the mouse 200 px.
+        cursor.at(210.0, 210.0, Instant::now() + SETTLE);
+        // The next Drive task's first check: nobody took anything over.
+        lease.lock().unwrap().request(FIRST, Mode::Drive, None);
+        assert!(!holder_took_over(&pointer, &lease, FIRST));
+    }
+
+    #[test]
+    fn a_takeover_is_as_many_moves_as_the_session_needs() {
+        use freefall_client_core::safety::{Decision, InputArbiter};
+        let mut arbiter = InputArbiter::new();
+        let decisions: Vec<Decision> = user_moved(4.0).into_iter().map(|e| arbiter.observe(e, true)).collect();
+        assert_eq!(decisions.last(), Some(&Decision::Interrupt));
     }
 
     fn thread_sleep(d: Duration) {

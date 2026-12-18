@@ -143,8 +143,11 @@ impl Capture for Handle {
     }
 }
 
-/// Opens the capture source for the full screen (None) or for one app.
-pub type OpenCapture = Box<dyn FnMut(Option<TargetBinding>) -> Result<Box<dyn Capture + Send>, String> + Send>;
+/// Opens the capture source for the full screen (None) or for one app, with
+/// the app's name when it is known (Wayland keeps the app's window choice
+/// under it).
+pub type OpenCapture =
+    Box<dyn FnMut(Option<TargetBinding>, Option<&str>) -> Result<Box<dyn Capture + Send>, String> + Send>;
 
 /// The open streams: at most one for the full screen and one per bound app.
 /// A stream opens when the first assistant needs it and closes when the last
@@ -165,11 +168,16 @@ impl Captures {
     /// The stream for `app` (None: the full screen), shared with every
     /// assistant using it now.
     pub fn get(&mut self, app: Option<TargetBinding>) -> Result<Arc<SharedCapture>, String> {
+        self.get_named(app, None)
+    }
+
+    /// As `get`, with the app's name.
+    pub fn get_named(&mut self, app: Option<TargetBinding>, name: Option<&str>) -> Result<Arc<SharedCapture>, String> {
         if let Some(shared) = self.live.get(&app).and_then(Weak::upgrade) {
             return Ok(shared);
         }
         self.live.retain(|_, stream| stream.strong_count() > 0);
-        let source = (self.open)(app)?;
+        let source = (self.open)(app, name)?;
         let shared = match app {
             Some(binding) => SharedCapture::for_app(source, binding),
             None => SharedCapture::full_screen(source),
@@ -185,11 +193,17 @@ impl Captures {
 /// needs it after it closed.
 pub type OpenSource = Box<dyn FnMut() -> Result<Box<dyn Capture>, String> + Send>;
 
-/// A source nothing asked of for this long closes: no task has run for a
-/// minute (a running task grabs every tick). On Wayland that ends the portal
+/// A source that grabbed nothing for this long closes: no task has run for
+/// a minute (a running task grabs every tick; asking for the windows or a
+/// display's bounds does not keep it open). On Wayland that ends the portal
 /// session, so the recording indicator goes off; the next task opens it
 /// again, without a dialog thanks to the portal's restore token.
 pub const IDLE_CLOSE: Duration = Duration::from_secs(60);
+
+/// A running task grabs every tick; a grab after a longer quiet is the next
+/// task's. A source that failed to open (a declined dialog) is tried again
+/// then, and not on every frame of the task that saw it fail.
+pub const NEW_TASK_GAP: Duration = Duration::from_secs(3);
 
 enum Ask {
     Displays(Sender<Vec<DisplayInfo>>),
@@ -208,27 +222,32 @@ pub type KnownDisplays = Arc<Mutex<Vec<DisplayInfo>>>;
 /// sharing portal on Wayland). It opens on that thread only when a task
 /// first needs it (a grab, the windows, a display's bounds); until then a
 /// session's start gets the `known` displays, so connecting an assistant
-/// never opens it. Whoever asks while it opens waits; a source that failed
-/// to open answers every grab with its error. After [`IDLE_CLOSE`] without
-/// an ask it closes (a failed one is forgotten), and the next task opens it
-/// again. The thread sleeps between asks and ends with the last handle.
+/// never opens it. Whoever asks while it opens waits. A source that failed
+/// to open answers with its error for the rest of that task and is tried
+/// again by the next ([`NEW_TASK_GAP`]). After [`IDLE_CLOSE`] without a grab
+/// it closes, and the next task opens it again. The thread sleeps between
+/// asks and ends with the last handle.
 pub fn on_own_thread(open: OpenSource, known: KnownDisplays) -> Box<dyn Capture + Send> {
-    on_own_thread_closing(open, known, IDLE_CLOSE)
+    on_own_thread_timed(open, known, IDLE_CLOSE, NEW_TASK_GAP)
 }
 
-/// As `on_own_thread`, closing after `idle` (tests).
-pub fn on_own_thread_closing(mut open: OpenSource, known: KnownDisplays, idle: Duration) -> Box<dyn Capture + Send> {
+/// As `on_own_thread`, with its two times (tests).
+pub fn on_own_thread_timed(
+    mut open: OpenSource,
+    known: KnownDisplays,
+    idle: Duration,
+    new_task: Duration,
+) -> Box<dyn Capture + Send> {
     let (tx, rx) = channel::<Ask>();
     let serve = move || {
         let mut source: Option<Result<Box<dyn Capture>, String>> = None;
+        // The last grab, or when the source opened.
+        let mut grabbed = Instant::now();
         loop {
-            // Closed: sleep until asked. Open: until asked or idle too long.
+            // Open: until asked, or closed once nothing grabbed for `idle`.
+            // Closed or failed: sleep until asked.
             let ask = match &source {
-                None => match rx.recv() {
-                    Ok(ask) => ask,
-                    Err(_) => return,
-                },
-                Some(_) => match rx.recv_timeout(idle) {
+                Some(Ok(_)) => match rx.recv_timeout(idle.saturating_sub(grabbed.elapsed())) {
                     Ok(ask) => ask,
                     Err(RecvTimeoutError::Timeout) => {
                         source = None;
@@ -236,12 +255,25 @@ pub fn on_own_thread_closing(mut open: OpenSource, known: KnownDisplays, idle: D
                     }
                     Err(RecvTimeoutError::Disconnected) => return,
                 },
+                _ => match rx.recv() {
+                    Ok(ask) => ask,
+                    Err(_) => return,
+                },
             };
             if let Ask::Displays(reply) = &ask
                 && source.is_none()
             {
                 let _ = reply.send(known.lock().unwrap_or_else(PoisonError::into_inner).clone());
                 continue;
+            }
+            if let Ask::Grab(..) = ask {
+                if matches!(source, Some(Err(_))) && grabbed.elapsed() >= new_task {
+                    source = None;
+                }
+                grabbed = Instant::now();
+            }
+            if source.is_none() {
+                grabbed = Instant::now();
             }
             let source = source.get_or_insert_with(&mut open);
             // A closed reply channel is an asker that gave up: nothing to do.
@@ -427,7 +459,7 @@ mod tests {
     fn one_stream_per_app_while_someone_uses_it() {
         let opened = Arc::new(Mutex::new(Vec::new()));
         let log = opened.clone();
-        let mut captures = Captures::new(Box::new(move |app| {
+        let mut captures = Captures::new(Box::new(move |app, _name| {
             log.lock().expect("log").push(app);
             Ok(Box::new(Counting(Arc::new(AtomicUsize::new(0)))) as Box<dyn Capture + Send>)
         }));
@@ -454,7 +486,7 @@ mod tests {
     #[test]
     fn a_failed_open_is_reported_and_retried() {
         let mut tries = 0;
-        let mut captures = Captures::new(Box::new(move |_| {
+        let mut captures = Captures::new(Box::new(move |_, _| {
             tries += 1;
             if tries == 1 {
                 Err("the portal said no".into())
@@ -578,38 +610,56 @@ mod tests {
             live.fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(Counted(live.clone())) as Box<dyn Capture>)
         });
-        let idle = Duration::from_millis(100);
-        let mut source = on_own_thread_closing(open, known(), idle);
+        let idle = Duration::from_millis(300);
+        let mut source = on_own_thread_timed(open, known(), idle, idle);
         // A task grabs on every tick: the source stays open.
         for _ in 0..4 {
             assert!(source.grab(1, &plan(0.0)).is_ok());
             thread::sleep(idle / 2);
         }
+        assert!(source.grab(1, &plan(0.0)).is_ok());
+        let last_grab = Instant::now();
         assert_eq!((opens.load(Ordering::SeqCst), open_now.load(Ordering::SeqCst)), (1, 1));
-        // No task for a while: closed, and a session's start opens nothing.
-        thread::sleep(idle * 3);
-        assert_eq!(open_now.load(Ordering::SeqCst), 0, "closed when idle");
+        // Asking for the windows is no task: it does not keep it open.
+        for _ in 0..2 {
+            thread::sleep(idle / 3);
+            assert!(source.windows().is_empty());
+        }
+        thread::sleep((last_grab + idle + idle / 6).saturating_duration_since(Instant::now()));
+        assert_eq!(
+            open_now.load(Ordering::SeqCst),
+            0,
+            "closed a minute after the last grab"
+        );
         assert_eq!(source.displays()[0].width_pt, 1920.0, "the known displays again");
         assert_eq!(opens.load(Ordering::SeqCst), 1);
         // The next task opens it again.
         assert!(source.grab(1, &plan(0.0)).is_ok());
         assert_eq!((opens.load(Ordering::SeqCst), open_now.load(Ordering::SeqCst)), (2, 1));
+    }
 
-        // A failed open is forgotten when idle: the next task asks again.
+    #[test]
+    fn a_failed_open_is_tried_again_by_the_next_task() {
         let tries = Arc::new(AtomicUsize::new(0));
         let counted = tries.clone();
-        let mut refused = on_own_thread_closing(
+        let gap = Duration::from_millis(150);
+        let mut refused = on_own_thread_timed(
             Box::new(move || {
                 counted.fetch_add(1, Ordering::SeqCst);
                 Err("the user said no".to_string())
             }),
             known(),
-            idle,
+            Duration::from_secs(60),
+            gap,
         );
-        assert!(refused.grab(1, &plan(0.0)).is_err());
-        assert!(refused.grab(1, &plan(0.0)).is_err());
-        assert_eq!(tries.load(Ordering::SeqCst), 1, "one dialog per task");
-        thread::sleep(idle * 3);
+        // One task's frames: one dialog, not one per frame.
+        for _ in 0..4 {
+            assert!(refused.grab(1, &plan(0.0)).is_err());
+            thread::sleep(gap / 3);
+        }
+        assert_eq!(tries.load(Ordering::SeqCst), 1);
+        // The next task asks again, long before the idle close.
+        thread::sleep(gap * 2);
         assert!(refused.grab(1, &plan(0.0)).is_err());
         assert_eq!(tries.load(Ordering::SeqCst), 2);
     }

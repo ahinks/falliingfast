@@ -4,7 +4,6 @@
 //! freefall-linux's capture, accessibility and input: on Wayland the screen
 //! sharing portal ([`Portal`]), whose full screen session carries Drive.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
@@ -24,6 +23,7 @@ use freefall_linux::{portal_dbus, tray, x11};
 use super::{App, ByMode, Key, OnKey};
 use crate::desktop::qobject;
 use crate::platform_flags;
+use crate::settings::{self, PortalTokens};
 use crate::takeover::{CursorProbe, Pointer};
 
 // ------------------------------------------------------------------ keys
@@ -151,10 +151,11 @@ pub fn reduce_motion() -> bool {
 
 // ------------------------------------------------------------------ backends
 
-/// The full screen (None) or one app; may wait for the portal's picker.
-pub fn open_capture(target: Option<TargetBinding>) -> Result<Box<dyn Capture>, String> {
+/// The full screen (None) or one app (by name too: Wayland keeps the
+/// window choice under it); may wait for the portal's picker.
+pub fn open_capture(target: Option<TargetBinding>, name: Option<&str>) -> Result<Box<dyn Capture>, String> {
     match tray::display_server() {
-        DisplayServer::Wayland => portal().capture(target),
+        DisplayServer::Wayland => portal().capture(target, name),
         _ => tray::open_capture(target),
     }
 }
@@ -206,6 +207,7 @@ fn portal() -> Arc<Portal> {
                 Box::new(open_portal),
                 Pointer::shared(),
                 platform_flags::DRIVE_ENABLED_WAYLAND,
+                PortalTokens::load(settings::portal_tokens_path()),
             )
         })
         .clone()
@@ -236,14 +238,28 @@ fn open_portal(ask: &Ask, target: Option<TargetBinding>) -> Result<Opened, Strin
     })
 }
 
+/// Where a stream's restore token is kept: the full screen with or without
+/// Drive's remote desktop, or an app by name (pids change with each run).
+/// An app without a name keeps none.
+fn token_key(app: bool, name: Option<&str>, remote: bool) -> Option<String> {
+    match (app, name) {
+        (false, _) if remote => Some("screen+drive".into()),
+        (false, _) => Some("screen".into()),
+        (true, Some(name)) if !name.trim().is_empty() => Some(format!("app:{}", name.trim().to_lowercase())),
+        (true, _) => None,
+    }
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Wayland's screen sharing: one portal session per stream (the full
 /// screen, or one app's window), each asked with the restore token its last
-/// session handed back, so the compositor's dialog shows once per stream and
-/// a stream closed while idle reopens silently. Once Drive is picked (and
+/// session handed back, kept across restarts (`PortalTokens`, by app name),
+/// so the compositor's dialog shows once per app and a stream closed while
+/// idle reopens silently. A token the portal refuses is forgotten and the
+/// open tried once more without it: the dialog shows again. Once Drive is picked (and
 /// unlocked here), the full screen's session takes RemoteDesktop too, one
 /// more dialog, once: Drive posts through it, and its cursor, sent as
 /// metadata, is what the takeover watch reads.
@@ -252,21 +268,20 @@ pub struct Portal {
     pointer: Arc<Pointer>,
     drive_unlocked: bool,
     drive_picked: AtomicBool,
-    /// The last restore token of each stream (None is the full screen),
-    /// with and without RemoteDesktop.
-    tokens: Mutex<HashMap<(Option<TargetBinding>, bool), String>>,
+    /// The last restore token of each stream (`token_key`).
+    tokens: Mutex<PortalTokens>,
     /// Drive's input in the open full screen session.
     remote: Mutex<Option<Box<dyn Input + Send>>>,
 }
 
 impl Portal {
-    pub fn new(open: OpenPortal, pointer: Arc<Pointer>, drive_unlocked: bool) -> Arc<Portal> {
+    pub fn new(open: OpenPortal, pointer: Arc<Pointer>, drive_unlocked: bool, tokens: PortalTokens) -> Arc<Portal> {
         Arc::new(Portal {
             open,
             pointer,
             drive_unlocked,
             drive_picked: AtomicBool::new(false),
-            tokens: Mutex::new(HashMap::new()),
+            tokens: Mutex::new(tokens),
             remote: Mutex::new(None),
         })
     }
@@ -281,10 +296,15 @@ impl Portal {
 
     /// The stream for `app` (None: the full screen), open now. Call it on
     /// the capture's thread: it may wait for the user.
-    pub fn capture(self: &Arc<Self>, app: Option<TargetBinding>) -> Result<Box<dyn Capture>, String> {
+    pub fn capture(
+        self: &Arc<Self>,
+        app: Option<TargetBinding>,
+        name: Option<&str>,
+    ) -> Result<Box<dyn Capture>, String> {
         let mut stream = Stream {
             portal: self.clone(),
             app,
+            name: name.map(str::to_string),
             session: None,
             failed: None,
         };
@@ -309,6 +329,8 @@ struct Session {
 struct Stream {
     portal: Arc<Portal>,
     app: Option<TargetBinding>,
+    /// The app's name: its window choice is kept under it.
+    name: Option<String>,
     session: Option<Session>,
     /// A reopen the user refused: kept until the stream closes, so the
     /// dialog does not come back on every frame.
@@ -320,16 +342,33 @@ impl Stream {
         self.close();
         let p = &self.portal;
         let remote = p.wants_remote(self.app);
-        let ask = Ask {
+        let key = token_key(self.app.is_some(), self.name.as_deref(), remote);
+        let token = key.as_deref().and_then(|k| lock(&p.tokens).get(k).map(str::to_string));
+        let ask = |restore_token| Ask {
             private: self.app.is_some(),
             remote,
             cursor_metadata: remote,
             persist: true,
-            restore_token: lock(&p.tokens).get(&(self.app, remote)).cloned(),
+            restore_token,
         };
-        let opened = (p.open)(&ask, self.app)?;
-        if let Some(token) = opened.restore_token {
-            lock(&p.tokens).insert((self.app, remote), token);
+        let keep = |token: Option<String>| {
+            if let Some(k) = &key
+                && let Err(e) = lock(&p.tokens).set(k, token)
+            {
+                eprintln!("freefall-tray: {e}");
+            }
+        };
+        let opened = match (p.open)(&ask(token.clone()), self.app) {
+            Ok(opened) => opened,
+            // Refused with the token: forget it, and show the dialog instead.
+            Err(_) if token.is_some() => {
+                keep(None);
+                (p.open)(&ask(None), self.app)?
+            }
+            Err(e) => return Err(e),
+        };
+        if opened.restore_token.is_some() {
+            keep(opened.restore_token);
         }
         if remote {
             *lock(&p.remote) = opened.remote;
@@ -397,8 +436,7 @@ impl Capture for Stream {
 }
 
 /// What a Drive post gets without the full screen's remote desktop.
-pub const NO_REMOTE_DESKTOP: &str =
-    "bad_command: Drive acts through the full screen's remote desktop session, which is not open";
+pub const NO_REMOTE_DESKTOP: &str = "bad_command: Drive on this desktop works through the whole screen's sharing session, which is not open (Private mode, or the remote control dialog was declined). Turn Private off and start the task again.";
 
 /// Drive's input on Wayland: the remote desktop of the open full screen session.
 struct PortalDrive(Arc<Portal>);
@@ -503,6 +541,7 @@ mod tests {
         open: Arc<AtomicUsize>,
         posts: Arc<AtomicUsize>,
         refuse_remote: Arc<AtomicBool>,
+        refuse_tokens: Arc<AtomicBool>,
     }
 
     impl FakePortal {
@@ -516,6 +555,9 @@ mod tests {
                 };
                 if ask.remote && fake.refuse_remote.load(Ordering::SeqCst) {
                     return Err("the user cancelled the portal dialog".into());
+                }
+                if ask.restore_token.is_some() && fake.refuse_tokens.load(Ordering::SeqCst) {
+                    return Err("the portal request failed".into());
                 }
                 fake.open.fetch_add(1, Ordering::SeqCst);
                 Ok(Opened {
@@ -553,9 +595,10 @@ mod tests {
     #[test]
     fn the_portal_closes_when_idle_and_reopens_silently_with_its_token() {
         let fake = FakePortal::default();
-        let portal = Portal::new(fake.opener(), Arc::new(Pointer::new()), false);
+        let portal = Portal::new(fake.opener(), Arc::new(Pointer::new()), false, PortalTokens::default());
         let idle = Duration::from_millis(100);
-        let mut source = capture::on_own_thread_closing(Box::new(move || portal.capture(None)), known(), idle);
+        let mut source =
+            capture::on_own_thread_timed(Box::new(move || portal.capture(None, None)), known(), idle, idle);
         assert!(source.grab(1, &plan()).is_ok());
         assert_eq!(fake.open_now(), 1);
         assert_eq!(
@@ -580,15 +623,83 @@ mod tests {
         assert!(fake.asks()[1].persist);
     }
 
+    fn token_file(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("freefall-portal-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir.join("portal-tokens.toml")
+    }
+
+    #[test]
+    fn an_apps_window_choice_is_kept_across_restarts() {
+        let path = token_file("restart");
+        let fake = FakePortal::default();
+        let first_run = Portal::new(
+            fake.opener(),
+            Arc::new(Pointer::new()),
+            false,
+            PortalTokens::load(Some(path.clone())),
+        );
+        let gedit = TargetBinding { pid: 30, start_time: 4 };
+        drop(first_run.capture(Some(gedit), Some("gedit")).expect("open"));
+        drop(first_run.capture(None, None).expect("open"));
+        assert_eq!(fake.asks()[0].restore_token, None, "the picker, the first time");
+
+        // A restart: gedit runs again under another pid.
+        let next_run = Portal::new(
+            fake.opener(),
+            Arc::new(Pointer::new()),
+            false,
+            PortalTokens::load(Some(path.clone())),
+        );
+        let gedit_again = TargetBinding { pid: 31, start_time: 9 };
+        drop(next_run.capture(Some(gedit_again), Some("gedit")).expect("open"));
+        drop(next_run.capture(None, None).expect("open"));
+        let asks = fake.asks();
+        assert_eq!(
+            asks[2].restore_token.as_deref(),
+            Some("t1"),
+            "gedit's choice, no picker"
+        );
+        assert_eq!(asks[3].restore_token.as_deref(), Some("t2"), "the screen's choice");
+        let other = TargetBinding { pid: 40, start_time: 1 };
+        drop(next_run.capture(Some(other), Some("kate")).expect("open"));
+        assert_eq!(fake.asks()[4].restore_token, None, "another app asks once itself");
+    }
+
+    #[test]
+    fn a_refused_token_falls_back_to_the_picker() {
+        let path = token_file("refused");
+        let mut kept = PortalTokens::load(Some(path.clone()));
+        kept.set("screen", Some("stale".into())).unwrap();
+        let fake = FakePortal::default();
+        fake.refuse_tokens.store(true, Ordering::SeqCst);
+        let portal = Portal::new(
+            fake.opener(),
+            Arc::new(Pointer::new()),
+            false,
+            PortalTokens::load(Some(path.clone())),
+        );
+        let _screen = portal.capture(None, None).expect("the picker instead of a failure");
+        let asks = fake.asks();
+        assert_eq!(asks.len(), 2, "tried once more");
+        assert_eq!(asks[0].restore_token.as_deref(), Some("stale"));
+        assert_eq!(asks[1].restore_token, None, "without the token: the dialog shows");
+        assert_eq!(
+            PortalTokens::load(Some(path)).get("screen"),
+            Some("t2"),
+            "the stale token is gone, the new choice kept"
+        );
+    }
+
     #[test]
     fn drive_joins_the_full_screen_session_once_picked() {
         let fake = FakePortal::default();
         let pointer = Arc::new(Pointer::new());
-        let portal = Portal::new(fake.opener(), pointer.clone(), true);
+        let portal = Portal::new(fake.opener(), pointer.clone(), true, PortalTokens::default());
         let mut drive = portal.drive();
         let click = [PlannedEvent::MouseMove { x: 1.0, y: 1.0 }];
 
-        let mut screen = portal.capture(None).expect("open");
+        let mut screen = portal.capture(None, None).expect("open");
         assert!(!fake.asks()[0].remote, "the app starts with screen sharing only");
         assert_eq!(drive.post(&click, Mode::Drive, None), Err(NO_REMOTE_DESKTOP.into()));
 
@@ -607,7 +718,7 @@ mod tests {
 
         // One app's window never takes remote desktop.
         let _app = portal
-            .capture(Some(TargetBinding { pid: 3, start_time: 4 }))
+            .capture(Some(TargetBinding { pid: 3, start_time: 4 }), Some("gedit"))
             .expect("open");
         assert!(!fake.asks()[2].remote && fake.asks()[2].private);
 
@@ -616,7 +727,7 @@ mod tests {
         assert_eq!(drive.post(&click, Mode::Drive, None), Err(NO_REMOTE_DESKTOP.into()));
         pointer.agent_moved((1.0, 1.0));
         assert!(!pointer.took_over());
-        let _again = portal.capture(None).expect("open");
+        let _again = portal.capture(None, None).expect("open");
         assert_eq!(
             fake.asks()[3].restore_token.as_deref(),
             Some("t2"),
@@ -628,8 +739,8 @@ mod tests {
     fn a_refused_remote_desktop_dialog_is_not_asked_again_every_frame() {
         let fake = FakePortal::default();
         fake.refuse_remote.store(true, Ordering::SeqCst);
-        let portal = Portal::new(fake.opener(), Arc::new(Pointer::new()), true);
-        let mut screen = portal.capture(None).expect("open");
+        let portal = Portal::new(fake.opener(), Arc::new(Pointer::new()), true, PortalTokens::default());
+        let mut screen = portal.capture(None, None).expect("open");
         portal.drive_picked();
         assert!(screen.grab(1, &plan()).is_err());
         assert!(screen.grab(1, &plan()).is_err());
@@ -637,9 +748,14 @@ mod tests {
 
         // Locked Drive never asks for remote desktop, picked or not.
         let locked = FakePortal::default();
-        let portal = Portal::new(locked.opener(), Arc::new(Pointer::new()), false);
+        let portal = Portal::new(
+            locked.opener(),
+            Arc::new(Pointer::new()),
+            false,
+            PortalTokens::default(),
+        );
         portal.drive_picked();
-        let _screen = portal.capture(None).expect("open");
+        let _screen = portal.capture(None, None).expect("open");
         assert!(!locked.asks()[0].remote);
     }
 

@@ -53,8 +53,17 @@ pub fn apps() -> Result<Vec<App>, String> {
 /// Opens the full screen (None) or one app's capture, on the calling
 /// thread; it may wait for the user (Wayland's picker). The app runs it on
 /// the capture's own thread (`capture::on_own_thread`).
-pub fn open_capture(target: Option<TargetBinding>) -> Result<Box<dyn Capture>, String> {
-    os::open_capture(target)
+/// `name` is the app's (Wayland keeps the app's window choice under it).
+pub fn open_capture(target: Option<TargetBinding>, name: Option<&str>) -> Result<Box<dyn Capture>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::open_capture(target, name)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = name;
+        os::open_capture(target)
+    }
 }
 
 /// The one OS input backend the assistants share through the lease.
@@ -69,17 +78,27 @@ pub fn drive_picked() {
     linux::drive_picked();
 }
 
-/// Typing stops Drive here (Windows, X11); Wayland hides the keyboard from
-/// apps, so there only moving the pointer or Super+Esc stops it.
-pub fn typing_stops_drive() -> bool {
+fn wayland() -> bool {
     #[cfg(target_os = "linux")]
     {
-        freefall_linux::tray::display_server() != freefall_linux::display::DisplayServer::Wayland
+        freefall_linux::tray::display_server() == freefall_linux::display::DisplayServer::Wayland
     }
     #[cfg(not(target_os = "linux"))]
     {
-        true
+        false
     }
+}
+
+/// Typing stops Drive here (Windows, X11); Wayland hides the keyboard from
+/// apps, so there only moving the pointer or Super+Esc stops it.
+pub fn typing_stops_drive() -> bool {
+    !wayland()
+}
+
+/// Drive acts through the whole screen's sharing session (Wayland), so it
+/// does not run in Private mode.
+pub fn drive_needs_full_screen() -> bool {
+    wayland()
 }
 
 /// Accessibility and the process probe for one assistant's session, made on

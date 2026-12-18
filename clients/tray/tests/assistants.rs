@@ -585,7 +585,7 @@ fn two_assistants_on_one_app_share_its_stream() {
     let opened = Arc::new(Mutex::new(Vec::new()));
     let sources: Arc<Mutex<HashMap<Option<TargetBinding>, Arc<AtomicUsize>>>> = Arc::default();
     let (log, counts) = (opened.clone(), sources.clone());
-    let mut captures = Captures::new(Box::new(move |app| {
+    let mut captures = Captures::new(Box::new(move |app, _name| {
         log.lock().expect("log").push(app);
         let (source, grabs) = TestCapture::source(app);
         counts.lock().expect("counts").insert(app, grabs);

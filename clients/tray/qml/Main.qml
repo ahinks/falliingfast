@@ -52,8 +52,13 @@ Window {
         hide();
         desktop.popoverHidden(true);
     }
-    onVisibleChanged: if (visible)
-        applyBlur()
+    onVisibleChanged: {
+        if (visible)
+            applyBlur();
+        else
+            // The consent sheet does not wait for the popover's next opening.
+            popover.consentAsked = false;
+    }
     onHeightChanged: applyBlur()
     onActingChanged: desktop.watchEscape(acting)
 

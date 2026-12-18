@@ -574,7 +574,7 @@ impl Worker {
             } else if took_over() {
                 // As the user moving the pointer on Windows and X11: the rest
                 // of the batch is refused, keys are let go of, the brain is told.
-                takeover::user_moved(clock.elapsed().as_secs_f64()).to_vec()
+                takeover::user_moved(clock.elapsed().as_secs_f64())
             } else {
                 Vec::new()
             }
