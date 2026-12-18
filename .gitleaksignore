@@ -1,0 +1,8 @@
+# Reviewed false positives (fake values in tests; gitleaks fingerprint per finding).
+# clients/tray brain supervisor tests: "abcdef123456" and "sk-or-v1-fedcba9876543210" are made-up test keys.
+205d8a5c20c0e88c8b7ca346d77fa5e934b19ea5:clients/tray/src/brain.rs:generic-api-key:380
+205d8a5c20c0e88c8b7ca346d77fa5e934b19ea5:clients/tray/src/brain.rs:generic-api-key:381
+205d8a5c20c0e88c8b7ca346d77fa5e934b19ea5:clients/tray/tests/brain.rs:generic-api-key:165
+0a590036a420244856653cba50c8406faf0746b0:clients/tray/src/brain.rs:generic-api-key:380
+0a590036a420244856653cba50c8406faf0746b0:clients/tray/src/brain.rs:generic-api-key:381
+0a590036a420244856653cba50c8406faf0746b0:clients/tray/tests/brain.rs:generic-api-key:173

@@ -155,7 +155,9 @@ def render(binary, component, look, background, out, scale, sheen, blur):
     lines = (done.stdout + done.stderr).splitlines()
     runs = [json.loads(line.split("RUNS ", 1)[1]) for line in lines if "RUNS " in line]
     if done.returncode != 0 or not runs:
-        raise RuntimeError(f"render {component} {look} {background.name} failed ({done.returncode}):\n" + "\n".join(lines))
+        raise RuntimeError(
+            f"render {component} {look} {background.name} failed ({done.returncode}):\n" + "\n".join(lines)
+        )
     return runs[-1]
 
 
@@ -177,8 +179,10 @@ def check(binary, backgrounds, keep, blur=False):
             drawn = sum(1 for run in runs if painted(run, plain, shown, scale))
             lows = [(run, low) for run in runs if (low := worst(run, plain, scale)) is not None]
             lowest = min((low for _, low in lows), default=0)
-            print(f"{component:7} {look:5} over {name:5}, sheen {sheen:5}: {len(runs)} text runs, {drawn} painted,"
-                  f" lowest {lowest:.2f}:1")
+            print(
+                f"{component:7} {look:5} over {name:5}, sheen {sheen:5}: {len(runs)} text runs, {drawn} painted,"
+                f" lowest {lowest:.2f}:1"
+            )
             if len(runs) < MIN_RUNS or drawn < len(runs):
                 print(f"  FAIL: expected at least {MIN_RUNS} runs, all painted")
                 failures += 1
