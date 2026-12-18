@@ -406,7 +406,8 @@ pub struct TaskUpdated {
     pub usage: Option<TaskUsage>,
 }
 
-/// Cumulative use of one task. Tokens and cost are present only when the
+/// Cumulative use of one task. `model_calls` counts every kind in `scope` (speech to
+/// text included); key on `instant` and `modality`, not on `model_calls`. Tokens and cost are present only when the
 /// provider reported them; nothing is estimated.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct TaskUsage {
@@ -418,8 +419,10 @@ pub struct TaskUsage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
     /// Part of `input_tokens` served from the provider's prompt cache, when it says so.
+    /// Every provider reports total prompt tokens; cache reads and writes are parts of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_input_tokens: Option<u64>,
+    /// Part of `input_tokens` written to the prompt cache (billed at its own rate).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_input_tokens: Option<u64>,
     /// Screenshots sent to a model over all calls, and their total pixels (when known).
@@ -465,6 +468,7 @@ pub struct KindUsage {
     pub audio_s: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_input_tokens: Option<u64>,
+    /// Part of `input_tokens` written to the prompt cache (billed at its own rate).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_input_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

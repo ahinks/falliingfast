@@ -437,17 +437,17 @@
       ]
     },
     "TaskUsage": {
-      "description": "What one task has used so far, cumulative. Model use for this task from the kinds listed in scope (the kinds that actually ran: planner, decider, grounder, pointer, stt, live); calls made outside any task are not attributed to one. by_kind splits the same numbers by kind and sums to the totals. stt is measured in audio_s; its tokens and cost are present only when the provider reports them. modality: voice when the request came from speech, else text. Only numbers the provider reported are present: tokens and cost_usd are omitted when unknown (never estimated, no price tables). partial: true when a counted call did not report its tokens, so the token sums are a lower bound. cost_usd sums only the calls that reported a cost (a local model reports none). instant: the task ran without a model. pointer: the pointer lane that ran, when one did.",
+      "description": "What one task has used so far, cumulative. Model use for this task from the kinds listed in scope (the kinds that actually ran: planner, decider, grounder, pointer, stt, live); calls made outside any task are not attributed to one. by_kind splits the same numbers by kind and sums to the totals. stt is measured in audio_s; its tokens and cost are present only when the provider reports them. modality: voice when the request came from speech, else text. model_calls counts every call of every kind in scope, speech to text included, so consumers should key on instant and modality rather than treat model_calls as planner turns. Cache numbers are parts of input_tokens (every provider reports total prompt tokens: Anthropic cache reads and writes are added in). Only numbers the provider reported are present: tokens and cost_usd are omitted when unknown (never estimated, no price tables). partial: true when a counted call did not report its tokens, so the token sums are a lower bound. cost_usd sums only the calls that reported a cost (a local model reports none). instant: the task ran without a model. pointer: the pointer lane that ran, when one did.",
       "type": "object", "required": ["model_calls", "elapsed_ms", "instant", "scope"], "additionalProperties": false,
       "properties": {
         "model_calls": {"type": "integer", "minimum": 0},
         "input_tokens": {"type": "integer", "minimum": 0},
         "output_tokens": {"type": "integer", "minimum": 0},
         "cost_usd": {"type": "number", "minimum": 0},
-        "cached_input_tokens": {"type": "integer", "minimum": 0, "description": "Part of the input the provider served from its prompt cache, when it says so."},
-        "cache_write_input_tokens": {"type": "integer", "minimum": 0, "description": "Input written to the prompt cache (billed at its own rate), when the provider says so."},
+        "cached_input_tokens": {"type": "integer", "minimum": 0, "description": "Part of input_tokens the provider served from its prompt cache, when it says so."},
+        "cache_write_input_tokens": {"type": "integer", "minimum": 0, "description": "Part of input_tokens written to the prompt cache (billed at its own rate), when the provider says so."},
         "images": {"type": "integer", "minimum": 1, "description": "Screenshots sent to a model, over all calls."},
-        "image_px": {"type": "integer", "minimum": 0, "description": "Total pixels of those screenshots, when every one said its size."},
+        "image_px": {"type": "integer", "minimum": 0, "description": "Total pixels of those screenshots; omitted as soon as any counted screenshot did not say its size."},
         "elapsed_ms": {"type": "integer", "minimum": 0},
         "instant": {"type": "boolean"},
         "pointer": {"enum": ["dexter", "vlm"]},

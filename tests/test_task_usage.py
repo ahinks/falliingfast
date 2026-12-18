@@ -540,3 +540,168 @@ def test_cache_writes_are_counted_apart_from_cache_reads():
     bare = UsageSink()
     bare.add_call(SimpleNamespace(input_tokens=1, output_tokens=1))
     assert "cache_write_input_tokens" not in bare.wire(1, False)
+
+
+# --------------------------------------- real-shaped provider replies (fix round 2)
+
+
+def sse(*events):
+    return "".join(f"data: {json.dumps(e)}\n\n" for e in events)
+
+
+def serve(monkeypatch, handler):
+    """Route the providers' HTTP through `handler` (request -> httpx.Response)."""
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(_http, "client", lambda base_url="": http)
+    return http
+
+
+async def drain(provider, **kw):
+    from freefall.providers.base import Message
+
+    return [c async for c in provider.stream([Message("user", "hi")], **kw)]
+
+
+def test_anthropic_input_tokens_include_the_cache_and_cache_parts_are_reported(monkeypatch):
+    from freefall.providers.anthropic import AnthropicProvider
+
+    body = sse(
+        {
+            "type": "message_start",
+            "message": {
+                "id": "m",
+                "usage": {
+                    "input_tokens": 12,
+                    "cache_creation_input_tokens": 300,
+                    "cache_read_input_tokens": 4000,
+                    "output_tokens": 1,
+                },
+            },
+        },
+        {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "ok"}},
+        {"type": "message_delta", "delta": {}, "usage": {"output_tokens": 9}},
+        {"type": "message_stop"},
+    )
+    serve(monkeypatch, lambda r: httpx.Response(200, text=body))
+    p = AnthropicProvider("claude", "k", "https://x")
+    asyncio.run(drain(p))
+    t = p.timing
+    assert (t.input_tokens, t.cached_input_tokens, t.cache_write_input_tokens, t.output_tokens) == (4312, 4000, 300, 9)
+    sink = UsageSink()
+    sink.add_call(t)
+    wire = sink.wire(1, False)
+    assert wire["input_tokens"] == 4312 and wire["cached_input_tokens"] + wire["cache_write_input_tokens"] <= 4312
+
+
+def test_gemini_counts_thinking_tokens_and_cache_and_records_a_retried_request(monkeypatch):
+    from freefall.providers.gemini import GeminiProvider
+
+    reply = sse(
+        {
+            "candidates": [{"content": {"parts": [{"text": "ok"}]}}],
+            "usageMetadata": {
+                "promptTokenCount": 500,
+                "candidatesTokenCount": 7,
+                "thoughtsTokenCount": 40,
+                "cachedContentTokenCount": 320,
+            },
+        }
+    )
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        if len(calls) == 1:
+            return httpx.Response(400, json={"error": {"status": "INVALID_ARGUMENT"}})
+        return httpx.Response(200, text=reply)
+
+    serve(monkeypatch, handler)
+    p = GeminiProvider("gemini-3.5-flash", "k", "https://x", thinking={"thinkingBudget": 0})
+    asyncio.run(drain(p))
+    assert len(calls) == 2 and p.timing.earlier_requests == 1
+    assert (p.timing.input_tokens, p.timing.output_tokens, p.timing.cached_input_tokens) == (500, 47, 320)
+    sink = UsageSink()
+    sink.add_call(p.timing)
+    wire = sink.wire(1, False)
+    assert wire["model_calls"] == 2 and wire["output_tokens"] == 47  # both requests are calls
+    assert wire["by_kind"]["planner"]["cached_input_tokens"] == 320
+
+
+def test_the_responses_api_populates_cached_input_tokens(monkeypatch):
+    from freefall.providers.openai_responses import OpenAIResponses
+
+    body = sse(
+        {"type": "response.output_text.delta", "delta": "ok"},
+        {
+            "type": "response.completed",
+            "response": {
+                "usage": {"input_tokens": 900, "output_tokens": 4, "input_tokens_details": {"cached_tokens": 640}}
+            },
+        },
+    )
+    real = httpx.AsyncClient
+    monkeypatch.setattr(
+        "freefall.providers.openai_responses.httpx.AsyncClient",
+        lambda **kw: real(transport=httpx.MockTransport(lambda r: httpx.Response(200, text=body)), **kw),
+    )
+    p = OpenAIResponses(api_key="k", base_url="https://x")
+    asyncio.run(drain(p))
+    assert (p.timing.input_tokens, p.timing.cached_input_tokens) == (900, 640)
+
+
+def test_codex_populates_cached_input_tokens():
+    from test_chatgpt_provider import note, run_memory
+
+    async def turn(t):
+        await t.from_codex.put(note("item/agentMessage/delta", itemId="a", delta="ok"))
+        await t.from_codex.put(
+            note(
+                "thread/tokenUsage/updated",
+                tokenUsage={"last": {"inputTokens": 1200, "outputTokens": 30, "cachedInputTokens": 700}},
+            )
+        )
+        await t.from_codex.put(note("turn/completed", turn={"id": "U", "status": "completed"}))
+
+    seen = {}
+
+    async def consume(p):
+        out = await drain(p)
+        seen["timing"] = p.timing
+        return out
+
+    run_memory(turn, consume)
+    assert (seen["timing"].input_tokens, seen["timing"].cached_input_tokens) == (1200, 700)
+
+
+def test_a_failed_decider_request_is_still_a_counted_call(monkeypatch):
+    http = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(500, json={})))
+    monkeypatch.setattr("freefall.decide.openai_decisions.client", lambda base_url="": http)
+    sink = UsageSink()
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(OpenAIDecisions(api_key="k").decide([step_done()], usage=sink))
+    assert sink.by_kind["decider"].calls == 1 and sink.wire(1, False)["partial"] is True
+
+
+def test_image_px_is_dropped_once_any_counted_image_lacks_it():
+    u = UsageSink()
+    u.record("decider", input_tokens=1, output_tokens=1, images=1, image_px=100)
+    assert u.wire(1, False)["image_px"] == 100
+    u.record("decider", input_tokens=1, output_tokens=1, images=1)  # a frame that did not say its size
+    wire = u.wire(1, False)
+    assert wire["images"] == 2 and "image_px" not in wire and "image_px" not in wire["by_kind"]["decider"]
+    other = UsageSink()
+    other.record("planner", input_tokens=1, output_tokens=1, images=1, image_px=50)
+    other.absorb(u)  # unknown stays unknown after merging
+    assert "image_px" not in other.wire(1, False)
+    assert other.wire(1, False)["by_kind"]["planner"]["image_px"] == 50  # a kind that knows everything keeps it
+
+
+def test_the_fake_decider_tolerates_image_numbers_in_its_reported_dict():
+    from freefall.types import Frame
+
+    d = FakeDecider({"step_done": 0.9})
+    d.reported = dict(input_tokens=1, output_tokens=1, images=5, image_px=7)
+    sink = UsageSink()
+    asyncio.run(d.decide([step_done()], images=[Frame(b"x", 2, 2, 0.0)], usage=sink))
+    assert (sink.by_kind["decider"].images, sink.by_kind["decider"].image_px) == (5, 7)

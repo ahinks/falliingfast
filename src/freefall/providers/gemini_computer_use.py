@@ -18,7 +18,7 @@ from typing import Any, AsyncIterator, Mapping, Sequence
 from ..act.keys import normalize_key
 from ..commands import MAX_TYPE_CHARS, MAX_WAIT_MS
 from ._http import sse_json
-from ..usage import cached_tokens
+from ..usage import cached_tokens, gemini_output_tokens
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 from .gemini import default_thinking
 
@@ -462,8 +462,8 @@ class GeminiComputerUseProvider:
         url = f"{self.base_url}/models/{self.model}:streamGenerateContent?alt=sse"
         headers = {"x-goog-api-key": self._key, "content-type": "application/json"}
 
+        self.timing = StreamTiming()
         while True:
-            self.timing = StreamTiming()
             payload = build_payload(
                 messages,
                 images,
@@ -503,7 +503,7 @@ class GeminiComputerUseProvider:
                         if (cached := cached_tokens(dict(usage))) is not None:
                             self.timing.cached_input_tokens = cached
                         if usage.get("candidatesTokenCount") is not None:
-                            self.timing.output_tokens = usage.get("candidatesTokenCount")
+                            self.timing.output_tokens = gemini_output_tokens(dict(usage))
 
                     for cand in event.get("candidates", ()):
                         parts = cand.get("content", {}).get("parts", ())
@@ -542,6 +542,9 @@ class GeminiComputerUseProvider:
                 # Some models reject a thinkingLevel with HTTP 400; drop it once and retry.
                 if self.thinking_level and not yielded and "HTTP 400" in str(exc):
                     self.thinking_level = None
+                    retried = self.timing.earlier_requests + 1
+                    self.timing = StreamTiming()
+                    self.timing.earlier_requests = retried
                     continue
                 raise
 

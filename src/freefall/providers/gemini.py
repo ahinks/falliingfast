@@ -6,7 +6,7 @@ import re
 from typing import AsyncIterator, Sequence
 
 from ._http import sse_json
-from ..usage import cached_tokens
+from ..usage import cached_tokens, gemini_output_tokens
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 
@@ -84,8 +84,8 @@ class GeminiProvider:
             raise ProviderError("no Gemini API key (set GEMINI_API_KEY)")
         url = f"{self.base_url}/models/{self.model}:streamGenerateContent?alt=sse"
         headers = {"x-goog-api-key": self._key, "content-type": "application/json"}
+        self.timing = StreamTiming()
         while True:
-            self.timing = StreamTiming()
             payload = build_payload(messages, images, max_tokens, self.thinking)
             yielded = False
             try:
@@ -104,12 +104,15 @@ class GeminiProvider:
                     usage = ev.get("usageMetadata")
                     if usage:
                         self.timing.input_tokens = usage.get("promptTokenCount")
-                        self.timing.output_tokens = usage.get("candidatesTokenCount")
+                        self.timing.output_tokens = gemini_output_tokens(usage)
                         self.timing.cached_input_tokens = cached_tokens(usage)
             except ProviderError as exc:
                 # Some models reject a thinking setting with HTTP 400; drop it once and retry.
                 if self.thinking and not yielded and "HTTP 400" in str(exc):
                     self.thinking = None
+                    retried = self.timing.earlier_requests + 1
+                    self.timing = StreamTiming()
+                    self.timing.earlier_requests = retried
                     continue
                 raise
             self.timing.mark_done()

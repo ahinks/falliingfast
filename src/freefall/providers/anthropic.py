@@ -68,7 +68,13 @@ class AnthropicProvider:
                     yield text
             elif kind == "message_start":
                 usage = ev.get("message", {}).get("usage", {})
-                self.timing.input_tokens = usage.get("input_tokens")
+                # Anthropic's input_tokens leaves out what was read from or written to
+                # the cache: report the whole prompt, cache reads and writes as parts of it.
+                parts = [
+                    usage.get(k) for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+                ]
+                counted = [v for v in parts if isinstance(v, int) and not isinstance(v, bool)]
+                self.timing.input_tokens = sum(counted) if isinstance(parts[0], int) else None
                 self.timing.cached_input_tokens = cached_tokens(usage)
                 self.timing.cache_write_input_tokens = cache_written_tokens(usage)
             elif kind == "message_delta":

@@ -46,6 +46,14 @@ def cache_written_tokens(usage) -> int | None:
     return None
 
 
+def gemini_output_tokens(usage) -> int | None:
+    """Gemini's billed output: the candidates plus the thinking tokens it counts apart."""
+    if not isinstance(usage, dict) or not _number(usage.get("candidatesTokenCount")):
+        return None
+    thoughts = usage.get("thoughtsTokenCount")
+    return usage["candidatesTokenCount"] + (thoughts if _number(thoughts) else 0)
+
+
 def reported(usage) -> dict:
     """`record()` keyword numbers out of a provider's `usage` object (OpenAI,
     OpenRouter, Anthropic or Gemini spelling); anything not a number is None."""
@@ -54,7 +62,7 @@ def reported(usage) -> dict:
     pick = lambda *keys: next((usage[k] for k in keys if _number(usage.get(k))), None)  # noqa: E731
     return dict(
         input_tokens=pick("input_tokens", "prompt_tokens", "promptTokenCount"),
-        output_tokens=pick("output_tokens", "completion_tokens", "candidatesTokenCount"),
+        output_tokens=pick("output_tokens", "completion_tokens") or gemini_output_tokens(usage),
         cost_usd=pick("cost", "cost_usd"),
         cached_input_tokens=cached_tokens(usage),
         cache_write_input_tokens=cache_written_tokens(usage),
@@ -80,7 +88,8 @@ class KindUsage:
     cached_input_tokens: int | None = None  # part of the input served from the provider's cache
     cache_write_input_tokens: int | None = None  # input written to the cache (billed at a different rate)
     images: int = 0  # screenshots sent to the model
-    image_px: int | None = None  # their total pixels, when every frame said its size
+    image_px: int | None = None  # their total pixels, only while every counted image said its size
+    px_unknown: bool = False  # some counted image did not: image_px would be a silent lower bound
 
     def wire(self) -> dict:
         out: dict = {"calls": self.calls}
@@ -93,6 +102,8 @@ class KindUsage:
             "audio_s",
             "image_px",
         ):
+            if field == "image_px" and self.px_unknown:
+                continue
             if (value := getattr(self, field)) is not None:
                 out[field] = value
         if self.images:
@@ -141,11 +152,16 @@ class UsageSink:
         ):
             if _number(value):
                 setattr(k, field, (getattr(k, field) or 0) + value)
+        if images > 0 and not _number(image_px):
+            k.px_unknown = True
         k.images += max(0, int(images))
 
     def record_timing(self, kind: str, timing, images=()) -> None:
         """A finished provider call; `timing` is its StreamTiming (or None);
-        `images`: the frames it was sent."""
+        `images`: the frames it was sent. Requests it retried first (a rejected
+        first try) are calls too, with nothing reported."""
+        if earlier := getattr(timing, "earlier_requests", 0):
+            self.record(kind, calls=earlier)
         self.record(
             kind,
             input_tokens=getattr(timing, "input_tokens", None),
@@ -200,7 +216,7 @@ class UsageSink:
                 cached_input_tokens=k.cached_input_tokens,
                 cache_write_input_tokens=k.cache_write_input_tokens,
                 images=k.images,
-                image_px=k.image_px,
+                image_px=None if k.px_unknown else k.image_px,
             )
         self.partial = self.partial or other.partial
         if other.modality == "voice":
@@ -220,7 +236,9 @@ class UsageSink:
     cost_usd = property(lambda self: self._total("cost_usd"))
     cached_input_tokens = property(lambda self: self._total("cached_input_tokens"))
     cache_write_input_tokens = property(lambda self: self._total("cache_write_input_tokens"))
-    image_px = property(lambda self: self._total("image_px"))
+    image_px = property(
+        lambda self: None if any(k.px_unknown for k in self.by_kind.values()) else self._total("image_px")
+    )
     images = property(lambda self: sum(k.images for k in self.by_kind.values()))
 
     @property
