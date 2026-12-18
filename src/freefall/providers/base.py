@@ -60,6 +60,7 @@ class StreamTiming:
     cost_usd: float | None = None
     # Part of input_tokens the provider served from its prompt cache, when it says so.
     cached_input_tokens: int | None = None
+    cache_write_input_tokens: int | None = None  # input written to the cache (Anthropic)
 
     def mark_headers(self) -> None:
         if self.headers_at is None:

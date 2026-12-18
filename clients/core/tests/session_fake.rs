@@ -667,3 +667,35 @@ fn end_audio_encodes_transcribe_only() {
     assert_eq!(brain.expect("input.audio.end"), json!({}));
     assert!(c.send_audio(&[1]).is_err(), "odd PCM16 is refused");
 }
+
+#[test]
+fn text_from_a_transcript_names_it_and_the_transcript_carries_its_usage() {
+    let (mut c, mut brain, _h) = session(Mode::DryRun, false);
+    brain.say(
+        "live.transcript",
+        json!({"role": "user", "text": "open mail", "final": true, "id": "tr1",
+               "usage": {"calls": 1, "audio_s": 2.4}}),
+    );
+    let Some(BrainEvent::Transcript(t)) = c.pump(T).unwrap() else {
+        panic!("not a transcript")
+    };
+    let id = t.id.clone().expect("transcript id");
+    let usage = t.usage.expect("transcript usage");
+    assert_eq!((usage.calls, usage.audio_s, usage.input_tokens), (1, Some(2.4), None));
+    c.send_text_from_transcript("open mail", &id).unwrap();
+    let sent = brain.expect("input.text.append");
+    assert_eq!(sent, json!({"text": "open mail", "transcript_id": "tr1"}));
+    // Plain typed text stays as it was: no transcript_id.
+    c.send_text("open mail").unwrap();
+    assert_eq!(brain.expect("input.text.append"), json!({"text": "open mail"}));
+}
+
+#[test]
+fn a_transcript_from_an_older_brain_has_no_id_or_usage() {
+    let (mut c, mut brain, _h) = session(Mode::DryRun, false);
+    brain.say("live.transcript", json!({"role": "user", "text": "hi", "final": true}));
+    let Some(BrainEvent::Transcript(t)) = c.pump(T).unwrap() else {
+        panic!("not a transcript")
+    };
+    assert!(t.id.is_none() && t.usage.is_none());
+}

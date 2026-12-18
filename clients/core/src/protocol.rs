@@ -381,6 +381,12 @@ pub struct LiveTranscript {
     pub text: String,
     #[serde(rename = "final", default)]
     pub final_: Option<bool>,
+    /// Id of a user transcript; pass it to `send_text_from_transcript`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// What transcribing this speech used (kind stt), also when no task starts from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<KindUsage>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -414,6 +420,8 @@ pub struct TaskUsage {
     /// Part of `input_tokens` served from the provider's prompt cache, when it says so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_input_tokens: Option<u64>,
     /// Screenshots sent to a model over all calls, and their total pixels (when known).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<u32>,
@@ -457,6 +465,8 @@ pub struct KindUsage {
     pub audio_s: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_input_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

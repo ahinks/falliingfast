@@ -35,10 +35,10 @@ class ReportingFake(FakeProvider):
 
 
 @asynccontextmanager
-async def session(monkeypatch, provider=None):
+async def session(monkeypatch, provider=None, stt="fake:search"):
     if provider is not None:
         monkeypatch.setattr("freefall.server.session.get_provider", lambda *a, **k: provider)
-    hub = Hub(Config(provider="fake:usage", decider="local", stt="fake:search"))
+    hub = Hub(Config(provider="fake:usage", decider="local", stt=stt))
     with socket_dir() as tmp:
         async with ws_connection(hub.websocket, tmp + "/ws") as ws:
             await send(ws, "session.create", mode="dry-run", modes=["dry-run"], drive_consent=True)
@@ -50,7 +50,7 @@ async def session(monkeypatch, provider=None):
             yield ws
 
 
-async def finished(ws, not_task=None):
+async def finished(ws, not_task=()):
     """The task's `done` update (of a task other than `not_task`); client
     acknowledgements are sent as asked."""
     async with asyncio.timeout(5):
@@ -62,7 +62,7 @@ async def finished(ws, not_task=None):
             if (
                 event["type"] == "task.updated"
                 and event["data"]["state"] in ("done", "stopped")
-                and event["data"]["task_id"] != not_task
+                and event["data"]["task_id"] not in not_task
             ):
                 return event["data"]
 
@@ -359,7 +359,7 @@ def test_voice_request_is_marked_voice(monkeypatch):
             await send(ws, "input.audio.end")
             voice = await finished(ws)
             await send(ws, "input.text.append", text="scroll up")
-            typed = await finished(ws, not_task=voice["task_id"])
+            typed = await finished(ws, not_task=[voice["task_id"]])
             return voice, typed
 
     voice, typed = asyncio.run(run())
@@ -461,3 +461,82 @@ def test_decider_and_grounder_calls_report_the_images_they_were_sent(monkeypatch
     brain.usage = sink
     asyncio.run(brain.run("test"))
     assert sink.by_kind["planner"].images >= 1 and sink.by_kind["planner"].image_px > 0
+
+
+# ------------------------------------------- the tray's path: transcribe_only, then text
+
+
+def speech(seconds=1.0):
+    import array
+    import math
+
+    n = int(24000 * seconds)
+    return array.array("h", (int(8000 * math.sin(2 * math.pi * 220 * i / 24000)) for i in range(n))).tobytes()
+
+
+async def transcribe(ws, seconds=1.0):
+    """Push-to-talk the way the tray does it: audio, then a transcribe_only end."""
+    from freefall.server.session import HEADER
+
+    await ws.send(HEADER.pack(2, 0.1, 1) + speech(seconds))
+    await send(ws, "input.audio.end", transcribe_only=True)
+    async with asyncio.timeout(5):
+        while True:
+            event = json.loads(await ws.recv())
+            if event["type"] == "live.transcript" and event["data"]["role"] == "user":
+                return event["data"]
+
+
+def test_transcribe_only_reports_its_usage_and_the_task_absorbs_it_once(monkeypatch):
+    async def run():
+        async with session(monkeypatch) as ws:
+            heard = await transcribe(ws, 2.0)
+            await send(ws, "input.text.append", text="scroll up", transcript_id=heard["id"])
+            first = await finished(ws)
+            # The same id again: already used, so this task is plain text.
+            await send(ws, "input.text.append", text="scroll down", transcript_id=heard["id"])
+            second = await finished(ws, not_task=[first["task_id"]])
+            await send(ws, "input.text.append", text="scroll up", transcript_id="nope")
+            third = await finished(ws, not_task=[first["task_id"], second["task_id"]])
+            return heard, first, second, third
+
+    heard, first, second, third = asyncio.run(run())
+    assert heard["usage"] == {"calls": 1, "audio_s": pytest.approx(2.0)} and heard["id"]
+    assert first["usage"]["modality"] == "voice"
+    assert first["usage"]["by_kind"]["stt"] == {"calls": 1, "audio_s": pytest.approx(2.0)}
+    for later in (second, third):  # reused and unknown ids are ignored: no double counting
+        assert later["usage"]["modality"] == "text" and "stt" not in later["usage"]["scope"]
+
+
+def test_a_stop_utterance_reports_its_usage_on_the_transcript(monkeypatch):
+    from freefall.server.session import HEADER
+
+    async def run():
+        async with session(monkeypatch, stt="fake:stop") as ws:
+            await ws.send(HEADER.pack(2, 0.1, 1) + speech())
+            await send(ws, "input.audio.end")  # a spoken request that is not transcribe_only
+            async with asyncio.timeout(5):
+                while True:
+                    event = json.loads(await ws.recv())
+                    if event["type"] == "live.transcript":
+                        return event["data"], ws.brain_session.transcripts
+
+    heard, pending = asyncio.run(run())
+    assert heard["text"] == "stop" and heard["usage"]["calls"] == 1 and heard["id"]
+    assert pending == {}  # nothing waits for a task: it is reported, not kept
+
+
+def test_cache_writes_are_counted_apart_from_cache_reads():
+    from freefall.usage import cache_written_tokens
+
+    assert cache_written_tokens({"cache_creation_input_tokens": 120}) == 120
+    assert cache_written_tokens({"cache_read_input_tokens": 5}) is None
+    u = UsageSink()
+    u.add_call(SimpleNamespace(input_tokens=10, output_tokens=1, cached_input_tokens=800, cache_write_input_tokens=120))
+    u.record("decider", input_tokens=1, output_tokens=1, cache_write_input_tokens=30)
+    wire = u.wire(1, False)
+    assert wire["by_kind"]["planner"]["cache_write_input_tokens"] == 120
+    assert wire["cache_write_input_tokens"] == 150 and wire["cached_input_tokens"] == 800
+    bare = UsageSink()
+    bare.add_call(SimpleNamespace(input_tokens=1, output_tokens=1))
+    assert "cache_write_input_tokens" not in bare.wire(1, False)

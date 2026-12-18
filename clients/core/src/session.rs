@@ -216,6 +216,15 @@ impl<T: Transport> Client<T> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
     }
 
+    /// Words that came from a transcribe_only request: the task they start counts
+    /// that speech's usage and is a voice request. Unknown or used ids are ignored.
+    pub fn send_text_from_transcript(&mut self, text: &str, transcript_id: &str) -> Result<(), String> {
+        self.send(
+            ev::INPUT_TEXT_APPEND,
+            &json!({ "text": text, "transcript_id": transcript_id }),
+        )
+    }
+
     /// Push-to-talk audio (PCM16 24 kHz mono) as AudioIn frames, chunked.
     pub fn send_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
         if pcm.len() % 2 != 0 {

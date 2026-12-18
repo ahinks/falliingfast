@@ -38,6 +38,14 @@ def cached_tokens(usage) -> int | None:
     return None
 
 
+def cache_written_tokens(usage) -> int | None:
+    """Input tokens written to the provider's prompt cache (billed at their own
+    rate): Anthropic `cache_creation_input_tokens`. None when not reported."""
+    if isinstance(usage, dict) and _number(usage.get("cache_creation_input_tokens")):
+        return usage["cache_creation_input_tokens"]
+    return None
+
+
 def reported(usage) -> dict:
     """`record()` keyword numbers out of a provider's `usage` object (OpenAI,
     OpenRouter, Anthropic or Gemini spelling); anything not a number is None."""
@@ -49,6 +57,7 @@ def reported(usage) -> dict:
         output_tokens=pick("output_tokens", "completion_tokens", "candidatesTokenCount"),
         cost_usd=pick("cost", "cost_usd"),
         cached_input_tokens=cached_tokens(usage),
+        cache_write_input_tokens=cache_written_tokens(usage),
     )
 
 
@@ -69,12 +78,21 @@ class KindUsage:
     cost_usd: float | None = None
     audio_s: float | None = None
     cached_input_tokens: int | None = None  # part of the input served from the provider's cache
+    cache_write_input_tokens: int | None = None  # input written to the cache (billed at a different rate)
     images: int = 0  # screenshots sent to the model
     image_px: int | None = None  # their total pixels, when every frame said its size
 
     def wire(self) -> dict:
         out: dict = {"calls": self.calls}
-        for field in ("input_tokens", "output_tokens", "cached_input_tokens", "cost_usd", "audio_s", "image_px"):
+        for field in (
+            "input_tokens",
+            "output_tokens",
+            "cached_input_tokens",
+            "cache_write_input_tokens",
+            "cost_usd",
+            "audio_s",
+            "image_px",
+        ):
             if (value := getattr(self, field)) is not None:
                 out[field] = value
         if self.images:
@@ -99,6 +117,7 @@ class UsageSink:
         cost_usd=None,
         audio_s=None,
         cached_input_tokens=None,
+        cache_write_input_tokens=None,
         images: int = 0,
         image_px=None,
     ) -> None:
@@ -117,6 +136,7 @@ class UsageSink:
             ("cost_usd", cost_usd),
             ("audio_s", audio_s),
             ("cached_input_tokens", cached_input_tokens),
+            ("cache_write_input_tokens", cache_write_input_tokens),
             ("image_px", image_px),
         ):
             if _number(value):
@@ -132,6 +152,7 @@ class UsageSink:
             output_tokens=getattr(timing, "output_tokens", None),
             cost_usd=getattr(timing, "cost_usd", None),
             cached_input_tokens=getattr(timing, "cached_input_tokens", None),
+            cache_write_input_tokens=getattr(timing, "cache_write_input_tokens", None),
             **image_stats(images),
         )
 
@@ -156,6 +177,7 @@ class UsageSink:
             output_tokens=getattr(result, "output_tokens", None),
             cost_usd=getattr(result, "cost_usd", None),
             cached_input_tokens=getattr(result, "cached_input_tokens", None),
+            cache_write_input_tokens=getattr(result, "cache_write_input_tokens", None),
             images=getattr(result, "images", 0),
             image_px=getattr(result, "image_px", None),
         )
@@ -176,6 +198,7 @@ class UsageSink:
                 cost_usd=k.cost_usd,
                 audio_s=k.audio_s,
                 cached_input_tokens=k.cached_input_tokens,
+                cache_write_input_tokens=k.cache_write_input_tokens,
                 images=k.images,
                 image_px=k.image_px,
             )
@@ -196,6 +219,7 @@ class UsageSink:
     output_tokens = property(lambda self: self._total("output_tokens"))
     cost_usd = property(lambda self: self._total("cost_usd"))
     cached_input_tokens = property(lambda self: self._total("cached_input_tokens"))
+    cache_write_input_tokens = property(lambda self: self._total("cache_write_input_tokens"))
     image_px = property(lambda self: self._total("image_px"))
     images = property(lambda self: sum(k.images for k in self.by_kind.values()))
 
@@ -203,6 +227,10 @@ class UsageSink:
     def scope(self) -> list[str]:
         """The kinds that actually ran for this task."""
         return [kind for kind in KINDS if kind in self.by_kind]
+
+    def kind_wire(self, kind: str) -> dict | None:
+        """One kind's numbers as on the wire (KindUsage), or None if it never ran."""
+        return self.by_kind[kind].wire() if kind in self.by_kind else None
 
     def wire(self, elapsed_ms: int, instant: bool) -> dict:
         """The `usage` object of `task.updated`: unknown numbers are left out."""
@@ -217,7 +245,15 @@ class UsageSink:
             out["by_kind"] = {kind: self.by_kind[kind].wire() for kind in self.scope}
         if self.partial:
             out["partial"] = True
-        for field in ("input_tokens", "output_tokens", "cached_input_tokens", "cost_usd", "image_px", "pointer"):
+        for field in (
+            "input_tokens",
+            "output_tokens",
+            "cached_input_tokens",
+            "cache_write_input_tokens",
+            "cost_usd",
+            "image_px",
+            "pointer",
+        ):
             if (value := getattr(self, field)) is not None:
                 out[field] = value
         if self.images:

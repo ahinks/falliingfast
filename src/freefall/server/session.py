@@ -217,6 +217,7 @@ class Session:
         # the app with memory.set. Held in this session only, never written
         # here; it reaches only the planner prompt.
         self.memory = ""
+        self.transcripts = {}  # id -> UsageSink of a transcribe_only request not yet used by a task
         self.runs = {}  # task id -> TaskRun: usage and time of tasks run in this session
         self.user_tasks = set()  # task ids the user started in the app (origin "user")
         self.displays = {}  # display id -> session.create display info (origin, size in points)
@@ -396,6 +397,17 @@ class Session:
     def guard_tripped(self):
         return self.frame_guard is not None and bool(self.frame_guard.tripped)
 
+    async def transcript(self, spoken, text, keep=False):
+        """The user's words as `live.transcript`, with this speech's usage (kind stt).
+        keep: remember the usage under the transcript's id for a task started from it."""
+        tid = uuid.uuid4().hex
+        if keep:
+            self.transcripts[tid] = spoken
+            while len(self.transcripts) > 16:  # a client that never uses them cannot grow this
+                del self.transcripts[next(iter(self.transcripts))]
+        extra = {"usage": spoken.kind_wire("stt")} if spoken.by_kind.get("stt") else {}
+        await self.emit("live.transcript", role="user", text=text, final=True, id=tid, **extra)
+
     async def listen(self, pcm, transcribe_only=False):
         try:
             # Silence is never transcribed (nor sent to a cloud speech service).
@@ -407,19 +419,30 @@ class Session:
             # those are not a request, so nothing is planned for them.
             text = clean_transcript(text)
             if not text:
+                if spoken.by_kind:  # it was transcribed (and billed): the client still sees what it used
+                    await self.transcript(spoken, "")
                 await self.emit("error", code="audio", message="No speech heard")
                 return
             if transcribe_only:
                 # The client routes the words itself: nothing starts or stops here.
-                await self.emit("live.transcript", role="user", text=text, final=True)
+                # The transcript carries this speech's usage; a task the client starts
+                # from these words names the transcript (`transcript_id`) to absorb it.
+                await self.transcript(spoken, text, keep=True)
                 return
             if is_stop(text):
                 # "stop", "arrête", "توقف" ...: stop like Esc twice, even while
                 # a task runs (a new task would only be refused as busy).
+                await self.transcript(spoken, text)
                 await self.stop()
                 return
-            if not self.guard_tripped():
+            if self.guard_tripped():
+                await self.transcript(spoken, text)
+                return
+            try:
                 await self.start(text, user=True, spoken=spoken)  # spoken by the user
+            except ValueError:
+                await self.transcript(spoken, text)  # refused (busy ...): its usage is not lost
+                raise
         except MissingSTTKey as exc:
             self.last_error = str(exc)
             await self.emit(
@@ -487,7 +510,15 @@ class Session:
                     raise ValueError("invalid replay flag")
                 # Typed by the user, unless it is a History replay: a replayed
                 # title may be model text, so it never becomes a user task.
-                await self.start(d["text"], user=not replay)
+                tid = d.get("transcript_id")
+                if tid is not None and not isinstance(tid, str):
+                    raise ValueError("invalid transcript_id")
+                # Words that came from speech: that speech's usage joins the task, once.
+                # An unknown or already used id is ignored (the task is text).
+                spoken = self.transcripts.get(tid) if tid else None
+                await self.start(d["text"], user=not replay, spoken=spoken)
+                if spoken is not None:
+                    del self.transcripts[tid]
             case "client.state":
                 held = d.get("held", [])
                 if not isinstance(held, list) or not all(isinstance(k, str) for k in held):

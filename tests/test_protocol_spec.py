@@ -453,3 +453,12 @@ def test_usage_by_kind_is_optional_and_checked():
     assert errors(update(by_kind={"telepathy": {"calls": 1}}))  # not a kind of model call
     assert errors(update(by_kind={"stt": {"audio_s": 2.4}}))  # calls is required
     assert errors(update(modality="telepathy"))
+
+
+def test_transcript_id_and_usage_are_optional_and_checked():
+    spoken = {"role": "user", "text": "open mail", "final": True}
+    assert not errors(envelope("live.transcript", spoken))  # an older brain
+    assert not errors(envelope("live.transcript", dict(spoken, id="a1", usage={"calls": 1, "audio_s": 2.4})))
+    assert errors(envelope("live.transcript", dict(spoken, usage={"audio_s": 2.4})))  # calls is required
+    assert not errors(envelope("input.text.append", {"text": "open mail", "transcript_id": "a1"}))
+    assert errors(envelope("input.text.append", {"text": "open mail", "transcript_id": 7}))

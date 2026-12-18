@@ -180,6 +180,7 @@
       "type": "object", "required": ["text"], "additionalProperties": false,
       "properties": {
         "text": {"type": "string"},
+        "transcript_id": {"type": "string", "description": "The id of the `live.transcript` these words came from (a transcribe_only request). The task then counts that speech's usage and is marked voice. Unknown or already used ids are ignored."},
         "replay": {"type": "boolean", "description": "true: a History replay. The title may be model text, so the task starts with origin model and is never remembered. Absent or false: typed by the user."}
       },
       "examples": [{"text": "show me a dry run"}, {"text": "show me a dry run", "replay": true}]
@@ -444,6 +445,7 @@
         "output_tokens": {"type": "integer", "minimum": 0},
         "cost_usd": {"type": "number", "minimum": 0},
         "cached_input_tokens": {"type": "integer", "minimum": 0, "description": "Part of the input the provider served from its prompt cache, when it says so."},
+        "cache_write_input_tokens": {"type": "integer", "minimum": 0, "description": "Input written to the prompt cache (billed at its own rate), when the provider says so."},
         "images": {"type": "integer", "minimum": 1, "description": "Screenshots sent to a model, over all calls."},
         "image_px": {"type": "integer", "minimum": 0, "description": "Total pixels of those screenshots, when every one said its size."},
         "elapsed_ms": {"type": "integer", "minimum": 0},
@@ -469,6 +471,7 @@
         "cost_usd": {"type": "number", "minimum": 0},
         "audio_s": {"type": "number", "minimum": 0},
         "cached_input_tokens": {"type": "integer", "minimum": 0},
+        "cache_write_input_tokens": {"type": "integer", "minimum": 0},
         "images": {"type": "integer", "minimum": 1},
         "image_px": {"type": "integer", "minimum": 0}
       },
@@ -507,8 +510,9 @@
     "LiveTranscript": {
       "x-events": ["live.transcript"], "x-direction": "brain-to-client", "x-swift": "LiveTranscript",
       "type": "object", "required": ["role", "text"], "additionalProperties": false,
-      "properties": {"role": {"enum": ["user", "agent"]}, "text": {"type": "string"}, "final": {"type": "boolean"}},
-      "examples": [{"role": "agent", "text": "Opening the search field", "final": false}]
+      "description": "id and usage come with the user's transcript of a spoken request: usage is what transcribing that speech used (kind stt), also when no task starts from it (stop, refused, empty).",
+      "properties": {"role": {"enum": ["user", "agent"]}, "text": {"type": "string"}, "final": {"type": "boolean"}, "id": {"type": "string"}, "usage": {"$ref": "#/$defs/KindUsage"}},
+      "examples": [{"role": "agent", "text": "Opening the search field", "final": false}, {"role": "user", "text": "open mail", "final": true, "id": "9f2c", "usage": {"calls": 1, "audio_s": 2.4}}]
     },
     "LiveActivity": {
       "x-events": ["live.activity"], "x-direction": "brain-to-client", "x-swift": "LiveActivity",
