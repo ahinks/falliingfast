@@ -83,3 +83,63 @@ def test_pointer_time_reads_the_key_from_env_only(capsys, monkeypatch):
     # There is no key option.
     with pytest.raises(SystemExit):
         main(["pointer-time", "--url", "ws://127.0.0.1:1/ws", "--key", "x"])
+
+
+# ---- `freefall mcp --http` leaves with the tray (it holds stdin open)
+def test_mcp_http_watches_stdin_only_with_the_app_switch(monkeypatch):
+    import freefall.cli as cli
+
+    watched = []
+    monkeypatch.setattr(cli, "exit_with_app", lambda: watched.append(True))
+    monkeypatch.setattr("freefall.mcp.run", lambda http: None)
+    args = cli.build_parser().parse_args(["mcp", "--http", "127.0.0.1:8766"])
+    monkeypatch.delenv("FREEFALL_EXIT_WITH_APP", raising=False)
+    args.func(args)
+    assert watched == []
+    monkeypatch.setenv("FREEFALL_EXIT_WITH_APP", "1")
+    args.func(args)
+    assert watched == [True]
+    # Over stdio stdin is the protocol: never watched.
+    stdio = cli.build_parser().parse_args(["mcp"])
+    stdio.func(stdio)
+    assert watched == [True]
+
+
+def test_mcp_http_exits_when_its_stdin_closes(tmp_path):
+    import os
+    import socket
+    import subprocess
+    import sys
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    env = dict(os.environ, FREEFALL_EXIT_WITH_APP="1", FREEFALL_MCP_TOKEN="t" * 40)
+    src = os.path.join(os.path.dirname(__file__), "..", "src")
+    env["PYTHONPATH"] = os.pathsep.join([src, env.get("PYTHONPATH", "")])
+    child = subprocess.Popen(
+        [sys.executable, "-m", "freefall.cli", "mcp", "--http", f"127.0.0.1:{port}"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=env,
+    )
+    try:
+        import time
+
+        end = time.time() + 20
+        while time.time() < end:
+            try:
+                socket.create_connection(("127.0.0.1", port), 0.2).close()
+                break
+            except OSError:
+                assert child.poll() is None, "the server quit by itself"
+                time.sleep(0.1)
+        else:
+            raise AssertionError("the server never listened")
+        child.stdin.close()  # the app went away
+        child.wait(10)  # exits (SIGTERM) instead of staying on the port
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()

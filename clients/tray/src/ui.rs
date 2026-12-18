@@ -674,11 +674,31 @@ impl Assistants {
         self.coordinator.assistants().iter().any(|a| busy(a.state()))
     }
 
-    /// A task is running in Drive (what taking back its consent must end).
-    pub fn drive_running(&self) -> bool {
-        self.slots.iter().any(|(id, slot)| {
-            slot.spec.mode == Mode::Drive && self.coordinator.assistant(*id).is_some_and(|a| busy(a.state()))
-        })
+    /// Drive's consent was taken back: every assistant that is in Drive (its
+    /// session or its mode) stops its task and falls back to Dry run, with a
+    /// fresh session when idle. Assistants in other modes keep working.
+    pub fn revoke_drive(&mut self, now: f64) {
+        if self.mode == Mode::Drive {
+            self.mode = Mode::DryRun;
+        }
+        let in_drive: Vec<AssistantId> = self
+            .coordinator
+            .assistants()
+            .iter()
+            .map(|a| a.id())
+            .filter(|id| {
+                self.slots.get(id).is_some_and(|s| s.spec.mode == Mode::Drive)
+                    || self.coordinator.assistant(*id).is_some_and(|a| a.mode() == Mode::Drive)
+            })
+            .collect();
+        for id in in_drive {
+            if self.coordinator.assistant(id).is_some_and(|a| busy(a.state())) {
+                self.stop(id, now);
+            }
+            if self.coordinator.set_mode(id, Mode::DryRun) == ModeChange::Reopen {
+                self.reopen_if_idle(id);
+            }
+        }
     }
 
     /// Whether a task failed since this was last asked.
@@ -1064,6 +1084,10 @@ fn apps_json(apps: &[App]) -> String {
         })
         .collect();
     serde_json::Value::from(list).to_string()
+}
+
+fn allowed_here(settings: &Settings, drive_platform: bool) -> bool {
+    settings.drive_consent && drive_platform
 }
 
 fn look_name(look: Look) -> &'static str {
@@ -1471,6 +1495,7 @@ impl qobject::AssistantsModel {
                         rust.settings_changed = Some(settings_changed);
                         rust.brain_changed = Some(brain_changed);
                         rust.starting = false;
+                        rust.controller.started();
                         rust.apps = Some(Arc::new(Mutex::new(apps)));
                         // The assistants may have reported (Connected, or a
                         // brain that is down) before this ran; their wake-up
@@ -1487,7 +1512,13 @@ impl qobject::AssistantsModel {
                     Err(offline) => {
                         eprintln!("freefall-tray: not started: {}", offline.message);
                         model.as_mut().rust_mut().starting = false;
-                        model.as_mut().rust_mut().controller.say(&offline.message);
+                        // A missing key is said for whichever provider is chosen
+                        // (and goes once its key is saved); anything else as it is.
+                        if offline.opens_settings && crate::brain::is_missing_key_copy(&offline.message) {
+                            model.as_mut().rust_mut().controller.expect_a_key();
+                        } else {
+                            model.as_mut().rust_mut().controller.say(&offline.message);
+                        }
                         model.as_mut().rust_mut().offline = offline.message;
                         model.as_mut().publish();
                         if offline.opens_settings {
@@ -1657,16 +1688,18 @@ impl qobject::AssistantsModel {
         if let Some(ui) = self.as_mut().rust_mut().ui.as_mut() {
             ui.set_speak_replies(settings.speak_replies);
         }
-        // Consent taken back: a task running in Drive ends, and no assistant
-        // is left in Drive (its next session opens without consent).
-        let allowed = settings.drive_consent && self.drive_platform;
-        if !allowed && let Some(ui) = self.as_mut().rust_mut().ui.as_mut() {
-            if !settings.drive_consent && ui.drive_running() {
-                ui.stop_all(now);
-            }
-            if ui.mode() == Mode::Drive {
-                ui.set_mode(Mode::DryRun, false);
-            }
+        // Consent taken back: Drive's tasks end and its assistants fall back
+        // to Dry run (others keep working). Where Drive is only locked on
+        // this desktop nothing is running in it, so the mode alone falls back.
+        if !settings.drive_consent
+            && let Some(ui) = self.as_mut().rust_mut().ui.as_mut()
+        {
+            ui.revoke_drive(now);
+        } else if !allowed_here(&settings, self.drive_platform)
+            && let Some(ui) = self.as_mut().rust_mut().ui.as_mut()
+            && ui.mode() == Mode::Drive
+        {
+            ui.set_mode(Mode::DryRun, false);
         }
         if let Some(changed) = &self.settings_changed {
             changed(settings.clone());
@@ -1752,8 +1785,14 @@ impl qobject::AssistantsModel {
         }
     }
 
-    fn settings_set(mut self: Pin<&mut Self>, field: &QString, value: &QString) {
-        let (field, value) = (field.to_string(), value.to_string());
+    fn settings_set(self: Pin<&mut Self>, field: &QString, value: &QString) {
+        self.edit_settings(&field.to_string(), &value.to_string(), false);
+    }
+
+    /// One edit: loaded from the file, edited, saved and applied. An edit that
+    /// moves a key in the keyring waits for that, on a thread, and comes
+    /// back here with `after_keys`.
+    fn edit_settings(mut self: Pin<&mut Self>, field: &str, value: &str, after_keys: bool) {
         let Some(path) = settings::settings_path() else {
             self.as_mut().rust_mut().controller.say("There is no settings folder.");
             return self.publish_settings();
@@ -1768,18 +1807,41 @@ impl qobject::AssistantsModel {
                 return self.publish_settings();
             }
         };
-        let effects = self.as_mut().rust_mut().controller.apply(&mut edited, &field, &value);
+        let controller = &mut self.as_mut().rust_mut().controller;
+        let effects = if after_keys {
+            controller.apply_after_keys(&mut edited, field, value)
+        } else {
+            controller.apply(&mut edited, field, value)
+        };
         let Ok(effects) = effects else {
             return self.publish_settings();
         };
-        if let Err(e) = edited.save(&path) {
-            self.as_mut().rust_mut().controller.say(&e);
-            return self.publish_settings();
+        if let Some(op) = effects.key_op {
+            let secrets = self.controller.secrets().clone();
+            let (field, value) = (field.to_owned(), value.to_owned());
+            let qt = self.qt_thread();
+            thread::spawn(move || {
+                let result = op.run(&secrets);
+                let _ = qt.queue(move |mut model| match result {
+                    Ok(()) => model.edit_settings(&field, &value, true),
+                    Err(why) => {
+                        model.as_mut().rust_mut().controller.say(&why);
+                        model.publish_settings();
+                    }
+                });
+            });
+            return;
         }
+        // The entry at login first: when it cannot be changed the switch stays as it was.
         if let Some(on) = effects.login
             && let Err(e) = settings::apply_start_at_login(on)
         {
+            edited.start_at_login = !on;
             self.as_mut().rust_mut().controller.say(&e);
+        }
+        if let Err(e) = edited.save(&path) {
+            self.as_mut().rust_mut().controller.say(&e);
+            return self.publish_settings();
         }
         match effects.mcp {
             Some(true) => self.as_mut().mcp_start(false),
@@ -1815,6 +1877,7 @@ impl qobject::AssistantsModel {
             return self.publish_settings();
         };
         let qt = self.qt_thread();
+        let server_key = kind.starts_with("dexter:");
         thread::spawn(move || {
             let result = job.run();
             let _ = qt.queue(move |mut model| {
@@ -1823,6 +1886,10 @@ impl qobject::AssistantsModel {
                 if saved {
                     model.as_mut().brain_offer();
                     model.as_mut().retry_start();
+                    // A server's key may be what lets it answer: time Auto again.
+                    if server_key {
+                        model.as_mut().time_servers();
+                    }
                 }
                 model.publish_settings();
             });
@@ -1832,7 +1899,8 @@ impl qobject::AssistantsModel {
     fn copy_text(mut self: Pin<&mut Self>, kind: &QString) {
         match self.controller.copy_text(&kind.to_string()) {
             Ok(text) => {
-                crate::app::copy_to_clipboard(&QString::from(text.as_str()));
+                let kind = kind.to_string();
+                crate::app::copy_to_clipboard(&QString::from(text.as_str()), settings_edit::clipboard_clear_ms(&kind));
                 self.as_mut().rust_mut().controller.say("");
             }
             Err(why) => self.as_mut().rust_mut().controller.say(&why),

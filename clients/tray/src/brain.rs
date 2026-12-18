@@ -42,6 +42,11 @@ pub enum BrainError {
     DidNotStart(String),
 }
 
+/// Whether `message` is the missing-key copy (`BrainError::MissingKey`'s).
+pub fn is_missing_key_copy(message: &str) -> bool {
+    message.starts_with("Add your ") && message.ends_with(" key in Settings to start Freefall.")
+}
+
 impl BrainError {
     pub fn opens_settings(&self) -> bool {
         matches!(self, Self::MissingKey(_))

@@ -99,7 +99,7 @@ Item {
                 objectName: "settingsMessage"
                 Layout.fillWidth: true
                 visible: text !== ""
-                text: [settings.view.message || "", settings.view.keyring_error || ""].filter(t => t !== "").join(" ")
+                text: [settings.view.banner || "", settings.view.message || "", settings.view.keyring_error || ""].filter(t => t !== "").join(" ")
                 color: settings.theme.alert
                 font.pixelSize: 13
                 wrapMode: Text.WordWrap

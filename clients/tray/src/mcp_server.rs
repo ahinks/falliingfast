@@ -9,7 +9,7 @@
 use std::fmt;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// The HTTP server's port.
@@ -43,12 +43,18 @@ pub enum McpClient {
     Cursor,
 }
 
-/// 64 hex characters (256 bits) from the OS random source.
-pub fn new_token() -> String {
+/// 64 hex characters (256 bits) from the OS random source. An `Err` is the
+/// source failing: there is no safe fallback, so there is no token.
+pub fn try_new_token() -> Result<String, McpError> {
     let mut bytes = [0u8; 32];
-    // A failing OS random source leaves nothing safe to fall back on.
-    getrandom::fill(&mut bytes).expect("the OS random source");
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    getrandom::fill(&mut bytes)
+        .map_err(|_| McpError::Failed("Could not make a token: the system's random source failed.".into()))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// As `try_new_token`, for callers that cannot continue without one (tests).
+pub fn new_token() -> String {
+    try_new_token().expect("the OS random source")
 }
 
 /// The installed `freefall` command: `/usr/bin/freefall`, or `bin\freefall.exe`
@@ -91,6 +97,9 @@ pub fn snippet(client: McpClient, freefall: &Path) -> String {
 /// The running `freefall mcp --http` child. Dropping it stops it.
 pub struct McpServer {
     child: Child,
+    /// Held open: the server quits when it closes (we stop, or crash), so a
+    /// dead tray never leaves it holding the port.
+    stdin: Option<ChildStdin>,
     port: u16,
 }
 
@@ -110,21 +119,27 @@ impl McpServer {
             Err(e) => return Err(McpError::Failed(format!("Could not use port {port}: {e}"))),
         }
         let mut cmd = Command::new(freefall);
+        // The user's shell must not steer the server the app starts.
+        for name in crate::settings::MANAGED_ENV {
+            cmd.env_remove(name);
+        }
         cmd.args(["mcp", "--http", &format!("127.0.0.1:{port}")])
             .env("FREEFALL_MCP_TOKEN", token)
-            .stdin(Stdio::null())
+            .env("FREEFALL_EXIT_WITH_APP", "1")
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
-        let child = cmd.spawn().map_err(|e| {
+        let mut child = cmd.spawn().map_err(|e| {
             McpError::Failed(if e.kind() == std::io::ErrorKind::NotFound {
                 "Freefall could not find its command line tool. Reinstall Freefall.".into()
             } else {
                 format!("The HTTP server could not start: {e}")
             })
         })?;
-        let mut server = McpServer { child, port };
+        let stdin = child.stdin.take();
+        let mut server = McpServer { child, stdin, port };
         let end = Instant::now() + Duration::from_secs(15);
         loop {
             if !matches!(server.child.try_wait(), Ok(None)) {
@@ -155,6 +170,7 @@ impl McpServer {
     }
 
     pub fn stop(&mut self) {
+        drop(self.stdin.take());
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -239,8 +255,10 @@ s = socket.socket()
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind((host, int(port)))
 s.listen()
+import threading
+threading.Thread(target=lambda: (sys.stdin.read(), os._exit(0)), daemon=True).start()
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen.txt"), "w") as f:
-    f.write(repr((args, s.getsockname())))
+    f.write(repr((args, s.getsockname(), os.environ.get("FREEFALL_EXIT_WITH_APP"), os.environ.get("FREEFALL_DEXTER_URL"))))
 while True:
     c, _ = s.accept()
     data = c.recv(4096).decode("latin-1")
@@ -292,6 +310,7 @@ while True:
         );
         // The token is in the environment only, never an argument.
         assert!(!seen.contains(&token));
+        assert!(seen.contains("'1'"), "it is told to leave with the app: {seen}");
         assert_eq!(server.url(), format!("http://127.0.0.1:{port}/mcp"));
         server.stop();
         assert!(!server.running());
@@ -332,6 +351,23 @@ while True:
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_server_leaves_when_the_tray_goes_without_stopping_it() {
+        let (dir, script) = fake("crash");
+        let port = free_port();
+        let mut server = McpServer::start_on(&script, &new_token(), port).expect("starts");
+        // A crash closes every handle the tray held: the child sees its stdin end.
+        drop(server.stdin.take());
+        let end = Instant::now() + Duration::from_secs(5);
+        while TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            assert!(Instant::now() < end, "the child kept the port after its stdin closed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!server.running(), "and it exited");
         let _ = std::fs::remove_dir_all(dir);
     }
 

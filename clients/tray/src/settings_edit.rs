@@ -31,6 +31,39 @@ pub struct Effects {
     pub mcp: Option<bool>,
     /// Add or remove the start at login entry.
     pub login: Option<bool>,
+    /// The edit is not made yet: its key moves in the keyring first, on a
+    /// thread, and when that worked `apply_after_keys` makes the edit.
+    pub key_op: Option<KeyOp>,
+}
+
+/// A change in the keyring that goes with an edit (renaming or removing a
+/// Dexter server moves or deletes its key).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyOp {
+    Move { from: String, to: String },
+    Delete { account: String },
+}
+
+impl KeyOp {
+    /// Runs on a thread (the keyring may wait for the person). A failure
+    /// leaves nothing behind: a key copied to its new name is deleted again
+    /// when the old one cannot be.
+    pub fn run(&self, secrets: &Secrets) -> Result<(), String> {
+        match self {
+            KeyOp::Delete { account } => secrets.delete(account),
+            KeyOp::Move { from, to } => {
+                let Some(key) = secrets.get(from)? else {
+                    return Ok(());
+                };
+                secrets.set(to, &key)?;
+                if let Err(e) = secrets.delete(from) {
+                    let _ = secrets.delete(to);
+                    return Err(e);
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -54,6 +87,10 @@ pub struct SettingsController {
     keyring_error: String,
     /// The last edit that was refused, in plain words.
     message: String,
+    /// The assistants could not start for want of a key.
+    key_wanted: bool,
+    /// The keyring has been read (a key's absence is known).
+    keys_known: bool,
     testing: bool,
     timings: Vec<(Candidate, Result<f64, String>)>,
     choice: Option<Choice>,
@@ -71,6 +108,8 @@ impl SettingsController {
             saved: HashMap::new(),
             keyring_error: String::new(),
             message: String::new(),
+            key_wanted: false,
+            keys_known: false,
             testing: false,
             timings: Vec::new(),
             choice: None,
@@ -167,6 +206,7 @@ impl SettingsController {
             "start_at_login": s.start_at_login,
             "drive_consent": s.drive_consent,
             "drive_platform": drive_platform,
+            "banner": self.banner(s),
             "message": self.message,
             "keyring_error": self.keyring_error,
         })
@@ -191,7 +231,24 @@ impl SettingsController {
 
     /// One edit from the window: `field` and `value` as the QML sends them.
     /// On `Err` nothing changed and the words are shown in the window.
+    ///
+    /// An edit that moves a key in the keyring comes back with `key_op` and
+    /// changes nothing yet; run the op, then `apply_after_keys`.
     pub fn apply(&mut self, s: &mut Settings, field: &str, value: &str) -> Result<Effects, String> {
+        let result = match key_op_for(s, field, value) {
+            Ok(Some(op)) => Ok(Effects {
+                key_op: Some(op),
+                ..Effects::default()
+            }),
+            Ok(None) => self.edit(s, field, value),
+            Err(e) => Err(e),
+        };
+        self.message = result.as_ref().err().cloned().unwrap_or_default();
+        result
+    }
+
+    /// The edit of `apply`, after its key op worked.
+    pub fn apply_after_keys(&mut self, s: &mut Settings, field: &str, value: &str) -> Result<Effects, String> {
         let result = self.edit(s, field, value);
         self.message = result.as_ref().err().cloned().unwrap_or_default();
         result
@@ -253,7 +310,8 @@ impl SettingsController {
                 effects.time_servers = true;
             }
             "server.remove" => {
-                s.remove_dexter_server(&self.secrets, index(value)?)?;
+                let name = s.remove_dexter_server(index(value)?)?;
+                self.saved.remove(&dexter_key_account(&name));
                 effects.time_servers = true;
             }
             "speak_replies" => s.speak_replies = on(),
@@ -303,11 +361,10 @@ impl SettingsController {
         let mut effects = Effects::default();
         match what {
             "name" => {
-                let old = dexter_key_account(&s.dexter_servers[i].name);
-                s.rename_dexter_server(&self.secrets, i, value)?;
+                let (old, new) = s.rename_dexter_server(i, value)?;
                 // The server's key moved with it: the flag follows.
-                let had = self.saved.remove(&old).unwrap_or(false);
-                self.saved.insert(dexter_key_account(&s.dexter_servers[i].name), had);
+                let had = self.saved.remove(&dexter_key_account(&old)).unwrap_or(false);
+                self.saved.insert(dexter_key_account(&new), had);
             }
             "url" => {
                 check_server_url(value)?;
@@ -341,6 +398,7 @@ impl SettingsController {
 
     /// What reading the keyring found (it runs off the GUI thread).
     pub fn keys_read(&mut self, flags: Vec<(String, bool)>, error: Option<String>) {
+        self.keys_known = error.is_none();
         self.saved = flags.into_iter().collect();
         self.keyring_error = error.unwrap_or_default();
     }
@@ -395,6 +453,32 @@ impl SettingsController {
             }
             Err(why) => why,
         };
+    }
+
+    /// The app could not start without a key: the window says so for the
+    /// provider that is chosen, until that one has its key.
+    pub fn expect_a_key(&mut self) {
+        self.key_wanted = true;
+    }
+
+    /// The assistants started: no key is wanted any more.
+    pub fn started(&mut self) {
+        self.key_wanted = false;
+    }
+
+    /// "Add your X key in Settings to start Freefall." for the chosen
+    /// provider while the app waits for a key and it has none (never for a
+    /// provider that needs no key).
+    fn banner(&self, s: &Settings) -> String {
+        let p = settings::provider(&s.provider);
+        match p.key_account {
+            Some(account)
+                if self.key_wanted && self.keys_known && !self.saved.get(account).copied().unwrap_or(false) =>
+            {
+                format!("Add your {} key in Settings to start Freefall.", p.name)
+            }
+            _ => String::new(),
+        }
     }
 
     /// Words to show at the top of the window (why it opened, or what failed).
@@ -512,7 +596,7 @@ impl McpJob {
         let token = match saved {
             Some(token) => token,
             None => {
-                let token = mcp_server::new_token();
+                let token = mcp_server::try_new_token()?;
                 self.secrets.set(account, &token).map_err(McpError::Failed)?;
                 token
             }
@@ -557,6 +641,34 @@ pub fn read_keys(secrets: &Secrets, accounts: &[String]) -> (Vec<(String, bool)>
         })
         .collect();
     (flags, error)
+}
+
+/// How long a copied secret may stay on the clipboard (0: as long as it is
+/// there; only the token's header is a secret).
+pub fn clipboard_clear_ms(kind: &str) -> i32 {
+    if kind == "mcp-header" { 60_000 } else { 0 }
+}
+
+/// The keyring change an edit needs, if any, found by trying the edit on a
+/// copy (so a refused name is refused before anything moves).
+fn key_op_for(s: &Settings, field: &str, value: &str) -> Result<Option<KeyOp>, String> {
+    let mut trial = s.clone();
+    if field == "server.remove" {
+        let name = trial.remove_dexter_server(index(value)?)?;
+        return Ok(Some(KeyOp::Delete {
+            account: dexter_key_account(&name),
+        }));
+    }
+    if let Some(n) = field.strip_prefix("server.").and_then(|r| r.strip_suffix(".name")) {
+        let (old, new) = trial.rename_dexter_server(index(n)?, value)?;
+        if old != new {
+            return Ok(Some(KeyOp::Move {
+                from: dexter_key_account(&old),
+                to: dexter_key_account(&new),
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether a change touches what the brain the app starts is given (its
@@ -726,9 +838,22 @@ mod tests {
         assert!(add(&mut c, &mut s, "x", "http://nope").is_err());
         assert!(add(&mut c, &mut s, "x", "wss://u:p@nope/ws").is_err());
         save_key(&mut c, &s, "dexter:0", "dexter-secret-0123").unwrap();
-        c.apply(&mut s, "server.0.name", "ryzen").unwrap();
+        // A rename waits for its key to move: nothing changes before that.
+        let planned = c.apply(&mut s, "server.0.name", "ryzen").unwrap();
+        assert_eq!(s.dexter_servers[0].name, "home");
+        let op = planned.key_op.expect("the key moves first");
+        assert!(c.apply(&mut s, "server.0.name", "HOME").unwrap().key_op.is_some());
+        assert!(c.apply(&mut s, "server.0.name", "").is_err());
+        op.run(c.secrets()).unwrap();
+        c.apply_after_keys(&mut s, "server.0.name", "ryzen").unwrap();
+        assert_eq!(s.dexter_servers[0].name, "ryzen");
         assert!(c.secrets().has(&dexter_key_account("ryzen")));
         assert!(!c.secrets().has(&dexter_key_account("home")), "the old entry is gone");
+        assert_eq!(
+            c.view(&s, true)["pointer"]["servers"][0]["key_saved"],
+            true,
+            "the flag follows"
+        );
         c.apply(&mut s, "server.0.url", "ws://100.64.0.2:8770/ws").unwrap();
         let v = c.view(&s, true);
         assert_eq!(v["pointer"]["servers"][0]["warning"], CLEARTEXT_COPY);
@@ -736,9 +861,44 @@ mod tests {
         c.apply(&mut s, "pointer", "server:0").unwrap();
         assert_eq!(s.pointer, PointerMode::Fixed(0));
         assert!(c.apply(&mut s, "pointer", "server:4").is_err());
-        c.apply(&mut s, "server.remove", "0").unwrap();
+        let planned = c.apply(&mut s, "server.remove", "0").unwrap();
+        assert_eq!(s.dexter_servers.len(), 1, "removed once its key is");
+        planned.key_op.unwrap().run(c.secrets()).unwrap();
+        c.apply_after_keys(&mut s, "server.remove", "0").unwrap();
+        assert!(s.dexter_servers.is_empty());
         assert_eq!(s.pointer, PointerMode::Auto);
         assert!(!c.secrets().has(&dexter_key_account("ryzen")));
+    }
+
+    /// A keyring whose delete fails once a key is there to delete under one name.
+    #[test]
+    fn a_failed_move_leaves_no_copy_behind() {
+        let secrets = Secrets::in_memory();
+        secrets.set("old", "dexter-secret-0123").unwrap();
+        let op = KeyOp::Move {
+            from: "old".into(),
+            to: "new".into(),
+        };
+        op.run(&secrets).unwrap();
+        assert_eq!(secrets.get("old").unwrap(), None);
+        assert_eq!(secrets.get("new").unwrap().as_deref(), Some("dexter-secret-0123"));
+        // Nothing saved under the old name: nothing to move, nothing created.
+        let other = KeyOp::Move {
+            from: "none".into(),
+            to: "there".into(),
+        };
+        other.run(&secrets).unwrap();
+        assert!(!secrets.has("there"));
+        assert!(op.run(&Secrets::failing()).is_err());
+        // The old entry cannot be deleted: the move fails and the copy is deleted again.
+        let stuck = Secrets::stubborn("old");
+        stuck.set("old", "dexter-secret-0123").unwrap();
+        let move_stuck = KeyOp::Move {
+            from: "old".into(),
+            to: "new".into(),
+        };
+        assert!(move_stuck.run(&stuck).is_err());
+        assert!(stuck.has("old") && !stuck.has("new"), "no orphan under the new name");
     }
 
     #[test]
@@ -875,6 +1035,40 @@ mod tests {
         );
         assert_eq!(c.copy_text("mcp-url").unwrap(), "http://127.0.0.1:8766/mcp");
         assert!(c.copy_text("else").is_err());
+    }
+
+    #[test]
+    fn the_missing_key_banner_follows_the_chosen_provider() {
+        let (mut c, mut s) = controller();
+        let banner = |c: &SettingsController, s: &Settings| c.view(s, true)["banner"].as_str().unwrap().to_owned();
+        c.expect_a_key();
+        assert_eq!(banner(&c, &s), "", "not before the keyring is read");
+        c.keys_read(
+            vec![("OPENROUTER_API_KEY".into(), false), ("OPENAI_API_KEY".into(), false)],
+            None,
+        );
+        assert_eq!(banner(&c, &s), "Add your OpenRouter key in Settings to start Freefall.");
+        c.apply(&mut s, "provider", "OpenAI").unwrap();
+        assert_eq!(banner(&c, &s), "Add your OpenAI key in Settings to start Freefall.");
+        for none in ["Local", "ChatGPT plan", "Demo"] {
+            c.apply(&mut s, "provider", none).unwrap();
+            assert_eq!(banner(&c, &s), "", "{none} needs no key");
+        }
+        c.apply(&mut s, "provider", "OpenAI").unwrap();
+        save_key(&mut c, &s, "provider", "sk-openai-0123456789").unwrap();
+        assert_eq!(banner(&c, &s), "", "gone once the key is saved");
+        c.apply(&mut s, "provider", "Gemini").unwrap();
+        assert!(!banner(&c, &s).is_empty());
+        c.started();
+        assert_eq!(banner(&c, &s), "");
+    }
+
+    #[test]
+    fn only_the_tokens_header_is_cleared_from_the_clipboard() {
+        assert_eq!(clipboard_clear_ms("mcp-header"), 60_000);
+        for kind in ["claude-code", "codex", "cursor", "mcp-url"] {
+            assert_eq!(clipboard_clear_ms(kind), 0);
+        }
     }
 
     #[test]

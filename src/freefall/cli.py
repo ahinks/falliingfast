@@ -1348,6 +1348,11 @@ def cmd_serve(args):
 def cmd_mcp(args):
     from .mcp import run
 
+    # Over HTTP stdin carries nothing, so the tray can hold it open: when the
+    # app goes (even a crash) the server goes too and frees its port. Over
+    # stdio stdin is the protocol and is never watched.
+    if args.http and os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
+        exit_with_app()
     run(args.http)
 
 

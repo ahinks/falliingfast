@@ -192,10 +192,7 @@ Window {
         onStopRequested: aid => backend.stop(aid)
         onCloseRequested: aid => backend.close(aid)
         onCardHovered: (aid, hovered) => backend.hover(aid, hovered)
-        onSettingsRequested: {
-            popoverWindow.hide();
-            settingsWindow.open();
-        }
+        onSettingsRequested: settingsWindow.open()
         onTalkPressed: desktop.talkPressed()
         onTalkReleased: desktop.talkReleased()
         onPillAnswered: (aid, confirmId, approved) => backend.answer(aid, confirmId, approved)

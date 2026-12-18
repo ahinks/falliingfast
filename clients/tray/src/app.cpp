@@ -1,5 +1,6 @@
 #include "freefall-tray/src/app.h"
 
+#include <QtCore/QTimer>
 #include <QtGui/QClipboard>
 #include <QtWidgets/QApplication>
 
@@ -36,10 +37,20 @@ std::unique_ptr<QGuiApplication> trayApplicationNew(const rust::Vec<rust::String
   return app;
 }
 
-void copyToClipboard(const QString& text)
+void copyToClipboard(const QString& text, int clearAfterMs)
 {
-  if (auto* clipboard = QGuiApplication::clipboard()) {
-    clipboard->setText(text);
+  auto* clipboard = QGuiApplication::clipboard();
+  if (!clipboard) {
+    return;
+  }
+  clipboard->setText(text);
+  if (clearAfterMs > 0) {
+    // Single shot: nothing runs while nothing was copied.
+    QTimer::singleShot(clearAfterMs, qApp, [text]() {
+      if (auto* now = QGuiApplication::clipboard(); now && now->text() == text) {
+        now->clear();
+      }
+    });
   }
 }
 

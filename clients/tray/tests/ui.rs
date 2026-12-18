@@ -452,6 +452,45 @@ fn drive_needs_consent_and_the_platform_flag() {
 }
 
 #[test]
+fn taking_back_drive_consent_stops_only_what_runs_in_drive() {
+    let brain = Brain::start();
+    let mut h = Harness::new(&brain.url, Mode::DryRun);
+    assert!(h.ui.set_mode(Mode::Drive, true));
+    h.submit("hold drive");
+    h.until("drive runs", |c| c[0].status == "Working");
+    // The next assistant only guides, which never needed consent.
+    assert!(h.ui.set_mode(Mode::Guide, true));
+    h.submit("meanwhile hold guide");
+    h.until("both run", |c| c.len() == 2 && c[1].status == "Working");
+    let deadline = Instant::now() + WAIT;
+    while brain.requests().len() < 2 {
+        assert!(Instant::now() < deadline, "{:?}", brain.requests());
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(brain.mode_of("hold drive").as_deref(), Some("drive"));
+    assert_eq!(brain.mode_of("hold guide").as_deref(), Some("guide"));
+
+    let now = h.now();
+    h.ui.revoke_drive(now);
+    h.until("drive stopped", |c| c[0].status != "Working");
+    thread::sleep(Duration::from_millis(200));
+    let now = h.now();
+    h.ui.drain(now);
+    let cards = h.ui.cards();
+    assert_eq!(card(&cards, 1).status, "Working", "the Guide task keeps running");
+    assert_ne!(h.ui.mode(), Mode::Drive);
+    assert_eq!(
+        h.opened()
+            .iter()
+            .rev()
+            .find(|(id, _)| *id == AssistantId(0))
+            .map(|(_, s)| s.mode),
+        Some(Mode::DryRun),
+        "the Drive assistant has a Dry run session now"
+    );
+}
+
+#[test]
 fn drive_and_private_refuse_each_other_where_drive_needs_the_whole_screen() {
     let brain = Brain::start();
     let mut h = Harness::new(&brain.url, Mode::DryRun);

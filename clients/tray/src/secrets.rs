@@ -14,6 +14,8 @@ enum Store {
     Memory(Arc<Mutex<HashMap<String, String>>>),
     /// Tests only: a keyring that is locked or has no Secret Service.
     Failing,
+    /// Tests only: works, except that this one account cannot be deleted.
+    Stubborn(Arc<Mutex<HashMap<String, String>>>, String),
 }
 
 #[derive(Clone)]
@@ -22,6 +24,11 @@ pub struct Secrets(Store);
 impl Secrets {
     pub fn failing() -> Self {
         Self(Store::Failing)
+    }
+
+    /// Tests only: an in-memory keyring that refuses to delete `account`.
+    pub fn stubborn(account: &str) -> Self {
+        Self(Store::Stubborn(Arc::default(), account.to_owned()))
     }
 
     pub fn os() -> Self {
@@ -35,7 +42,7 @@ impl Secrets {
     /// `Ok(None)` when nothing is saved under `account`.
     pub fn get(&self, account: &str) -> Result<Option<String>, String> {
         match &self.0 {
-            Store::Memory(map) => Ok(lock(map).get(account).cloned()),
+            Store::Memory(map) | Store::Stubborn(map, _) => Ok(lock(map).get(account).cloned()),
             Store::Failing => Err(UNAVAILABLE.into()),
             Store::Keyring => match entry(account)?.get_password() {
                 Ok(v) => Ok(Some(v)),
@@ -47,7 +54,7 @@ impl Secrets {
 
     pub fn set(&self, account: &str, value: &str) -> Result<(), String> {
         match &self.0 {
-            Store::Memory(map) => {
+            Store::Memory(map) | Store::Stubborn(map, _) => {
                 lock(map).insert(account.to_owned(), value.to_owned());
                 Ok(())
             }
@@ -60,6 +67,11 @@ impl Secrets {
     pub fn delete(&self, account: &str) -> Result<(), String> {
         match &self.0 {
             Store::Memory(map) => {
+                lock(map).remove(account);
+                Ok(())
+            }
+            Store::Stubborn(_, stuck) if stuck == account => Err(UNAVAILABLE.into()),
+            Store::Stubborn(map, _) => {
                 lock(map).remove(account);
                 Ok(())
             }

@@ -18,10 +18,11 @@ mod ffi {
         #[namespace = "freefall"]
         #[cxx_name = "trayApplicationNew"]
         fn new_application(args: &Vec<String>) -> UniquePtr<QGuiApplication>;
-        /// Puts `text` on the clipboard. GUI thread only.
+        /// Puts `text` on the clipboard, and clears it after `clear_after_ms`
+        /// (when above 0) if it still holds that text. GUI thread only.
         #[namespace = "freefall"]
         #[cxx_name = "copyToClipboard"]
-        fn copy_to_clipboard(text: &QString);
+        fn copy_to_clipboard(text: &QString, clear_after_ms: i32);
     }
 }
 

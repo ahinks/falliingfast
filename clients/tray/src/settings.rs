@@ -454,42 +454,29 @@ impl Settings {
         Ok(self.dexter_servers.len() - 1)
     }
 
-    /// Renames a Dexter server; its key moves to the new keyring account and
-    /// the old entry is deleted (nothing changes if the keyring refuses).
-    pub fn rename_dexter_server(&mut self, secrets: &Secrets, index: usize, name: &str) -> Result<(), String> {
+    /// Renames a Dexter server in the list; returns the old and new names.
+    /// Its key is another matter (`settings_edit::KeyOp`: the keyring may be
+    /// slow, so it is not touched here).
+    pub fn rename_dexter_server(&mut self, index: usize, name: &str) -> Result<(String, String), String> {
         let name = check_server_name(&self.dexter_servers, name, Some(index))?;
-        let old = self
-            .dexter_servers
-            .get(index)
-            .ok_or("That server is gone.")?
-            .name
-            .clone();
-        if old != name
-            && let Some(key) = secrets.get(&dexter_key_account(&old))?
-        {
-            secrets.set(&dexter_key_account(&name), &key)?;
-            secrets.delete(&dexter_key_account(&old))?;
-        }
-        self.dexter_servers[index].name = name;
-        Ok(())
+        let server = self.dexter_servers.get_mut(index).ok_or("That server is gone.")?;
+        let old = std::mem::replace(&mut server.name, name.clone());
+        Ok((old, name))
     }
 
-    /// Removes a Dexter server and its key; a fixed choice of a later one follows it.
-    pub fn remove_dexter_server(&mut self, secrets: &Secrets, index: usize) -> Result<(), String> {
-        let name = self
-            .dexter_servers
-            .get(index)
-            .ok_or("That server is gone.")?
-            .name
-            .clone();
-        secrets.delete(&dexter_key_account(&name))?;
-        self.dexter_servers.remove(index);
+    /// Removes a Dexter server from the list and returns its name (its key is
+    /// `settings_edit::KeyOp`'s); a fixed choice of a later one follows it.
+    pub fn remove_dexter_server(&mut self, index: usize) -> Result<String, String> {
+        if index >= self.dexter_servers.len() {
+            return Err("That server is gone.".into());
+        }
+        let name = self.dexter_servers.remove(index).name;
         self.pointer = match self.pointer {
             PointerMode::Fixed(i) if i == index => PointerMode::Auto,
             PointerMode::Fixed(i) if i > index => PointerMode::Fixed(i - 1),
             other => other,
         };
-        Ok(())
+        Ok(name)
     }
 
     /// The confirm countdown in seconds: a missing, negative or zero value
@@ -636,8 +623,7 @@ mod tests {
     }
 
     #[test]
-    fn server_names_are_unique_and_a_rename_moves_the_key() {
-        let secrets = Secrets::in_memory();
+    fn server_names_are_unique() {
         let mut s = Settings::default();
         s.add_dexter_server("home-box", "ws://100.64.0.2:8770/ws").unwrap();
         s.add_dexter_server("work", "wss://dexter.example.com/ws").unwrap();
@@ -645,53 +631,28 @@ mod tests {
             assert!(s.add_dexter_server(bad, "ws://x/ws").is_err(), "{bad:?}");
         }
         assert_eq!(s.dexter_servers.len(), 2);
-
-        secrets.set(&dexter_key_account("home-box"), "dexter-secret-1").unwrap();
-        assert!(
-            s.rename_dexter_server(&secrets, 1, "home-box").is_err(),
-            "taken by the other"
-        );
-        s.rename_dexter_server(&secrets, 0, "ryzen").unwrap();
-        assert_eq!(s.dexter_servers[0].name, "ryzen");
+        assert!(s.rename_dexter_server(1, "home-box").is_err(), "taken by the other");
         assert_eq!(
-            secrets.get(&dexter_key_account("ryzen")).unwrap().as_deref(),
-            Some("dexter-secret-1")
+            s.rename_dexter_server(0, "ryzen"),
+            Ok(("home-box".into(), "ryzen".into()))
         );
-        // The old keyring entry is gone, not left behind.
-        assert_eq!(secrets.get(&dexter_key_account("home-box")).unwrap(), None);
         // A server may be renamed to its own name in another case.
-        s.rename_dexter_server(&secrets, 0, "Ryzen").unwrap();
-        assert_eq!(
-            secrets.get(&dexter_key_account("Ryzen")).unwrap().as_deref(),
-            Some("dexter-secret-1")
-        );
-        assert_eq!(secrets.get(&dexter_key_account("ryzen")).unwrap(), None);
+        assert_eq!(s.rename_dexter_server(0, "Ryzen"), Ok(("ryzen".into(), "Ryzen".into())));
     }
 
     #[test]
-    fn a_failing_keyring_leaves_a_rename_undone() {
-        let mut s = Settings::default();
-        s.add_dexter_server("a", "ws://x/ws").unwrap();
-        assert!(s.rename_dexter_server(&Secrets::failing(), 0, "b").is_err());
-        assert_eq!(s.dexter_servers[0].name, "a");
-    }
-
-    #[test]
-    fn removing_a_server_deletes_its_key_and_keeps_a_fixed_choice_pointing_right() {
-        let secrets = Secrets::in_memory();
+    fn removing_a_server_keeps_a_fixed_choice_pointing_right() {
         let mut s = Settings::default();
         for name in ["a", "b", "c"] {
             s.add_dexter_server(name, "ws://x/ws").unwrap();
-            secrets.set(&dexter_key_account(name), "dexter-secret-1").unwrap();
         }
         s.pointer = PointerMode::Fixed(2);
-        s.remove_dexter_server(&secrets, 0).unwrap();
+        assert_eq!(s.remove_dexter_server(0), Ok("a".into()));
         assert_eq!(s.pointer, PointerMode::Fixed(1));
         assert_eq!(s.dexter_servers[1].name, "c");
-        assert!(!secrets.has(&dexter_key_account("a")));
-        s.remove_dexter_server(&secrets, 1).unwrap();
+        assert_eq!(s.remove_dexter_server(1), Ok("c".into()));
         assert_eq!(s.pointer, PointerMode::Auto);
-        assert!(!secrets.has(&dexter_key_account("c")) && secrets.has(&dexter_key_account("b")));
+        assert!(s.remove_dexter_server(5).is_err());
     }
 
     fn temp(name: &str) -> PathBuf {
