@@ -29,6 +29,7 @@ const QML: &[&str] = &[
     "qml/OtherAis.qml",
     "qml/SettingsWindow.qml",
     "qml/Activity.qml",
+    "qml/LocalEngines.qml",
 ];
 
 /// Fragment shaders in qml/shaders, compiled by `qsb`.

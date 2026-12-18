@@ -67,7 +67,36 @@ Item {
             drive_consent: false,
             drive_platform: true,
             message: "",
-            keyring_error: ""
+            keyring_error: "",
+            engines: {
+                dexter: {
+                    installed: false,
+                    size: "Downloads about 5.1 GB: the model 4.5 GB and PyTorch for the processor (CPU) about 600 MB.",
+                    job: {
+                        running: false,
+                        step: "",
+                        fraction: -1
+                    },
+                    status: "",
+                    too_slow: false,
+                    message: "",
+                    can_install: true
+                },
+                small: {
+                    model: "qwen3-vl:2b-instruct",
+                    size: "Downloads about 1.9 GB through Ollama.",
+                    ollama: false,
+                    link: "https://ollama.com/download",
+                    missing: "Ollama is not installed. Get it from https://ollama.com/download, then come back here.",
+                    job: {
+                        running: false,
+                        step: "",
+                        fraction: -1
+                    },
+                    in_use: false,
+                    message: ""
+                }
+            }
         };
     }
 
@@ -104,6 +133,30 @@ Item {
         signalName: "closeRequested"
     }
 
+    SignalSpy {
+        id: engineInstall
+        target: window
+        signalName: "engineInstallRequested"
+    }
+
+    SignalSpy {
+        id: engineCancel
+        target: window
+        signalName: "engineCancelRequested"
+    }
+
+    SignalSpy {
+        id: engineRemove
+        target: window
+        signalName: "engineRemoveRequested"
+    }
+
+    SignalSpy {
+        id: link
+        target: window
+        signalName: "linkRequested"
+    }
+
     Component {
         id: signalSpy
 
@@ -131,6 +184,65 @@ Item {
             const item = findChild(window, name);
             verify(item !== null, name + " exists");
             return item;
+        }
+
+        function test_local_engines_show_their_size_first_and_can_be_cancelled() {
+            engineInstall.clear();
+            engineCancel.clear();
+            engineRemove.clear();
+            link.clear();
+            const size = child("dexterSize");
+            verify(size.visible, "the size shows before anything downloads");
+            verify(size.text.indexOf("5.1 GB") >= 0, size.text);
+            mouseClick(child("dexterInstall"));
+            compare(engineInstall.count, 1);
+            compare(engineInstall.signalArguments[0][0], "dexter");
+
+            let view = root.sample();
+            view.engines.dexter.job = {
+                running: true,
+                step: "Downloading the model",
+                fraction: 0.42
+            };
+            show(view);
+            const job = child("dexterJob");
+            verify(job.visible);
+            verify(!child("dexterInstall").visible, "no second install while one runs");
+            mouseClick(findChild(job, "cancel"));
+            compare(engineCancel.count, 1);
+            compare(engineCancel.signalArguments[0][0], "dexter");
+
+            // Too slow: said plainly, removal offered.
+            view = root.sample();
+            view.engines.dexter.installed = true;
+            view.engines.dexter.too_slow = true;
+            view.engines.dexter.status = "This PC is too slow for Dexter-1: one step takes 9.8 s, and it needs under 700 ms. Normal clicking is used. Remove it to free 5.1 GB?";
+            show(view);
+            verify(child("dexterStatus").text.indexOf("too slow") >= 0);
+            verify(!child("dexterSize").visible);
+            mouseClick(child("dexterRemove"));
+            compare(engineRemove.count, 1);
+            compare(engineRemove.signalArguments[0][0], "dexter");
+        }
+
+        function test_without_ollama_the_small_model_links_to_its_download() {
+            link.clear();
+            engineInstall.clear();
+            verify(!child("smallInstall").visible, "nothing to download with");
+            verify(child("ollamaMissing").text.indexOf("https://ollama.com/download") >= 0);
+            mouseClick(child("getOllama"));
+            compare(link.count, 1);
+            compare(link.signalArguments[0][0], "https://ollama.com/download");
+
+            const view = root.sample();
+            view.engines.small.ollama = true;
+            view.engines.small.missing = "";
+            show(view);
+            verify(!child("getOllama").visible);
+            verify(child("smallSize").text.indexOf("1.9 GB") >= 0);
+            mouseClick(child("smallInstall"));
+            compare(engineInstall.count, 1);
+            compare(engineInstall.signalArguments[0][0], "small");
         }
 
         function test_local_hides_the_key_field() {

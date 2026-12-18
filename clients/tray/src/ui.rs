@@ -14,6 +14,7 @@
 //! timer only while an extra assistant counts down to its automatic close.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -29,6 +30,7 @@ use crate::activity::{self, Activity, Source};
 use crate::assistant::{AssistantEvent, AssistantHandle, Notify, Outcome, on_event, stop_everything};
 use crate::capture::{KnownDisplays, SharedCapture};
 use crate::coordinator::{AssistantId, AssistantState, Coordinator, ModeChange, Route};
+use crate::engines::{self, Dexter, Engines, Layout};
 use crate::lease::{Lease, LeaseDecision};
 use crate::mcp_server::{McpError, McpServer};
 use crate::overlay::{self, Mark, QtScreen};
@@ -1097,6 +1099,10 @@ fn status(state: AssistantState, connected: Option<bool>) -> (&'static str, &'st
     }
 }
 
+fn lock_dexter(dexter: &Mutex<Dexter>) -> MutexGuard<'_, Dexter> {
+    dexter.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn lock(lease: &Mutex<Lease>) -> MutexGuard<'_, Lease> {
     lease.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -1339,9 +1345,21 @@ pub mod qobject {
         #[qinvokable]
         fn new_mcp_token(self: Pin<&mut AssistantsModel>);
 
-        /// The app is quitting: the HTTP server for other apps stops.
+        /// The app is quitting: the HTTP server for other apps and Dexter-1 stop.
         #[qinvokable]
         fn shutdown(self: Pin<&mut AssistantsModel>);
+
+        /// Local engines (`kind`: "dexter" or "small"): download and install
+        /// (the size was shown first), cancel a download (nothing is kept),
+        /// remove Dexter-1 or stop using the small pointer model.
+        #[qinvokable]
+        fn engine_install(self: Pin<&mut AssistantsModel>, kind: &QString);
+
+        #[qinvokable]
+        fn engine_cancel(self: Pin<&mut AssistantsModel>, kind: &QString);
+
+        #[qinvokable]
+        fn engine_remove(self: Pin<&mut AssistantsModel>, kind: &QString);
 
         /// A tap on the locked Drive segment: why it is locked.
         #[qinvokable]
@@ -1409,6 +1427,12 @@ pub struct AssistantsModelRust {
     controller: SettingsController,
     /// Brain changes wait here until no assistant has a task.
     gate: RestartGate,
+    /// The Local engines section's state.
+    engines: Engines,
+    /// Where Dexter-1 is installed (None: no data folder).
+    engines_layout: Option<Layout>,
+    /// The installed Dexter-1 server; threads start it, quit stops it.
+    dexter: Option<Arc<Mutex<Dexter>>>,
     window_open: bool,
     /// The assistants are being started (off the GUI thread).
     starting: bool,
@@ -1431,6 +1455,7 @@ impl Default for AssistantsModelRust {
         let settings = settings::settings_path()
             .and_then(|p| Settings::load(&p).ok())
             .unwrap_or_default();
+        let engines_layout = settings::engines_dir().map(|d| Layout::new(d.join("dexter")));
         AssistantsModelRust {
             cards: QString::default(),
             headline: QString::from(BRAIN_DISCONNECTED),
@@ -1453,6 +1478,16 @@ impl Default for AssistantsModelRust {
             brain_changed: None,
             controller: SettingsController::new(Secrets::os()),
             gate: RestartGate::default(),
+            engines: Engines::new(
+                engines::Torch::Cpu,
+                None,
+                None,
+                engines_layout.as_ref().and_then(engines::installed),
+            ),
+            dexter: engines_layout
+                .clone()
+                .map(|layout| Arc::new(Mutex::new(Dexter::new(layout)))),
+            engines_layout,
             window_open: false,
             starting: false,
             apps: None,
@@ -1814,8 +1849,12 @@ impl qobject::AssistantsModel {
         let qt = self.qt_thread();
         thread::spawn(move || {
             let (flags, error) = settings_edit::read_keys(&secrets, &accounts);
+            // What Local engines needs to say its sizes and offer its buttons.
+            let torch = engines::pick_torch(&engines::Hardware::detect());
+            let (uv, ollama) = (engines::find_program("uv"), engines::find_ollama());
             let _ = qt.queue(move |mut model| {
                 model.as_mut().rust_mut().controller.keys_read(flags, error);
+                model.as_mut().rust_mut().engines.found(torch, uv, ollama);
                 model.publish_settings();
             });
         });
@@ -1829,7 +1868,9 @@ impl qobject::AssistantsModel {
     /// Sends the Settings window its view (nothing while it is closed).
     fn publish_settings(mut self: Pin<&mut Self>) {
         let json = if self.window_open {
-            self.controller.view(&self.settings, self.drive_platform).to_string()
+            let mut view = self.controller.view(&self.settings, self.drive_platform);
+            view["engines"] = self.engines.view(&self.settings);
+            view.to_string()
         } else {
             String::new()
         };
@@ -1965,6 +2006,147 @@ impl qobject::AssistantsModel {
 
     fn shutdown(mut self: Pin<&mut Self>) {
         self.as_mut().rust_mut().controller.mcp_stop();
+        // A download stops too; its thread then removes what it fetched.
+        self.engines.dexter_cancel();
+        self.engines.small_cancel();
+        if let Some(dexter) = &self.dexter {
+            lock_dexter(dexter).stop();
+        }
+    }
+
+    fn engine_install(mut self: Pin<&mut Self>, kind: &QString) {
+        match kind.to_string().as_str() {
+            "dexter" => self.as_mut().install_dexter(),
+            "small" => self.as_mut().pull_small(),
+            _ => {}
+        }
+        self.publish_settings();
+    }
+
+    fn engine_cancel(self: Pin<&mut Self>, kind: &QString) {
+        match kind.to_string().as_str() {
+            "dexter" => self.engines.dexter_cancel(),
+            "small" => self.engines.small_cancel(),
+            _ => {}
+        }
+    }
+
+    fn engine_remove(mut self: Pin<&mut Self>, kind: &QString) {
+        match kind.to_string().as_str() {
+            "dexter" => {
+                let Some(dexter) = self.dexter.clone() else { return };
+                if self.engines.dexter_busy() {
+                    return;
+                }
+                let qt = self.qt_thread();
+                thread::spawn(move || {
+                    let result = lock_dexter(&dexter).remove();
+                    let _ = qt.queue(move |mut model| {
+                        model.as_mut().rust_mut().engines.dexter_removed(result);
+                        model.as_mut().publish_settings();
+                        // Auto may have been using it.
+                        model.time_servers();
+                    });
+                });
+            }
+            "small" => self.as_mut().edit_settings("local_pointer", "", false),
+            _ => {}
+        }
+        self.publish_settings();
+    }
+
+    /// Installs Dexter-1 on a thread, then starts it and times one step:
+    /// too slow says so and offers removal; fast stays for Auto.
+    fn install_dexter(mut self: Pin<&mut Self>) {
+        let (Some(layout), Some(dexter)) = (self.engines_layout.clone(), self.dexter.clone()) else {
+            self.as_mut()
+                .rust_mut()
+                .controller
+                .say("There is no folder to install engines in.");
+            return;
+        };
+        let Ok((plan, cancel)) = self.as_mut().rust_mut().engines.dexter_begin(layout.clone()) else {
+            return;
+        };
+        let secrets = self.controller.secrets().clone();
+        let qt = self.qt_thread();
+        thread::spawn(move || {
+            let ticks = qt.clone();
+            let result = engines::install(
+                &plan,
+                &|p| {
+                    let _ = ticks.queue(move |mut model| {
+                        model.as_mut().rust_mut().engines.dexter_progress(p);
+                        model.publish_settings();
+                    });
+                },
+                &cancel,
+            );
+            let ok = result.is_ok();
+            let _ = qt.queue(move |mut model| {
+                model.as_mut().rust_mut().engines.dexter_installed(result);
+                model.publish_settings();
+            });
+            if !ok {
+                return;
+            }
+            let timing = engines::start_shared(&dexter).and_then(|url| {
+                let here = pointer_auto::Candidate {
+                    name: settings::THIS_PC.into(),
+                    url,
+                    allow_cleartext: false,
+                };
+                let command = crate::brain::brain_command();
+                let mut got = pointer_auto::time_all(&command, &secrets, &[here], engines::FIRST_TIMING);
+                got.pop().map_or_else(|| Err("no answer".into()), |(_, r)| r)
+            });
+            if let Ok(ms) = timing {
+                let _ = engines::record_step_ms(&layout, ms);
+            }
+            if engines::verdict(timing.clone()).offers_removal() {
+                lock_dexter(&dexter).stop();
+            }
+            let _ = qt.queue(move |mut model| {
+                model.as_mut().rust_mut().engines.dexter_timed(timing);
+                model.as_mut().publish_settings();
+                model.time_servers();
+            });
+        });
+    }
+
+    /// `ollama pull` for the small pointer model on a thread; when it is
+    /// there, Auto gets it as its second tier.
+    fn pull_small(mut self: Pin<&mut Self>) {
+        let Ok(cancel) = self.as_mut().rust_mut().engines.small_begin() else {
+            return;
+        };
+        let ollama = self.engines.ollama().map(Path::to_path_buf);
+        let qt = self.qt_thread();
+        thread::spawn(move || {
+            let ticks = qt.clone();
+            let result = engines::ollama_pull(
+                ollama.as_deref(),
+                engines::SMALL_POINTER_MODEL,
+                engines::ollama_models_dir().as_deref(),
+                &|p| {
+                    let _ = ticks.queue(move |mut model| {
+                        model.as_mut().rust_mut().engines.small_progress(p);
+                        model.publish_settings();
+                    });
+                },
+                &cancel,
+            );
+            let _ = qt.queue(move |mut model| {
+                let ok = result.is_ok();
+                model.as_mut().rust_mut().engines.small_done(result);
+                if ok {
+                    model
+                        .as_mut()
+                        .edit_settings("local_pointer", engines::SMALL_POINTER_SPEC, false);
+                }
+                model.publish_settings();
+            });
+        });
     }
 
     fn test_pointer(self: Pin<&mut Self>) {
@@ -1982,14 +2164,46 @@ impl qobject::AssistantsModel {
         let spec = self.settings.local_pointer.clone();
         let local_env = settings::local_pointer_env(&self.settings, &spec);
         let secrets = self.controller.secrets().clone();
+        let server = self.dexter.clone();
+        let auto = self.settings.pointer == PointerMode::Auto;
         let qt = self.qt_thread();
         thread::spawn(move || {
             let command = crate::brain::brain_command();
-            let dexter = pointer_auto::time_all(&command, &secrets, &candidates, pointer_auto::TIMEOUT);
+            // Dexter-1 installed here: started for the check unless the
+            // install found this PC too slow (that time stands for it).
+            let installed = server.as_ref().and_then(|d| lock_dexter(d).installed());
+            let slow_here = installed
+                .as_ref()
+                .and_then(|i| i.step_ms)
+                .filter(|ms| *ms >= pointer_auto::LIMIT_MS);
+            let start_error = match (&server, &installed, slow_here) {
+                (Some(d), Some(_), None) => engines::start_shared(d).err(),
+                _ => None,
+            };
+            let mut dexter = pointer_auto::time_all(&command, &secrets, &candidates, pointer_auto::TIMEOUT);
+            for (candidate, result) in &mut dexter {
+                if candidate.url != settings::LOOPBACK_DEXTER_URL || result.is_ok() {
+                    continue;
+                }
+                if let Some(ms) = slow_here {
+                    *result = Ok(ms);
+                } else if let Some(why) = &start_error {
+                    *result = Err(why.clone());
+                }
+            }
             let mut timings = Timings { dexter, local: None };
             if !spec.is_empty() && matches!(pointer_auto::choose(&timings, pointer_auto::LIMIT_MS), Choice::None(_)) {
                 let ms = pointer_auto::time_local(&command, &spec, &local_env, pointer_auto::TIMEOUT);
                 timings.local = Some((spec, ms));
+            }
+            // Ours runs only while Auto uses it.
+            let ours = auto
+                && matches!(
+                    pointer_auto::choose(&timings, pointer_auto::LIMIT_MS),
+                    Choice::Server { candidate, .. } if candidate.url == settings::LOOPBACK_DEXTER_URL
+                );
+            if !ours && let Some(d) = &server {
+                lock_dexter(d).stop();
             }
             let _ = qt.queue(move |model| model.timed(timings));
         });

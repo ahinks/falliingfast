@@ -14,6 +14,7 @@ pub mod cue;
 // As for `overlay`.
 #[allow(clippy::missing_safety_doc)]
 pub mod desktop;
+pub mod engines;
 pub mod launch;
 pub mod lease;
 pub mod mcp_server;

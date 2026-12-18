@@ -471,6 +471,17 @@ pub fn brain_log_path() -> Option<PathBuf> {
     }
 }
 
+/// Where local engines are installed: `~/.local/share/freefall/engines`, or
+/// `%LOCALAPPDATA%\Freefall\engines`.
+pub fn engines_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        env_dir("LOCALAPPDATA").map(|d| d.join("Freefall").join("engines"))
+    } else {
+        let base = env_dir("XDG_DATA_HOME").or_else(|| home().map(|h| h.join(".local").join("share")))?;
+        Some(base.join("freefall").join("engines"))
+    }
+}
+
 /// The confirm pill's countdown when the setting is unusable.
 pub const CONFIRM_COUNTDOWN_DEFAULT_S: f64 = 10.0;
 /// The longest the pill waits, whatever the file says.

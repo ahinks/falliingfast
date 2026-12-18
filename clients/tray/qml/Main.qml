@@ -261,6 +261,10 @@ Window {
                 onCopyRequested: kind => backend.copyText(kind)
                 onTestRequested: backend.testPointer()
                 onNewTokenRequested: backend.newMcpToken()
+                onEngineInstallRequested: kind => backend.engineInstall(kind)
+                onEngineCancelRequested: kind => backend.engineCancel(kind)
+                onEngineRemoveRequested: kind => backend.engineRemove(kind)
+                onLinkRequested: url => Qt.openUrlExternally(url)
                 onCloseRequested: settingsWindow.hide()
                 onMoveRequested: settingsWindow.startSystemMove()
             }

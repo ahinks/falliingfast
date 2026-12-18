@@ -23,6 +23,11 @@ Item {
     signal copyRequested(string kind)
     signal testRequested
     signal newTokenRequested
+    // Local engines: kind is "dexter" or "small".
+    signal engineInstallRequested(string kind)
+    signal engineCancelRequested(string kind)
+    signal engineRemoveRequested(string kind)
+    signal linkRequested(string url)
     signal closeRequested
     // The title was dragged: the window manager moves the window.
     signal moveRequested
@@ -391,6 +396,22 @@ Item {
                         newUrl.text = "";
                     }
                 }
+            }
+
+            // ---------------------------------------------------------- Local engines
+            Heading {
+                text: "Local engines"
+            }
+
+            LocalEngines {
+                objectName: "localEngines"
+                Layout.fillWidth: true
+                theme: settings.theme
+                view: settings.view.engines || ({})
+                onInstallRequested: kind => settings.engineInstallRequested(kind)
+                onCancelRequested: kind => settings.engineCancelRequested(kind)
+                onRemoveRequested: kind => settings.engineRemoveRequested(kind)
+                onLinkOpened: url => settings.linkRequested(url)
             }
 
             // ---------------------------------------------------------- Other AIs

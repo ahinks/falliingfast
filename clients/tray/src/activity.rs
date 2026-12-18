@@ -163,6 +163,7 @@ fn scope_text(scope: &[String]) -> String {
             "decider" => "safety checks",
             "grounder" => "grounding",
             "live" => "live voice",
+            "stt" => "speech to text",
             other => other,
         })
         .collect();
@@ -221,18 +222,17 @@ mod tests {
         }
     }
 
+    /// As the brain sends it (fields it leaves out keep their defaults).
     fn usage() -> TaskUsage {
-        TaskUsage {
-            model_calls: 3,
-            input_tokens: Some(5200),
-            output_tokens: Some(310),
-            cost_usd: None,
-            elapsed_ms: 8200,
-            instant: false,
-            pointer: None,
-            scope: vec!["planner".into()],
-            partial: false,
-        }
+        serde_json::from_value(json!({
+            "model_calls": 3,
+            "input_tokens": 5200,
+            "output_tokens": 310,
+            "elapsed_ms": 8200,
+            "instant": false,
+            "scope": ["planner"],
+        }))
+        .expect("a task usage")
     }
 
     #[test]

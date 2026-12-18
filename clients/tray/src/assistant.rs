@@ -68,7 +68,8 @@ pub enum AssistantEvent {
     /// Where a command acts, for the drop: in global points (mapped through
     /// the frame the brain looked at), with the brain's display.
     Point(Target),
-    Task(TaskUpdated),
+    /// Boxed: usage made it the largest event by far.
+    Task(Box<TaskUpdated>),
     /// The task this assistant was asked to do is over. Its keys and buttons
     /// were let go of first.
     Finished {
@@ -766,7 +767,7 @@ impl Worker {
                     s.task.id = Some(t.task_id.to_string());
                 }
                 let failed = t.state == "stopped";
-                emit(AssistantEvent::Task(t));
+                emit(AssistantEvent::Task(Box::new(t)));
                 if ours && ended {
                     s.task.failed |= failed;
                     self.finish(s, generation);

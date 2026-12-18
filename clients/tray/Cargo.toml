@@ -26,6 +26,8 @@ getrandom = "=0.4.4"
 # Keys live in the OS keyring (Secret Service, Windows Credential Manager); settings are TOML.
 keyring = "=4.2.0"
 serde = { version = "=1.0.230", features = ["derive"] }
+# Local engines: the downloaded model's files are checked against their pinned sha256.
+sha2 = "=0.10.9"
 # The popover's cards go to QML as JSON.
 serde_json = "=1.0.157"
 toml = "=1.2.3"
