@@ -80,15 +80,10 @@ pub struct BrainSupervisor {
 
 impl BrainSupervisor {
     pub fn new(secrets: Secrets) -> Self {
-        let command = std::env::var("FREEFALL_BRAIN_CMD")
-            .ok()
-            .map(|c| c.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
-            .filter(|c| !c.is_empty())
-            .unwrap_or_else(bundled_command);
         Self {
             secrets,
             port: DEFAULT_PORT,
-            command,
+            command: brain_command(),
             log_path: settings::brain_log_path(),
             start_timeout: Duration::from_secs(20),
             own: None,
@@ -330,6 +325,16 @@ fn join_briefly(readers: &mut Vec<JoinHandle<()>>) {
             let _ = reader.join();
         }
     }
+}
+
+/// The program and leading arguments that run the brain's command line
+/// (`freefall.cli`): `FREEFALL_BRAIN_CMD` when set, else the bundled Python.
+pub fn brain_command() -> Vec<String> {
+    std::env::var("FREEFALL_BRAIN_CMD")
+        .ok()
+        .map(|c| c.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(bundled_command)
 }
 
 const NOT_INSTALLED: &str = "Freefall could not find its brain. Reinstall Freefall.";

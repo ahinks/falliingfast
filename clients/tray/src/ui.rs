@@ -20,7 +20,7 @@ use std::thread;
 use std::time::Instant;
 
 use cxx_qt::{CxxQtType, Threading};
-use cxx_qt_lib::{QString, QUrl};
+use cxx_qt_lib::QString;
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::{ConfirmRequest, DisplayInfo, Mode, Target as Spot};
 use serde::Serialize;
@@ -29,10 +29,14 @@ use crate::assistant::{AssistantEvent, AssistantHandle, Notify, Outcome, on_even
 use crate::capture::{KnownDisplays, SharedCapture};
 use crate::coordinator::{AssistantId, AssistantState, Coordinator, ModeChange, Route};
 use crate::lease::{Lease, LeaseDecision};
+use crate::mcp_server::{McpError, McpServer};
 use crate::overlay::{self, Mark, QtScreen};
 use crate::platform::{self, App};
 use crate::platform_flags;
-use crate::settings::{self, Look, Settings};
+use crate::pointer_auto::{self, Candidate, Choice};
+use crate::secrets::Secrets;
+use crate::settings::{self, Look, PointerMode, Settings};
+use crate::settings_edit::{self, RestartGate, SettingsController};
 use crate::voice::{self, Voice};
 
 /// Every card says this while its brain is away (and the popover's headline).
@@ -278,6 +282,9 @@ pub struct Assistants {
     /// Drive acts through the whole screen's sharing session (Wayland), so
     /// it cannot run in Private mode.
     drive_needs_full_screen: bool,
+    /// A task failed since Settings last asked (the pointer server it used
+    /// may have gone).
+    failed_task: bool,
 }
 
 impl Assistants {
@@ -297,6 +304,7 @@ impl Assistants {
             voice: Voice::none(),
             awaiting: Vec::new(),
             drive_needs_full_screen: false,
+            failed_task: false,
         };
         let first = ui.coordinator.selected();
         let spec = ui.spec_for(first);
@@ -640,6 +648,7 @@ impl Assistants {
                             self.refuse_aloud(why, true);
                         }
                     }
+                    AssistantEvent::Finished { failed: true } => self.failed_task = true,
                     AssistantEvent::Disconnected => {
                         let before = self.awaiting.len();
                         self.awaiting.retain(|a| *a != id);
@@ -658,6 +667,23 @@ impl Assistants {
             self.spoken(&words, now);
         }
         self.settle();
+    }
+
+    /// Some assistant has a task: running, queued or waiting for an answer.
+    pub fn any_busy(&self) -> bool {
+        self.coordinator.assistants().iter().any(|a| busy(a.state()))
+    }
+
+    /// A task is running in Drive (what taking back its consent must end).
+    pub fn drive_running(&self) -> bool {
+        self.slots.iter().any(|(id, slot)| {
+            slot.spec.mode == Mode::Drive && self.coordinator.assistant(*id).is_some_and(|a| busy(a.state()))
+        })
+    }
+
+    /// Whether a task failed since this was last asked.
+    pub fn take_failed_task(&mut self) -> bool {
+        std::mem::take(&mut self.failed_task)
     }
 
     /// Show `why` where refusals show (until the next request).
@@ -1050,9 +1076,7 @@ fn look_name(look: Look) -> &'static str {
 
 // ------------------------------------------------------------------ starting
 
-/// Settings changed (look, consent, the brain's provider, model, keys or
-/// pointer): new sessions use them, and a brain the app started restarts
-/// when its own settings changed. Returns at once.
+/// Settings changed: what the app does with them. Returns at once.
 pub type SettingsChanged = Box<dyn Fn(Settings) + Send>;
 
 /// Apps with a window, for the target picker.
@@ -1061,7 +1085,12 @@ pub type Apps = Box<dyn Fn() -> Result<Vec<App>, String> + Send>;
 /// The assistants, started, and what the app does with them later.
 pub struct Started {
     pub assistants: Assistants,
+    /// Applies Settings at once (Drive's consent for new sessions).
     pub settings_changed: SettingsChanged,
+    /// Makes the brain the app started match Settings (restarts it when its
+    /// model, a key or the pointer changed). Called only when no assistant
+    /// has a task.
+    pub brain_changed: SettingsChanged,
     pub apps: Apps,
     /// Qt's screens for a session's start, before its capture opens; the
     /// model keeps them up to date.
@@ -1084,11 +1113,23 @@ pub type Launch = Box<dyn FnOnce(Notify, Vec<DisplayInfo>) -> Result<Started, Of
 
 static LAUNCH: Mutex<Option<Launch>> = Mutex::new(None);
 
+/// Makes the launch again after the first could not start (a missing key
+/// that Settings has since been given).
+type Relaunch = Box<dyn Fn() -> Launch + Send>;
+
+static RELAUNCH: Mutex<Option<Relaunch>> = Mutex::new(None);
+
 /// How the app starts its assistants, handed over by `main` before the UI
 /// loads. Without it (the self-test, renders, and until the platform
 /// backends are wired in) the popover stays offline.
 pub fn install(launch: Launch) {
     *LAUNCH.lock().unwrap_or_else(PoisonError::into_inner) = Some(launch);
+}
+
+/// As `install`, and starting again when Settings change after the
+/// assistants could not start (the first start used up `install`'s).
+pub fn install_retry(again: impl Fn() -> Launch + Send + 'static) {
+    *RELAUNCH.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(again));
 }
 
 // ------------------------------------------------------------------ the QObject
@@ -1123,6 +1164,9 @@ pub mod qobject {
         #[qproperty(i32, next_close_ms, READ, NOTIFY)]
         #[qproperty(QString, overlay, READ, NOTIFY)]
         #[qproperty(f64, confirm_seconds, READ, NOTIFY)]
+        /// What the Settings window shows, as JSON (settings_edit.rs): empty
+        /// while the window is closed. It never holds a key or the token.
+        #[qproperty(QString, settings_view, READ, NOTIFY)]
         /// The microphone is open (push to talk is held and recording).
         #[qproperty(bool, listening, READ, NOTIFY)]
         type AssistantsModel = super::AssistantsModelRust;
@@ -1192,10 +1236,43 @@ pub mod qobject {
         #[qinvokable]
         fn refresh_settings(self: Pin<&mut AssistantsModel>);
 
-        /// The settings file's URL, written with the defaults first if there
-        /// is none (until the Settings window, Task 17).
+        /// The Settings window opened: keys' state is read (off the GUI
+        /// thread) and the view is sent. `settings_closed` empties it again.
         #[qinvokable]
-        fn settings_file(self: &AssistantsModel) -> QString;
+        fn settings_opened(self: Pin<&mut AssistantsModel>);
+
+        #[qinvokable]
+        fn settings_closed(self: Pin<&mut AssistantsModel>);
+
+        /// One edit from the Settings window (`field`, `value` as
+        /// settings_edit.rs reads them): saved, then applied to the running app.
+        #[qinvokable]
+        fn settings_set(self: Pin<&mut AssistantsModel>, field: &QString, value: &QString);
+
+        /// A key typed in Settings (`kind`: provider, openai, dexter:N) goes
+        /// to the keyring and nowhere else.
+        #[qinvokable]
+        fn save_key(self: Pin<&mut AssistantsModel>, kind: &QString, key: &QString);
+
+        #[qinvokable]
+        fn remove_key(self: Pin<&mut AssistantsModel>, kind: &QString);
+
+        /// A Copy button: puts the text on the clipboard (the MCP token only
+        /// ever leaves this way).
+        #[qinvokable]
+        fn copy_text(self: Pin<&mut AssistantsModel>, kind: &QString);
+
+        /// "Test now": times every Dexter server again.
+        #[qinvokable]
+        fn test_pointer(self: Pin<&mut AssistantsModel>);
+
+        /// "New token" for the HTTP server for other apps.
+        #[qinvokable]
+        fn new_mcp_token(self: Pin<&mut AssistantsModel>);
+
+        /// The app is quitting: the HTTP server for other apps stops.
+        #[qinvokable]
+        fn shutdown(self: Pin<&mut AssistantsModel>);
 
         /// A tap on the locked Drive segment: why it is locked.
         #[qinvokable]
@@ -1223,7 +1300,7 @@ pub mod qobject {
         fn set_target(self: Pin<&mut AssistantsModel>, pid: i32, start: &QString, name: &QString);
 
         /// The assistants could not start and Settings is where to fix it
-        /// (a missing key): the popover opens with the message.
+        /// (a missing key): the Settings window opens with the message.
         #[qsignal]
         fn settings_needed(self: Pin<&mut AssistantsModel>);
 
@@ -1252,10 +1329,19 @@ pub struct AssistantsModelRust {
     next_close_ms: i32,
     overlay: QString,
     confirm_seconds: f64,
+    settings_view: QString,
     listening: bool,
     ui: Option<Assistants>,
     /// From the start: applies changed Settings, lists apps.
     settings_changed: Option<SettingsChanged>,
+    brain_changed: Option<SettingsChanged>,
+    /// What the Settings window shows and does.
+    controller: SettingsController,
+    /// Brain changes wait here until no assistant has a task.
+    gate: RestartGate,
+    window_open: bool,
+    /// The assistants are being started (off the GUI thread).
+    starting: bool,
     apps: Option<Arc<Mutex<Apps>>>,
     /// Qt's screens for sessions whose capture has not opened yet.
     displays: Option<KnownDisplays>,
@@ -1289,9 +1375,15 @@ impl Default for AssistantsModelRust {
             next_close_ms: -1,
             overlay: QString::default(),
             confirm_seconds: settings.confirm_countdown(),
+            settings_view: QString::default(),
             listening: false,
             ui: None,
             settings_changed: None,
+            brain_changed: None,
+            controller: SettingsController::new(Secrets::os()),
+            gate: RestartGate::default(),
+            window_open: false,
+            starting: false,
             apps: None,
             displays: None,
             settings,
@@ -1335,9 +1427,17 @@ impl qobject::AssistantsModel {
             return;
         }
         self.as_mut().rust_mut().started = true;
-        let Some(launch) = LAUNCH.lock().unwrap_or_else(PoisonError::into_inner).take() else {
+        let first = LAUNCH.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let Some(launch) = first.or_else(|| {
+            RELAUNCH
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .map(|again| again())
+        }) else {
             return;
         };
+        self.as_mut().rust_mut().starting = true;
         let qt = self.qt_thread();
         let waker = qt.clone();
         let notify: Notify = Arc::new(move || {
@@ -1353,6 +1453,7 @@ impl qobject::AssistantsModel {
                     Ok(Started {
                         mut assistants,
                         settings_changed,
+                        brain_changed,
                         apps,
                         displays,
                     }) => {
@@ -1368,14 +1469,25 @@ impl qobject::AssistantsModel {
                         rust.displays = Some(displays);
                         rust.ui = Some(assistants);
                         rust.settings_changed = Some(settings_changed);
+                        rust.brain_changed = Some(brain_changed);
+                        rust.starting = false;
                         rust.apps = Some(Arc::new(Mutex::new(apps)));
                         // The assistants may have reported (Connected, or a
                         // brain that is down) before this ran; their wake-up
                         // found no `ui` then. Apply what waits now.
-                        model.drain();
+                        model.as_mut().drain();
+                        // Other AIs on from last time; the servers timed.
+                        if model.settings.mcp_http {
+                            model.as_mut().mcp_start(false);
+                        }
+                        if model.settings.pointer == PointerMode::Auto {
+                            model.as_mut().time_servers();
+                        }
                     }
                     Err(offline) => {
                         eprintln!("freefall-tray: not started: {}", offline.message);
+                        model.as_mut().rust_mut().starting = false;
+                        model.as_mut().rust_mut().controller.say(&offline.message);
                         model.as_mut().rust_mut().offline = offline.message;
                         model.as_mut().publish();
                         if offline.opens_settings {
@@ -1514,7 +1626,7 @@ impl qobject::AssistantsModel {
         let Some(read) = settings::settings_path().map(|p| Settings::load(&p)) else {
             return;
         };
-        let settings = match read {
+        let mut settings = match read {
             Ok(settings) => settings,
             Err(e) => {
                 // Shown where refusals are; the old settings stay.
@@ -1522,6 +1634,8 @@ impl qobject::AssistantsModel {
                 return;
             }
         };
+        // The server Auto picked is never in the file.
+        settings.auto_pointer = self.settings.auto_pointer.clone();
         if settings == self.settings {
             return;
         }
@@ -1539,33 +1653,276 @@ impl qobject::AssistantsModel {
             self.as_mut().rust_mut().confirm_seconds = seconds;
             self.as_mut().confirm_seconds_changed();
         }
+        let now = self.now();
         if let Some(ui) = self.as_mut().rust_mut().ui.as_mut() {
             ui.set_speak_replies(settings.speak_replies);
+        }
+        // Consent taken back: a task running in Drive ends, and no assistant
+        // is left in Drive (its next session opens without consent).
+        let allowed = settings.drive_consent && self.drive_platform;
+        if !allowed && let Some(ui) = self.as_mut().rust_mut().ui.as_mut() {
+            if !settings.drive_consent && ui.drive_running() {
+                ui.stop_all(now);
+            }
+            if ui.mode() == Mode::Drive {
+                ui.set_mode(Mode::DryRun, false);
+            }
         }
         if let Some(changed) = &self.settings_changed {
             changed(settings.clone());
         }
-        // Consent taken back: an assistant may not be left in Drive.
-        let allowed = settings.drive_consent && self.drive_platform;
-        if !allowed
-            && let Some(ui) = self.as_mut().rust_mut().ui.as_mut()
-            && ui.mode() == Mode::Drive
-        {
-            ui.set_mode(Mode::DryRun, false);
-        }
+        let brain = settings_edit::brain_differs(&self.settings, &settings);
         self.as_mut().rust_mut().settings = settings;
+        if brain {
+            self.as_mut().brain_offer();
+        }
+        self.as_mut().retry_start();
+        self.as_mut().publish_settings();
         self.publish();
     }
 
-    fn settings_file(&self) -> QString {
-        let Some(path) = settings::settings_path() else {
-            return QString::default();
-        };
-        if !path.exists() && Settings::default().save(&path).is_err() {
-            return QString::default();
+    /// The brain the app started should match Settings: now when no
+    /// assistant has a task, else when the last one is done.
+    fn brain_offer(mut self: Pin<&mut Self>) {
+        let busy = self.ui.as_ref().is_some_and(Assistants::any_busy);
+        let settings = self.settings.clone();
+        if let Some(now) = self.as_mut().rust_mut().gate.offer(settings, busy)
+            && let Some(changed) = &self.brain_changed
+        {
+            changed(now);
         }
-        let url = QUrl::from_local_file(&QString::from(path.display().to_string().as_str()));
-        url.to_qstring()
+    }
+
+    /// Called as assistants finish: a waiting brain change goes ahead.
+    fn brain_if_idle(mut self: Pin<&mut Self>) {
+        if !self.gate.waiting() {
+            return;
+        }
+        let busy = self.ui.as_ref().is_some_and(Assistants::any_busy);
+        if let Some(now) = self.as_mut().rust_mut().gate.idle(busy)
+            && let Some(changed) = &self.brain_changed
+        {
+            changed(now);
+        }
+    }
+
+    /// The assistants never started (a missing key or settings that could not
+    /// be read) and Settings changed: try again.
+    fn retry_start(mut self: Pin<&mut Self>) {
+        if self.ui.is_none() && self.started && !self.starting {
+            self.as_mut().rust_mut().started = false;
+            self.start();
+        }
+    }
+
+    // ---------------------------------------------------------- the Settings window
+
+    fn settings_opened(mut self: Pin<&mut Self>) {
+        self.as_mut().rust_mut().window_open = true;
+        self.as_mut().publish_settings();
+        // The keyring may be locked and ask the person: off the GUI thread.
+        let secrets = self.controller.secrets().clone();
+        let accounts = SettingsController::key_accounts(&self.settings);
+        let qt = self.qt_thread();
+        thread::spawn(move || {
+            let (flags, error) = settings_edit::read_keys(&secrets, &accounts);
+            let _ = qt.queue(move |mut model| {
+                model.as_mut().rust_mut().controller.keys_read(flags, error);
+                model.publish_settings();
+            });
+        });
+    }
+
+    fn settings_closed(mut self: Pin<&mut Self>) {
+        self.as_mut().rust_mut().window_open = false;
+        self.as_mut().publish_settings();
+    }
+
+    /// Sends the Settings window its view (nothing while it is closed).
+    fn publish_settings(mut self: Pin<&mut Self>) {
+        let json = if self.window_open {
+            self.controller.view(&self.settings, self.drive_platform).to_string()
+        } else {
+            String::new()
+        };
+        let json = QString::from(json.as_str());
+        if self.settings_view != json {
+            self.as_mut().rust_mut().settings_view = json;
+            self.as_mut().settings_view_changed();
+        }
+    }
+
+    fn settings_set(mut self: Pin<&mut Self>, field: &QString, value: &QString) {
+        let (field, value) = (field.to_string(), value.to_string());
+        let Some(path) = settings::settings_path() else {
+            self.as_mut().rust_mut().controller.say("There is no settings folder.");
+            return self.publish_settings();
+        };
+        let mut edited = match Settings::load(&path) {
+            Ok(settings) => settings,
+            Err(e) => {
+                self.as_mut()
+                    .rust_mut()
+                    .controller
+                    .say(&format!("Settings could not be read: {e}"));
+                return self.publish_settings();
+            }
+        };
+        let effects = self.as_mut().rust_mut().controller.apply(&mut edited, &field, &value);
+        let Ok(effects) = effects else {
+            return self.publish_settings();
+        };
+        if let Err(e) = edited.save(&path) {
+            self.as_mut().rust_mut().controller.say(&e);
+            return self.publish_settings();
+        }
+        if let Some(on) = effects.login
+            && let Err(e) = settings::apply_start_at_login(on)
+        {
+            self.as_mut().rust_mut().controller.say(&e);
+        }
+        match effects.mcp {
+            Some(true) => self.as_mut().mcp_start(false),
+            Some(false) => self.as_mut().rust_mut().controller.mcp_stop(),
+            None => {}
+        }
+        // Applies what changed to the running app, and publishes the view.
+        self.as_mut().refresh_settings();
+        if effects.time_servers {
+            self.as_mut().time_servers();
+        }
+        self.publish_settings();
+    }
+
+    fn save_key(self: Pin<&mut Self>, kind: &QString, key: &QString) {
+        self.key_work(&kind.to_string(), Some(key.to_string()));
+    }
+
+    fn remove_key(self: Pin<&mut Self>, kind: &QString) {
+        self.key_work(&kind.to_string(), None);
+    }
+
+    /// Saves or removes a key in the keyring on a thread, then lets the
+    /// brain pick it up (it restarts when no assistant has a task).
+    fn key_work(mut self: Pin<&mut Self>, kind: &str, key: Option<String>) {
+        let settings = self.settings.clone();
+        let job = self
+            .as_mut()
+            .rust_mut()
+            .controller
+            .key_job(&settings, kind, key.as_deref());
+        let Ok(job) = job else {
+            return self.publish_settings();
+        };
+        let qt = self.qt_thread();
+        thread::spawn(move || {
+            let result = job.run();
+            let _ = qt.queue(move |mut model| {
+                let saved = result.is_ok();
+                model.as_mut().rust_mut().controller.key_done(result);
+                if saved {
+                    model.as_mut().brain_offer();
+                    model.as_mut().retry_start();
+                }
+                model.publish_settings();
+            });
+        });
+    }
+
+    fn copy_text(mut self: Pin<&mut Self>, kind: &QString) {
+        match self.controller.copy_text(&kind.to_string()) {
+            Ok(text) => {
+                crate::app::copy_to_clipboard(&QString::from(text.as_str()));
+                self.as_mut().rust_mut().controller.say("");
+            }
+            Err(why) => self.as_mut().rust_mut().controller.say(&why),
+        }
+        self.publish_settings();
+    }
+
+    fn shutdown(mut self: Pin<&mut Self>) {
+        self.as_mut().rust_mut().controller.mcp_stop();
+    }
+
+    fn test_pointer(self: Pin<&mut Self>) {
+        self.time_servers();
+    }
+
+    /// Times every Dexter server on threads and applies Auto's pick.
+    fn time_servers(mut self: Pin<&mut Self>) {
+        if !self.as_mut().rust_mut().controller.timing_begin() {
+            return;
+        }
+        self.as_mut().publish_settings();
+        let candidates = pointer_auto::candidates(&self.settings);
+        let secrets = self.controller.secrets().clone();
+        let qt = self.qt_thread();
+        thread::spawn(move || {
+            let timings = pointer_auto::time_all(
+                &crate::brain::brain_command(),
+                &secrets,
+                &candidates,
+                pointer_auto::TIMEOUT,
+            );
+            let _ = qt.queue(move |model| model.timed(timings));
+        });
+    }
+
+    fn timed(mut self: Pin<&mut Self>, timings: Vec<(Candidate, Result<f64, String>)>) {
+        let choice = self.as_mut().rust_mut().controller.timing_done(timings);
+        let pick = match choice {
+            Choice::Server { candidate, .. } => Some(candidate),
+            Choice::None(_) => None,
+        };
+        if self.settings.auto_pointer != pick {
+            self.as_mut().rust_mut().settings.auto_pointer = pick;
+            if self.settings.pointer == PointerMode::Auto {
+                self.as_mut().brain_offer();
+            }
+        }
+        self.publish_settings();
+    }
+
+    fn new_mcp_token(self: Pin<&mut Self>) {
+        self.mcp_start(true);
+    }
+
+    /// Starts the HTTP server for other apps on a thread (the token is made
+    /// or read from the keyring there); the switch turns back off if it cannot.
+    fn mcp_start(mut self: Pin<&mut Self>, fresh_token: bool) {
+        let job = self.as_mut().rust_mut().controller.mcp_job(fresh_token);
+        self.as_mut().publish_settings();
+        let qt = self.qt_thread();
+        thread::spawn(move || {
+            let result = job.run();
+            let _ = qt.queue(move |model| model.mcp_started(result));
+        });
+    }
+
+    fn mcp_started(mut self: Pin<&mut Self>, result: Result<McpServer, McpError>) {
+        let path = settings::settings_path();
+        let loaded = path.as_deref().and_then(|p| Settings::load(p).ok());
+        // The switch may have been turned off while the server started.
+        let wanted = loaded.as_ref().is_some_and(|s| s.mcp_http);
+        match result {
+            Ok(server) if !wanted => {
+                drop(server);
+                self.as_mut().rust_mut().controller.mcp_stop();
+            }
+            result => {
+                let mut saved = loaded.unwrap_or_else(|| self.settings.clone());
+                self.as_mut().rust_mut().controller.mcp_started(&mut saved, result);
+                // A start that failed turns the switch back off, in the file too.
+                if wanted
+                    && !saved.mcp_http
+                    && let Some(path) = path
+                    && saved.save(&path).is_ok()
+                {
+                    self.as_mut().refresh_settings();
+                }
+            }
+        }
+        self.publish_settings();
     }
 
     fn drive_locked(self: Pin<&mut Self>) {
@@ -1651,10 +2008,19 @@ impl qobject::AssistantsModel {
     /// An assistant sent something.
     fn drain(mut self: Pin<&mut Self>) {
         let now = self.now();
+        let mut failed = false;
         if let Some(ui) = self.as_mut().rust_mut().ui.as_mut() {
             ui.drain(now);
+            failed = ui.take_failed_task();
         }
-        self.publish();
+        self.as_mut().publish();
+        // A brain change that waited for the last task goes ahead.
+        self.as_mut().brain_if_idle();
+        // A task failed while Auto's server was in use: it may be gone, so
+        // the next one (or none) is picked.
+        if failed && self.settings.pointer == PointerMode::Auto && self.settings.auto_pointer.is_some() {
+            self.time_servers();
+        }
     }
 
     /// Hand the current view to QML; only what changed is announced.

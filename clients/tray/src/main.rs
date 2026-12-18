@@ -7,8 +7,8 @@
 //!
 //! `--self-test` loads the UI offscreen (no brain, no global keys), checks
 //! the desktop's answers, prints `ok` and exits; `--version`
-//! prints the version; `--render <popover|overlay> <light|dark>
-//! <background.png> <out.png> [peak] [blur]` renders the popover, or the
+//! prints the version; `--render <popover|settings|overlay> <light|dark>
+//! <background.png> <out.png> [peak] [blur]` renders the popover, the Settings window or the
 //! overlay's drops, pill, bubbles and ink, offscreen in one look, with
 //! the sheen at its peak everywhere and the floor for a blurred desktop when
 //! asked (for `scripts/contrast.py`).
@@ -62,6 +62,8 @@ fn main() -> ExitCode {
         // QApplication takes those it knows.
         _ => {
             ui::install(launch::launch(Backends::Real));
+            // A missing key opens Settings; once it is saved the app starts.
+            ui::install_retry(|| launch::launch(Backends::Real));
             platform::go_live();
             (false, None)
         }
@@ -132,7 +134,8 @@ fn main() -> ExitCode {
 }
 
 fn render_args(args: &[String]) -> Result<Render, String> {
-    const USAGE: &str = "usage: --render <popover|overlay> <light|dark> <background.png> <out.png> [peak] [blur]";
+    const USAGE: &str =
+        "usage: --render <popover|settings|overlay> <light|dark> <background.png> <out.png> [peak] [blur]";
     let [component, look, background, out, options @ ..] = args else {
         return Err(USAGE.into());
     };
@@ -143,6 +146,7 @@ fn render_args(args: &[String]) -> Result<Render, String> {
     let blur_behind = options.iter().any(|o| o == "blur");
     let component = match component.as_str() {
         "popover" => "popover",
+        "settings" => "settings",
         "overlay" => "overlay",
         _ => return Err(USAGE.into()),
     };

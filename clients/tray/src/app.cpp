@@ -1,5 +1,6 @@
 #include "freefall-tray/src/app.h"
 
+#include <QtGui/QClipboard>
 #include <QtWidgets/QApplication>
 
 #include <string>
@@ -33,6 +34,13 @@ std::unique_ptr<QGuiApplication> trayApplicationNew(const rust::Vec<rust::String
   // freefall-tray.desktop entry.
   QGuiApplication::setDesktopFileName(QStringLiteral("freefall-tray"));
   return app;
+}
+
+void copyToClipboard(const QString& text)
+{
+  if (auto* clipboard = QGuiApplication::clipboard()) {
+    clipboard->setText(text);
+  }
 }
 
 }

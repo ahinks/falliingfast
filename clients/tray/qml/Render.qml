@@ -1,5 +1,6 @@
-// `freefall-tray --render <popover|overlay> <light|dark> <background.png>
-// <out.png> [peak] [blur]`: the popover, or the overlay's pieces (drops in
+// `freefall-tray --render <popover|settings|overlay> <light|dark> <background.png>
+// <out.png> [peak] [blur]`: the popover, the Settings window (every section
+// open), or the overlay's pieces (drops in
 // three states with labels and bubbles, a confirm pill, ink), over a
 // background, offscreen, for scripts/contrast.py and for looking at. `peak` draws the sheen at its
 // brightest everywhere; `blur` uses the look's floor for a blurred desktop
@@ -21,8 +22,9 @@ Window {
     visible: true
     color: "black"
     readonly property bool overlay: component === "overlay"
-    width: overlay ? 720 : 360 + 2 * 80
-    height: overlay ? 500 : popover.implicitHeight + 40 + 120
+    readonly property bool settings: component === "settings"
+    width: overlay ? 720 : (settings ? 560 + 2 * 80 : 360 + 2 * 80)
+    height: overlay ? 500 : (settings ? settingsPanel.implicitHeight + 40 + 120 : popover.implicitHeight + 40 + 120)
 
     Image {
         anchors.fill: parent
@@ -44,7 +46,7 @@ Window {
     // Every kind of text the popover shows, in every tone a card takes.
     Popover {
         id: popover
-        visible: !scene.overlay
+        visible: !scene.overlay && !scene.settings
         x: 80
         y: 40
         width: 360
@@ -90,6 +92,93 @@ Window {
                 closable: true
             }
         ]
+    }
+
+    // Settings with every kind of text it shows: a remote server's warning,
+    // a saved key, results, an error and Drive's consent.
+    SettingsWindow {
+        id: settingsPanel
+        visible: scene.settings
+        x: 80
+        y: 40
+        width: 560
+        height: implicitHeight
+        theme: looks
+        scrolling: false
+        view: ({
+                providers: [
+                    {
+                        name: "OpenRouter",
+                        needs_key: true
+                    },
+                    {
+                        name: "Local",
+                        needs_key: false
+                    }
+                ],
+                provider: "Local",
+                model: "",
+                default_model: "qwen2.5vl:7b",
+                key_hint: "Runs on this computer or your network, no key needed",
+                needs_key: false,
+                key_saved: false,
+                openai_key_saved: true,
+                openai_key_extra: true,
+                local: {
+                    vendors: ["ollama", "lmstudio", "vllm", "openai-compatible"],
+                    vendor: "ollama",
+                    address: "http://192.168.1.20:11434",
+                    allow_cleartext: false,
+                    warning: "Screenshots would cross your network unencrypted. Use https, an SSH tunnel, or allow it below.",
+                    cleartext: true
+                },
+                pointer: {
+                    mode: "auto",
+                    fixed: -1,
+                    servers: [
+                        {
+                            name: "home-box",
+                            url: "ws://100.64.0.2:8770/ws",
+                            allow_cleartext: true,
+                            key_saved: true,
+                            warning: "Screenshots would cross your network unencrypted. Use https, an SSH tunnel, or allow it below.",
+                            cleartext: true
+                        }
+                    ],
+                    status: "Using home-box, 180 ms per step",
+                    testing: false,
+                    results: [
+                        {
+                            name: "this PC",
+                            text: "nothing is running here",
+                            ok: false
+                        },
+                        {
+                            name: "home-box",
+                            text: "180 ms",
+                            ok: true
+                        }
+                    ],
+                    note: "Works in Private mode. Frames of the chosen app go to this server."
+                },
+                mcp: {
+                    on: true,
+                    starting: false,
+                    running: true,
+                    url: "http://127.0.0.1:8766/mcp",
+                    error: "Port 8766 is in use by another program.",
+                    token_saved: true
+                },
+                speak_replies: true,
+                ptt_key: "Ctrl+Space",
+                look: "FollowSystem",
+                confirm_countdown_s: 10,
+                start_at_login: false,
+                drive_consent: true,
+                drive_platform: true,
+                message: "Add your OpenRouter key in Settings to start Freefall.",
+                keyring_error: ""
+            })
     }
 
     // The overlay's pieces, as they show over an app.

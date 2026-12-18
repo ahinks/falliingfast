@@ -69,8 +69,9 @@ pub struct Settings {
     pub dexter_servers: Vec<DexterServer>,
     pub mcp_http: bool,
     /// The server Auto picked (set by the pointer timing check, never saved).
+    /// It may be the loopback one, which is in no list.
     #[serde(skip)]
-    pub auto_pointer: Option<usize>,
+    pub auto_pointer: Option<DexterServer>,
 }
 
 impl Default for Settings {
@@ -175,12 +176,17 @@ pub fn provider(name: &str) -> &'static Provider {
         .unwrap_or(&PROVIDERS[0])
 }
 
+/// The loopback Dexter server Auto always tries first (a PC that runs Dexter
+/// itself needs no entry). No owner server may take this name.
+pub const THIS_PC: &str = "this PC";
+pub const LOOPBACK_DEXTER_URL: &str = "ws://127.0.0.1:8770/ws";
+
 /// Keyring account of one Dexter server's key (the brain reads `FREEFALL_DEXTER_KEY`).
 pub fn dexter_key_account(server_name: &str) -> String {
     format!("FREEFALL_DEXTER_KEY:{server_name}")
 }
 
-const LOCAL_VENDORS: [&str; 4] = ["ollama", "lmstudio", "vllm", "openai-compatible"];
+pub const LOCAL_VENDORS: [&str; 4] = ["ollama", "lmstudio", "vllm", "openai-compatible"];
 
 /// The brain's `--provider` value, e.g. `openrouter:google/gemini-3.1-flash-lite`.
 pub fn spec(s: &Settings) -> String {
@@ -204,12 +210,11 @@ fn local_vendor(local: &LocalServer) -> &'static str {
 
 /// The Dexter server the brain gets, if any: the fixed one, or Auto's pick.
 pub fn pointer_server(s: &Settings) -> Option<&DexterServer> {
-    let index = match s.pointer {
-        PointerMode::Off => return None,
-        PointerMode::Auto => s.auto_pointer?,
-        PointerMode::Fixed(i) => i,
-    };
-    s.dexter_servers.get(index)
+    match s.pointer {
+        PointerMode::Off => None,
+        PointerMode::Auto => s.auto_pointer.as_ref(),
+        PointerMode::Fixed(i) => s.dexter_servers.get(i),
+    }
 }
 
 /// What the brain the app starts gets in its environment (on top of the app's
@@ -419,7 +424,74 @@ pub const CONFIRM_COUNTDOWN_DEFAULT_S: f64 = 10.0;
 /// The longest the pill waits, whatever the file says.
 pub const CONFIRM_COUNTDOWN_MAX_S: f64 = 120.0;
 
+/// The name a Dexter server may be saved under: not empty, not taken (case
+/// ignored), not the loopback server's.
+fn check_server_name(servers: &[DexterServer], name: &str, except: Option<usize>) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 60 || name.chars().any(char::is_control) {
+        return Err("Give the server a short name.".into());
+    }
+    let taken = name.eq_ignore_ascii_case(THIS_PC)
+        || servers
+            .iter()
+            .enumerate()
+            .any(|(i, d)| Some(i) != except && d.name.trim().eq_ignore_ascii_case(name));
+    if taken {
+        return Err(format!("There is already a server called {name}."));
+    }
+    Ok(name.to_owned())
+}
+
 impl Settings {
+    /// Adds a Dexter server and returns its index.
+    pub fn add_dexter_server(&mut self, name: &str, url: &str) -> Result<usize, String> {
+        let name = check_server_name(&self.dexter_servers, name, None)?;
+        self.dexter_servers.push(DexterServer {
+            name,
+            url: url.trim().to_owned(),
+            allow_cleartext: false,
+        });
+        Ok(self.dexter_servers.len() - 1)
+    }
+
+    /// Renames a Dexter server; its key moves to the new keyring account and
+    /// the old entry is deleted (nothing changes if the keyring refuses).
+    pub fn rename_dexter_server(&mut self, secrets: &Secrets, index: usize, name: &str) -> Result<(), String> {
+        let name = check_server_name(&self.dexter_servers, name, Some(index))?;
+        let old = self
+            .dexter_servers
+            .get(index)
+            .ok_or("That server is gone.")?
+            .name
+            .clone();
+        if old != name
+            && let Some(key) = secrets.get(&dexter_key_account(&old))?
+        {
+            secrets.set(&dexter_key_account(&name), &key)?;
+            secrets.delete(&dexter_key_account(&old))?;
+        }
+        self.dexter_servers[index].name = name;
+        Ok(())
+    }
+
+    /// Removes a Dexter server and its key; a fixed choice of a later one follows it.
+    pub fn remove_dexter_server(&mut self, secrets: &Secrets, index: usize) -> Result<(), String> {
+        let name = self
+            .dexter_servers
+            .get(index)
+            .ok_or("That server is gone.")?
+            .name
+            .clone();
+        secrets.delete(&dexter_key_account(&name))?;
+        self.dexter_servers.remove(index);
+        self.pointer = match self.pointer {
+            PointerMode::Fixed(i) if i == index => PointerMode::Auto,
+            PointerMode::Fixed(i) if i > index => PointerMode::Fixed(i - 1),
+            other => other,
+        };
+        Ok(())
+    }
+
     /// The confirm countdown in seconds: a missing, negative or zero value
     /// (or NaN, from a hand-edited file) is the default, and it never waits
     /// longer than two minutes. The pill also caps it at the brain's
@@ -436,7 +508,13 @@ impl Settings {
     /// A missing file is the defaults; a broken one is an error to show.
     pub fn load(path: &Path) -> Result<Self, String> {
         match std::fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text).map_err(|e| format!("Settings file is not valid: {e}")),
+            Ok(text) => toml::from_str::<Self>(&text)
+                .map(|mut s| {
+                    // A hand-edited NaN or negative countdown is read as the default.
+                    s.confirm_countdown_s = s.confirm_countdown();
+                    s
+                })
+                .map_err(|e| format!("Settings file is not valid: {e}")),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(format!("Could not read settings: {e}")),
         }
@@ -539,6 +617,81 @@ mod tests {
         assert_eq!(with(0.0), CONFIRM_COUNTDOWN_DEFAULT_S);
         assert_eq!(with(f64::INFINITY), CONFIRM_COUNTDOWN_DEFAULT_S);
         assert_eq!(with(900.0), CONFIRM_COUNTDOWN_MAX_S);
+    }
+
+    #[test]
+    fn loading_clamps_a_hand_edited_countdown() {
+        let dir = temp("clamp");
+        let file = dir.join("tray.toml");
+        for (text, want) in [
+            ("confirm_countdown_s = nan", CONFIRM_COUNTDOWN_DEFAULT_S),
+            ("confirm_countdown_s = -4.0", CONFIRM_COUNTDOWN_DEFAULT_S),
+            ("confirm_countdown_s = 5000.0", CONFIRM_COUNTDOWN_MAX_S),
+            ("confirm_countdown_s = 7.5", 7.5),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(Settings::load(&file).unwrap().confirm_countdown_s, want, "{text}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn server_names_are_unique_and_a_rename_moves_the_key() {
+        let secrets = Secrets::in_memory();
+        let mut s = Settings::default();
+        s.add_dexter_server("home-box", "ws://100.64.0.2:8770/ws").unwrap();
+        s.add_dexter_server("work", "wss://dexter.example.com/ws").unwrap();
+        for bad in ["", "  ", "HOME-BOX", " home-box ", "This PC"] {
+            assert!(s.add_dexter_server(bad, "ws://x/ws").is_err(), "{bad:?}");
+        }
+        assert_eq!(s.dexter_servers.len(), 2);
+
+        secrets.set(&dexter_key_account("home-box"), "dexter-secret-1").unwrap();
+        assert!(
+            s.rename_dexter_server(&secrets, 1, "home-box").is_err(),
+            "taken by the other"
+        );
+        s.rename_dexter_server(&secrets, 0, "ryzen").unwrap();
+        assert_eq!(s.dexter_servers[0].name, "ryzen");
+        assert_eq!(
+            secrets.get(&dexter_key_account("ryzen")).unwrap().as_deref(),
+            Some("dexter-secret-1")
+        );
+        // The old keyring entry is gone, not left behind.
+        assert_eq!(secrets.get(&dexter_key_account("home-box")).unwrap(), None);
+        // A server may be renamed to its own name in another case.
+        s.rename_dexter_server(&secrets, 0, "Ryzen").unwrap();
+        assert_eq!(
+            secrets.get(&dexter_key_account("Ryzen")).unwrap().as_deref(),
+            Some("dexter-secret-1")
+        );
+        assert_eq!(secrets.get(&dexter_key_account("ryzen")).unwrap(), None);
+    }
+
+    #[test]
+    fn a_failing_keyring_leaves_a_rename_undone() {
+        let mut s = Settings::default();
+        s.add_dexter_server("a", "ws://x/ws").unwrap();
+        assert!(s.rename_dexter_server(&Secrets::failing(), 0, "b").is_err());
+        assert_eq!(s.dexter_servers[0].name, "a");
+    }
+
+    #[test]
+    fn removing_a_server_deletes_its_key_and_keeps_a_fixed_choice_pointing_right() {
+        let secrets = Secrets::in_memory();
+        let mut s = Settings::default();
+        for name in ["a", "b", "c"] {
+            s.add_dexter_server(name, "ws://x/ws").unwrap();
+            secrets.set(&dexter_key_account(name), "dexter-secret-1").unwrap();
+        }
+        s.pointer = PointerMode::Fixed(2);
+        s.remove_dexter_server(&secrets, 0).unwrap();
+        assert_eq!(s.pointer, PointerMode::Fixed(1));
+        assert_eq!(s.dexter_servers[1].name, "c");
+        assert!(!secrets.has(&dexter_key_account("a")));
+        s.remove_dexter_server(&secrets, 1).unwrap();
+        assert_eq!(s.pointer, PointerMode::Auto);
+        assert!(!secrets.has(&dexter_key_account("c")) && secrets.has(&dexter_key_account("b")));
     }
 
     fn temp(name: &str) -> PathBuf {
@@ -788,7 +941,7 @@ mod tests {
         s.pointer = PointerMode::Auto; // Auto chose none
         assert!(none(&env_of(&s, &secrets)));
         s.pointer = PointerMode::Off;
-        s.auto_pointer = Some(1);
+        s.auto_pointer = s.dexter_servers.get(1).cloned();
         assert!(none(&env_of(&s, &secrets)));
         s.pointer = PointerMode::Fixed(7); // not in the list
         assert!(none(&env_of(&s, &secrets)));
@@ -802,7 +955,7 @@ mod tests {
         assert_eq!(get(&env, "FREEFALL_APP_KEYS"), Some("FREEFALL_DEXTER_KEY"));
 
         s.pointer = PointerMode::Auto; // Auto chose the loopback one
-        s.auto_pointer = Some(0);
+        s.auto_pointer = s.dexter_servers.first().cloned();
         let env = env_of(&s, &secrets);
         assert_eq!(get(&env, "FREEFALL_DEXTER_URL"), Some("ws://127.0.0.1:8770/ws"));
         assert_eq!(get(&env, "FREEFALL_DEXTER_ALLOW_CLEARTEXT"), None);

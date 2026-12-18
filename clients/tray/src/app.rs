@@ -7,6 +7,8 @@
 #[cxx_qt::bridge]
 mod ffi {
     unsafe extern "C++" {
+        include!("cxx-qt-lib/qstring.h");
+        type QString = cxx_qt_lib::QString;
         include!("cxx-qt-lib/qguiapplication.h");
         type QGuiApplication = cxx_qt_lib::QGuiApplication;
 
@@ -16,7 +18,11 @@ mod ffi {
         #[namespace = "freefall"]
         #[cxx_name = "trayApplicationNew"]
         fn new_application(args: &Vec<String>) -> UniquePtr<QGuiApplication>;
+        /// Puts `text` on the clipboard. GUI thread only.
+        #[namespace = "freefall"]
+        #[cxx_name = "copyToClipboard"]
+        fn copy_to_clipboard(text: &QString);
     }
 }
 
-pub use ffi::new_application;
+pub use ffi::{copy_to_clipboard, new_application};

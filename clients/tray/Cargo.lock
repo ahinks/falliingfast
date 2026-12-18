@@ -811,6 +811,7 @@ dependencies = [
  "freefall-client-core",
  "freefall-linux",
  "freefall-windows",
+ "getrandom 0.4.4",
  "keyring",
  "proptest",
  "serde",

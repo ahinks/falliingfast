@@ -189,10 +189,13 @@ fn start(
         assistants,
         settings_changed: Box::new(move |settings: Settings| {
             *lock(&consent) = settings.drive_consent;
+        }),
+        brain_changed: Box::new(move |settings: Settings| {
             let brain = brain.clone();
             // Restarts the brain the app started when its model, a key or
             // the pointer changed (a brain someone else started is left
-            // alone); the assistants reconnect by themselves.
+            // alone); the assistants reconnect by themselves. The UI calls
+            // this only while no assistant has a task.
             thread::spawn(move || {
                 if let Err(e) = lock(&brain).ensure(&settings) {
                     eprintln!("freefall-tray: the brain: {e}");

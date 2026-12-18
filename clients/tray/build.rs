@@ -21,6 +21,13 @@ const QML: &[&str] = &[
     "qml/ConfirmPill.qml",
     "qml/SayBubble.qml",
     "qml/Ink.qml",
+    "qml/GlassButton.qml",
+    "qml/GlassChoice.qml",
+    "qml/GlassField.qml",
+    "qml/GlassToggle.qml",
+    "qml/KeyRow.qml",
+    "qml/OtherAis.qml",
+    "qml/SettingsWindow.qml",
 ];
 
 /// Fragment shaders in qml/shaders, compiled by `qsb`.

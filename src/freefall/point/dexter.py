@@ -134,6 +134,60 @@ async def probe(url: str, key: str | None = None, timeout: float = 3.0, connect:
     return f"model {cfg.model or 'unnamed'}, {cfg.control_hz} Hz, handshake {ms:.0f} ms"
 
 
+BLANK_SIZES = ((320, 200), (640, 400))  # smallest first: a server that refuses the small view is asked again
+
+
+async def time_step(url: str, key: str | None = None, connect: Callable | None = None) -> float:
+    """Milliseconds for one step on a synthetic blank frame (no screen content is sent).
+
+    The key comes from the caller (the environment), never from an argument. The
+    server is warmed up first and the warm-up is not timed: the time is the round
+    trip from the request to the step, as one real step costs it.
+    """
+    pointer = DexterPointer(url, key=key, connect=connect)
+    ws = await pointer._open()
+    try:
+        await ws.send(wire.config(pointer.package_version))
+        _, cfg = await pointer._expect(ws, {"server_config"}, OPEN_TIMEOUT_S)
+        if not cfg.image_on_every_capture or cfg.combine != "play_steps":
+            raise PointerError("this dexter-server does not serve a step model")
+        capture = None
+        for width, height in BLANK_SIZES:
+            display = Rect(0, 0, width, height)
+            await ws.send(wire.view(display, display))
+            kind, value = await pointer._expect(ws, {"view_set", "view_refused"}, OPEN_TIMEOUT_S)
+            if kind == "view_set":
+                capture = value
+                break
+        if capture is None:
+            raise PointerError(f"dexter-server refused the blank frame: {value}")
+        blank = BytesIO()
+        Image.new("RGB", (capture.w, capture.h), (235, 235, 235)).save(blank, "JPEG", quality=JPEG_QUALITY)
+        jpeg = blank.getvalue()
+        await ws.send(wire.warmup(jpeg))
+        await pointer._expect(ws, {"warmup_done"}, WARMUP_TIMEOUT_S)
+        sid = "ff_" + uuid.uuid4().hex[:20]
+        await ws.send(wire.session("session_begin", sid))
+        await pointer._expect(ws, {"session_ready"}, OPEN_TIMEOUT_S)
+        await ws.send(wire.instruction(sid, "Click the middle of the window", 0))
+        state = (0.5, 0.5, 0.0, 0.0, 0.0)
+        t0 = time.perf_counter()
+        await ws.send(wire.obs(sid, jpeg, state, 0, 0.0, True))
+        await pointer._expect(ws, {"actions"}, STEP_TIMEOUT_S)
+        ms = (time.perf_counter() - t0) * 1000
+        try:
+            await ws.send(wire.session("session_end", sid))
+            await pointer._expect(ws, {"session_ended"}, 2.0)
+        except Exception:
+            pass
+        return ms
+    finally:
+        try:
+            await ws.close()
+        except Exception:
+            pass
+
+
 def cleartext_remote(url: str) -> bool:
     """ws:// to a host other than this Mac: frames would cross the network unencrypted."""
     parts = urlsplit(url)

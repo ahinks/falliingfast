@@ -64,7 +64,8 @@ Window {
 
     AssistantsModel {
         id: backend
-        onSettingsNeeded: popoverWindow.open("")
+        // A missing key: Settings opens with the plain message.
+        onSettingsNeeded: settingsWindow.open()
         onAppsListed: json => targetMenu.offer(json)
     }
 
@@ -77,6 +78,8 @@ Window {
         target: Qt.application
         function onAboutToQuit() {
             backend.listenCancel();
+            // The HTTP server for other apps goes with the app.
+            backend.shutdown();
         }
     }
 
@@ -139,6 +142,16 @@ Window {
         reduceMotion: desktop.reduceMotion
     }
 
+    Theme {
+        id: settingsTheme
+        look: backend.look
+        systemDark: popoverTheme.systemDark
+        reduceMotion: desktop.reduceMotion
+        // With blur behind it the glass is clearer, as the popover's.
+        blurBehind: settingsWindow.blurKind !== "TintOnly"
+        onSmokedChanged: settingsWindow.applyBlur()
+    }
+
     // A click on the shadow, outside the glass, closes the popover.
     MouseArea {
         anchors.fill: parent
@@ -179,12 +192,9 @@ Window {
         onStopRequested: aid => backend.stop(aid)
         onCloseRequested: aid => backend.close(aid)
         onCardHovered: (aid, hovered) => backend.hover(aid, hovered)
-        // The settings file until the Settings window (Task 17); the popover
-        // reads it again when it next opens.
         onSettingsRequested: {
-            const file = backend.settingsFile();
-            if (file !== "")
-                Qt.openUrlExternally(file);
+            popoverWindow.hide();
+            settingsWindow.open();
         }
         onTalkPressed: desktop.talkPressed()
         onTalkReleased: desktop.talkReleased()
@@ -197,6 +207,64 @@ Window {
         MouseArea {
             z: -1
             anchors.fill: parent
+        }
+    }
+
+    // Settings: the same glass as the popover, its own window. Its content
+    // exists only while it is open, so a key typed in it is gone with it.
+    Window {
+        id: settingsWindow
+        title: "Freefall Settings"
+        visible: false
+        color: "transparent"
+        flags: Qt.Window | Qt.FramelessWindowHint
+        property string blurKind: "TintOnly"
+        readonly property real panelWidth: 560
+        readonly property real panelHeight: Math.min(700, Math.max(420, Screen.desktopAvailableHeight - settingsTheme.shadowMargins[1] - settingsTheme.shadowMargins[3] - 40))
+        width: panelWidth + settingsTheme.shadowMargins[0] + settingsTheme.shadowMargins[2]
+        height: panelHeight + settingsTheme.shadowMargins[1] + settingsTheme.shadowMargins[3]
+
+        function open() {
+            popoverWindow.hide();
+            desktop.activate(settingsWindow, "");
+        }
+
+        function applyBlur() {
+            if (visible)
+                blurKind = desktop.blur(settingsWindow, Qt.rect(settingsTheme.shadowMargins[0], settingsTheme.shadowMargins[1], panelWidth, panelHeight), settingsTheme.radius, settingsTheme.smoked);
+        }
+
+        onVisibleChanged: {
+            if (visible) {
+                applyBlur();
+                backend.settingsOpened();
+            } else {
+                backend.settingsClosed();
+            }
+        }
+        onHeightChanged: applyBlur()
+
+        Loader {
+            anchors.fill: parent
+            active: settingsWindow.visible
+
+            sourceComponent: SettingsWindow {
+                x: settingsTheme.shadowMargins[0]
+                y: settingsTheme.shadowMargins[1]
+                width: settingsWindow.panelWidth
+                height: settingsWindow.panelHeight
+                focus: true
+                theme: settingsTheme
+                view: JSON.parse(backend.settingsView || "{}")
+                onChanged: (field, value) => backend.settingsSet(field, value)
+                onKeySaved: (kind, key) => backend.saveKey(kind, key)
+                onKeyRemoved: kind => backend.removeKey(kind)
+                onCopyRequested: kind => backend.copyText(kind)
+                onTestRequested: backend.testPointer()
+                onNewTokenRequested: backend.newMcpToken()
+                onCloseRequested: settingsWindow.hide()
+                onMoveRequested: settingsWindow.startSystemMove()
+            }
         }
     }
 
@@ -239,6 +307,7 @@ Window {
     Component.onCompleted: {
         // Windows: the popover stays out of Freefall's own screenshots too.
         host.prepare(popoverWindow, 2);
+        host.prepare(settingsWindow, 2);
         backend.setScreens(overlay.screensJson, Qt.platform.pluginName);
         backend.start();
         desktop.startHotkeys();

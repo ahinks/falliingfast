@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Text over the glass must pass WCAG AA (4.5:1) in both looks.
 
-Renders the popover and the overlay's pieces (drops with labels and say
-bubbles, the confirm pill) offscreen with the app itself (`freefall-tray
---render <popover|overlay> <light|dark> <background.png> <out.png> [peak]`)
+Renders the popover, the Settings window and the overlay's pieces (drops with
+labels and say bubbles, the confirm pill) offscreen with the app itself
+(`freefall-tray --render <popover|settings|overlay> <light|dark>
+<background.png> <out.png> [peak]`)
 over each background in `tests/backgrounds/`, and checks every text run
 against what is behind it.
 Each look is rendered twice: still, and with the sheen at its brightest
@@ -13,7 +14,8 @@ With `--blur` it checks the popover's floor for a blurred desktop instead
 (Theme.blurBehind, set where KWin or Acrylic blurs behind it): over the
 backgrounds as the desktop blurs them (`<name>-blurred.png` in
 `tests/backgrounds/`, drawn by `scripts/blur.py`). The overlay has no blur
-behind it and keeps the stronger floor, so only the popover is checked then.
+behind it and keeps the stronger floor, so only the popover and the Settings
+window are checked then.
 
 The renderer writes two pictures: the popover as it looks, and the same
 popover with its text hidden (`<out>.notext.png`). It also prints every
@@ -30,7 +32,8 @@ Standard library only. Exit status 1 when a run fails or nothing rendered.
     contrast.py --bin target/debug/freefall-tray [--keep DIR] [--blur]
 
 `--keep DIR` saves the renders there (`<look>-<background>.png` for the
-popover, `overlay-<look>-<background>.png` for the overlay), drawn at 2x.
+popover, `settings-<look>-<background>.png` and `overlay-<look>-<background>.png`
+for the others), drawn at 2x.
 """
 
 import argparse
@@ -45,7 +48,9 @@ import zlib
 from pathlib import Path
 
 AA = 4.5
-COMPONENTS = ("popover", "overlay")
+COMPONENTS = ("popover", "settings", "overlay")
+# Glass with blur behind it (the overlay has none).
+BLURRED = ("popover", "settings")
 LOOKS = ("light", "dark")
 BACKGROUNDS = ("busy", "plain")
 SHEEN = ("still", "peak")
@@ -166,7 +171,7 @@ def render(binary, component, look, background, out, scale, sheen, blur):
 def check(binary, backgrounds, keep, blur=False):
     failures = 0
     with tempfile.TemporaryDirectory() as tmp:
-        components = ("popover",) if blur else COMPONENTS
+        components = BLURRED if blur else COMPONENTS
         renders = ((c, lk, bg, sh) for c in components for lk in LOOKS for bg in BACKGROUNDS for sh in SHEEN)
         for component, look, name, sheen in renders:
             prefix = "" if component == "popover" else f"{component}-"

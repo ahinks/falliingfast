@@ -21,6 +21,8 @@ cxx = "=1.0.198"
 cxx-qt = "=0.10.0"
 cxx-qt-lib = { version = "=0.10.0", features = ["qt_gui", "qt_qml"] }
 freefall-client-core = { path = "../core" }
+# The Other AIs token: 64 hex characters from the OS random source.
+getrandom = "=0.4.4"
 # Keys live in the OS keyring (Secret Service, Windows Credential Manager); settings are TOML.
 keyring = "=4.2.0"
 serde = { version = "=1.0.230", features = ["derive"] }
