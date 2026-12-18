@@ -104,10 +104,17 @@ Ubuntu 24.04 ships Qt 6.4. CI builds on Arch Linux and Windows
   list). `src/desktop.rs`, `src/desktop.cpp`: the `Desktop` QObject QML binds
   to (KWindowEffects blur, activation tokens, window handles).
 - `src/launch.rs`: how the app starts its assistants (`ui::install`): the
-  brain, one capture stream per kind on its own thread, one OS input behind
-  the lease, each session's own accessibility.
+  brain, one capture stream per kind on its own thread (closed after a
+  minute without a task), one OS input behind the lease, each session's own
+  accessibility. On Wayland (`platform/linux.rs`, `Portal`) each stream's
+  portal session reopens with its restore token, and once Drive is picked
+  the full screen's session carries RemoteDesktop for Drive.
+- `src/takeover.rs`: the user takes the pointer back from Drive on Wayland:
+  the stream's cursor more than 24 px from where Drive put it stops the
+  Drive lease holder.
 - `src/platform_flags.rs`: Drive stays locked per platform until its
-  real-desktop checks pass.
+  real-desktop checks pass. Where it is unlocked, `ConsentSheet.qml` asks
+  the first time Drive is picked.
 - `qml/`: the UI, compiled into the binary as the `org.freefall.tray` module.
   `Theme.qml` holds both looks (Liquid Glass, Smoked glass) as tokens;
   `Glass.qml` is the slab (shadow, tint, sheen in `shaders/sheen.frag`,
