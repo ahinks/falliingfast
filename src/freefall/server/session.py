@@ -30,7 +30,7 @@ from ..decide import Question, get_decider
 from ..providers import get_provider
 from ..redact import redact
 from ..tasks import TaskStore
-from ..usage import TaskRun
+from ..usage import TaskRun, UsageSink
 from ..elements import ElementStore
 from ..types import Frame
 from .dispatch import DryRunOnly, SessionBrain, WireGate, WireSink, scripted
@@ -399,7 +399,10 @@ class Session:
     async def listen(self, pcm, transcribe_only=False):
         try:
             # Silence is never transcribed (nor sent to a cloud speech service).
-            text = await make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000) if heard_speech(pcm, 24000) else ""
+            spoken = UsageSink()
+            spoken.modality = "voice"
+            heard = heard_speech(pcm, 24000)
+            text = await make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000, usage=spoken) if heard else ""
             # Speech-to-text writes noise as tags ("[BLANK_AUDIO]", "(coughing)"):
             # those are not a request, so nothing is planned for them.
             text = clean_transcript(text)
@@ -416,7 +419,7 @@ class Session:
                 await self.stop()
                 return
             if not self.guard_tripped():
-                await self.start(text, user=True)  # spoken by the user
+                await self.start(text, user=True, spoken=spoken)  # spoken by the user
         except MissingSTTKey as exc:
             self.last_error = str(exc)
             await self.emit(
@@ -582,11 +585,21 @@ class Session:
             out["usage"] = run.wire()
         return out
 
-    def begin_run(self, t, instant):
-        """Start (or resume) counting this task's usage; returns its TaskUsage."""
+    def begin_run(self, t, instant, spoken=None):
+        """Start (or resume) counting this task's usage; returns its UsageSink.
+        `spoken`: what the speech that started the task already used (its
+        speech-to-text); the task is then a voice request."""
         run = self.runs.setdefault(t.id, TaskRun(self.clock, instant))
         run.start(instant)
+        if spoken is not None:
+            run.usage.absorb(spoken)
         return run.usage
+
+    def current_usage(self):
+        """The running task's UsageSink, or None when no task runs: model calls
+        made outside a task (an idle Live session) are not attributed to one."""
+        run = self.runs.get(self.current) if self.current else None
+        return run.usage if run else None
 
     def end_run(self, task_id):
         if run := self.runs.get(task_id):
@@ -707,7 +720,7 @@ class Session:
         if self.turn_busy():
             raise ValueError("busy, stop the active task first")
 
-    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False):
+    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False, spoken=None):
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
         remember them. Live delegation, MCP clients and model-added tasks are not."""
@@ -723,7 +736,7 @@ class Session:
             if intent is not None and intent.kind == "workflow" and not self.workflow_exists(intent.text):
                 intent = None  # not one of the user's workflows: "run the CI workflow and email me" is a task
             if intent is not None:
-                return self.start_instant(text, intent, mode, decider, user=user)
+                return self.start_instant(text, intent, mode, decider, user=user, spoken=spoken)
         # A scripted planner (fake:demo and friends) replays fixed clicks and
         # keys without looking at the screen: never let them reach a real app.
         if scripted(provider or self.cfg.provider) and not self.scripted_ok(mode or self.mode):
@@ -740,7 +753,7 @@ class Session:
             self.telemetry.event("task_start", task_id=t.id, mode=self.mode)
         if user:
             self.user_tasks.add(t.id)
-        b.usage = self.begin_run(t, instant=False)
+        b.usage = self.begin_run(t, instant=False, spoken=spoken)
         self.stopped.discard(t.id)
         self.current = t.id
         self.job = asyncio.create_task(self.plan(b, t))
@@ -817,7 +830,7 @@ class Session:
         "guide_mode": "Guide mode never acts; switch to Background or Drive to run it",
     }
 
-    def start_instant(self, text, intent, mode=None, decider=None, user=False):
+    def start_instant(self, text, intent, mode=None, decider=None, user=False, spoken=None):
         """Run an instant command as a task of its own (src/freefall/instant.py)."""
         self.mode = mode or self.mode
         t = self.tasks.add(text, activate=True)
@@ -825,7 +838,7 @@ class Session:
             self.user_tasks.add(t.id)
         if self.telemetry:
             self.telemetry.event("task_start", task_id=t.id, mode=self.mode, instant=intent.kind)
-        self.begin_run(t, instant=True)
+        self.begin_run(t, instant=True, spoken=spoken)
         self.stopped.discard(t.id)
         self.current = t.id
         self.job = asyncio.create_task(self.run_instant(t, intent, decider))
@@ -949,7 +962,9 @@ class Session:
         ax = self.ax_query if "ax.query" in self.capabilities else None
         decider = get_decider(cfg.decider, cfg)
         elements = self.elements if self.target_app and not self.local else None
-        resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements)
+        resolver = Resolver(
+            ax, grounder, self.ring.newest, chooser=decider, elements=elements, usage=self.current_usage
+        )
         agent = LiveAgent(self, backend, resolver, decider)
         try:
             await agent.start()
@@ -1172,6 +1187,7 @@ class Session:
                     answers = await get_decider(self.cfg.decider, self.cfg).decide(
                         [Question(**q) for q in args["questions"]],
                         images=self.ring.latest(),
+                        usage=self.current_usage(),
                     )
                 finally:
                     if thinking and self.status == "Thinking":

@@ -158,6 +158,7 @@ class SafetyGate:
         # The client's OS (session.create); None: the brain's own OS.
         self.platform = resolve_platform(platform)
         self.decider = decider
+        self.usage = None  # the task's UsageSink: risk checks are decider calls of that task
         self.fallback = LocalDecider()
         self.threshold = threshold
         self.timeout_s = timeout_s
@@ -216,7 +217,7 @@ class SafetyGate:
         if self.decider is not None:
             try:
                 answers = await asyncio.wait_for(
-                    self.decider.decide([question], text=text, images=images), timeout=self.timeout_s
+                    self.decider.decide([question], text=text, images=images, usage=self.usage), timeout=self.timeout_s
                 )
                 backend = getattr(self.decider, "name", "decider")
             except Exception as exc:

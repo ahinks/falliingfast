@@ -38,7 +38,7 @@ class ReportingFake(FakeProvider):
 async def session(monkeypatch, provider=None):
     if provider is not None:
         monkeypatch.setattr("freefall.server.session.get_provider", lambda *a, **k: provider)
-    hub = Hub(Config(provider="fake:usage", decider="fake", stt="fake:search"))
+    hub = Hub(Config(provider="fake:usage", decider="local", stt="fake:search"))
     with socket_dir() as tmp:
         async with ws_connection(hub.websocket, tmp + "/ws") as ws:
             await send(ws, "session.create", mode="dry-run", modes=["dry-run"], drive_consent=True)
@@ -50,15 +50,20 @@ async def session(monkeypatch, provider=None):
             yield ws
 
 
-async def finished(ws):
-    """The task's `done` update; client acknowledgements are sent as asked."""
+async def finished(ws, not_task=None):
+    """The task's `done` update (of a task other than `not_task`); client
+    acknowledgements are sent as asked."""
     async with asyncio.timeout(5):
         while True:
             event = json.loads(await ws.recv())
             if event["type"] == "computer.commands":
                 results = [dict(cmd_id=c["cmd_id"], at=1, ok=True) for c in event["data"]["cmds"]]
                 await send(ws, "computer.command.results", results=results)
-            if event["type"] == "task.updated" and event["data"]["state"] in ("done", "stopped"):
+            if (
+                event["type"] == "task.updated"
+                and event["data"]["state"] in ("done", "stopped")
+                and event["data"]["task_id"] != not_task
+            ):
                 return event["data"]
 
 
@@ -70,7 +75,8 @@ def test_instant_task_reports_instant_and_no_tokens(monkeypatch):
 
     usage = asyncio.run(run())["usage"]
     assert usage["instant"] is True and usage["model_calls"] == 0
-    assert usage["scope"] == ["planner"] and "partial" not in usage
+    assert usage["scope"] == [] and "partial" not in usage  # nothing ran: no kind listed
+    assert usage["modality"] == "text" and "by_kind" not in usage
     assert isinstance(usage["elapsed_ms"], int) and usage["elapsed_ms"] >= 0
     assert not {"input_tokens", "output_tokens", "cost_usd", "pointer"} & usage.keys()
 
@@ -209,3 +215,174 @@ def test_pointer_calls_add_pointer_to_scope_and_mark_missing_tokens_partial():
     assert wire["scope"] == ["planner", "pointer"]
     assert wire["model_calls"] == 2 and wire["input_tokens"] == 17 and wire["output_tokens"] == 5
     assert wire["partial"] is True
+
+
+# ---------------------------------------------------------------- every model call, by kind
+
+from types import SimpleNamespace  # noqa: E402
+
+import httpx  # noqa: E402
+
+from freefall.commands import parse_line  # noqa: E402
+from freefall.decide.base import step_done  # noqa: E402
+from freefall.decide.fake import FakeDecider  # noqa: E402
+from freefall.decide.openai_decisions import OpenAIDecisions  # noqa: E402
+from freefall.decide.structured import StructuredDecider  # noqa: E402
+from freefall.providers import _http  # noqa: E402
+from freefall.safety.gate import SafetyGate  # noqa: E402
+from freefall.usage import UsageSink  # noqa: E402
+
+from test_brain import make as make_brain  # noqa: E402
+
+
+class AnswerProvider(FakeProvider):
+    """A model that answers one predicate question and reports its tokens."""
+
+    def __init__(self, **reported):
+        super().__init__("decide", script='{"answers":[{"name":"step_done","type":"predicate","probability":0.9}]}')
+        self.reported = reported
+
+    async def stream(self, messages, **kwargs):
+        async for chunk in super().stream(messages, **kwargs):
+            yield chunk
+        for key, value in self.reported.items():
+            setattr(self.timing, key, value)
+
+
+def test_decider_calls_are_counted_with_their_kind(monkeypatch):
+    sink = UsageSink()
+    asyncio.run(StructuredDecider(AnswerProvider(input_tokens=40, output_tokens=6)).decide([step_done()], usage=sink))
+    assert sink.by_kind["decider"].calls == 1
+    assert (sink.by_kind["decider"].input_tokens, sink.by_kind["decider"].output_tokens) == (40, 6)
+
+    # The Decisions API: tokens only when the response says them.
+    def reply(usage):
+        body = {"answers": [{"name": "step_done", "type": "predicate", "probability": 0.9}]}
+        return httpx.Response(200, json=dict(body, usage=usage) if usage else body)
+
+    for usage, expect in (({"input_tokens": 30, "output_tokens": 2}, 30), (None, None)):
+        http = httpx.AsyncClient(transport=httpx.MockTransport(lambda r, u=usage: reply(u)))
+        monkeypatch.setattr(_http, "client", lambda base_url="", http=http: http)
+        monkeypatch.setattr("freefall.decide.openai_decisions.client", lambda base_url="", http=http: http)
+        sink = UsageSink()
+        asyncio.run(OpenAIDecisions(api_key="k").decide([step_done()], usage=sink))
+        assert sink.by_kind["decider"].calls == 1 and sink.by_kind["decider"].input_tokens == expect
+        assert sink.wire(1, False)["scope"] == ["decider"]
+        assert ("partial" in sink.wire(1, False)) == (expect is None)
+
+    # The brain's own decider questions count into the task's sink.
+    decider = FakeDecider({"step_done": 0.9})
+    brain, *_ = make_brain('done "ok"\n', decider)
+    asyncio.run(brain._decide([step_done()], text="x"))
+    assert brain.usage.by_kind["decider"].calls == 1
+
+
+def test_safety_gate_checks_count_as_decider():
+    brain, _, _, decider = make_brain('click 10 10\ndone "ok"\n', FakeDecider({"risk": 0}))
+    asyncio.run(brain.run("test"))
+    risk_calls = [c for c in decider.calls if c["questions"] == ["risk"]]
+    assert risk_calls and brain.gate.usage is brain.usage
+    assert brain.usage.by_kind["decider"].calls == len(decider.calls)
+    gate = SafetyGate(FakeDecider({"risk": 0}))
+    gate.usage = sink = UsageSink()
+    asyncio.run(gate.check(parse_line("click 10 10")))
+    assert sink.by_kind["decider"].calls == 1
+
+
+def test_grounder_calls_are_counted():
+    from freefall.live.resolve import ProviderGrounder, Resolver
+    from freefall.types import Frame
+
+    class Stub(AnswerProvider):
+        coordinate_space = "pixels"
+
+        async def stream(self, msgs, images=None, max_tokens=0):
+            self.timing = SimpleNamespace(input_tokens=500, output_tokens=8, cost_usd=0.001)
+            yield "click 5 5"
+
+    g = ProviderGrounder.__new__(ProviderGrounder)
+    g.provider, g.calls, g.input_tokens, g.output_tokens, g.name = Stub(), 0, 0, 0, "stub"
+    sink = UsageSink()
+    frame = Frame(b"\xff\xd8jpeg", 100, 100, 0.0)
+    assert asyncio.run(g.locate("OK", frame, usage=sink)) == (5, 5)
+    k = sink.by_kind["grounder"]
+    assert (k.calls, k.input_tokens, k.output_tokens, k.cost_usd) == (1, 500, 8, 0.001)
+
+    # The Resolver counts into whichever task is running; with none, nowhere.
+    chooser = FakeDecider({"target": "none of these"})
+    for current in (sink, None):
+        resolver = Resolver(None, g, lambda: frame, chooser=chooser, usage=lambda c=current: c)
+        asyncio.run(resolver.find("OK", wait_s=0))
+    assert sink.by_kind["grounder"].calls == 2
+
+
+def test_speech_to_text_is_counted_in_audio_seconds():
+    from freefall.audio.stt import FakeSTT, OpenAITranscription
+
+    sink = UsageSink()
+    pcm = b"\x01\x00" * 24000  # 1 s at 24 kHz
+    asyncio.run(FakeSTT("open the mail app").transcribe(pcm, 24000, usage=sink))
+    k = sink.by_kind["stt"]
+    assert (k.calls, k.audio_s, k.input_tokens, k.cost_usd) == (1, 1.0, None, None)
+    assert "partial" not in sink.wire(1, False)  # seconds are the measure; no tokens expected
+
+    # A provider that reports tokens: they are added, and the seconds stay.
+    http = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda r: httpx.Response(200, json={"text": "hi", "usage": {"input_tokens": 12, "output_tokens": 3}})
+        )
+    )
+    old = _http.client
+    try:
+        import freefall.audio.stt as stt_mod
+
+        stt_mod.client = lambda base_url="": http
+        asyncio.run(OpenAITranscription("whisper-1", "k", "http://x").transcribe(pcm, 24000, usage=sink))
+    finally:
+        stt_mod.client = old
+    k = sink.by_kind["stt"]
+    assert (k.calls, k.audio_s, k.input_tokens, k.output_tokens) == (2, 2.0, 12, 3)
+    assert sink.wire(1, False)["by_kind"]["stt"]["audio_s"] == 2.0
+
+
+def test_voice_request_is_marked_voice(monkeypatch):
+    import array
+    import math
+
+    from freefall.server.session import HEADER
+
+    pcm = array.array("h", (int(8000 * math.sin(2 * math.pi * 220 * i / 24000)) for i in range(24000))).tobytes()
+
+    async def run():
+        async with session(monkeypatch) as ws:
+            await ws.send(HEADER.pack(2, 0.1, 1) + pcm)
+            await send(ws, "input.audio.end")
+            voice = await finished(ws)
+            await send(ws, "input.text.append", text="scroll up")
+            typed = await finished(ws, not_task=voice["task_id"])
+            return voice, typed
+
+    voice, typed = asyncio.run(run())
+    assert voice["usage"]["modality"] == "voice"
+    assert voice["usage"]["by_kind"]["stt"] == {"calls": 1, "audio_s": pytest.approx(1.0)}
+    assert "stt" in voice["usage"]["scope"]
+    assert typed["usage"]["modality"] == "text" and "stt" not in typed["usage"]["scope"]
+
+
+def test_by_kind_sums_to_the_totals():
+    u = UsageSink()
+    u.add_call(SimpleNamespace(input_tokens=100, output_tokens=10, cost_usd=0.002))
+    u.record("decider", input_tokens=20, output_tokens=2)
+    u.record("grounder", input_tokens=7, output_tokens=1, cost_usd=0.001)
+    u.record("stt", audio_s=1.5)
+    u.record("live", input_tokens=5, output_tokens=5)
+    wire = u.wire(10, False)
+    by = wire["by_kind"]
+    assert wire["scope"] == ["planner", "decider", "grounder", "stt", "live"] == list(by)
+    assert wire["model_calls"] == sum(k["calls"] for k in by.values()) == 5
+    for field in ("input_tokens", "output_tokens"):
+        assert wire[field] == sum(k.get(field, 0) for k in by.values())
+    assert wire["cost_usd"] == pytest.approx(sum(k.get("cost_usd", 0) for k in by.values()))
+    assert "partial" not in wire
+    u.record("decider")  # a call that reported nothing: totals are a lower bound
+    assert u.wire(10, False)["partial"] is True

@@ -104,7 +104,7 @@ class StructuredDecider:
         self.provider = provider
         self.name = f"structured:{provider.name}"
 
-    async def decide(self, questions: list[Question], *, text="", images=(), state=None):
+    async def decide(self, questions: list[Question], *, text="", images=(), state=None, usage=None):
         if not questions:
             return []
         validate(questions)
@@ -124,10 +124,16 @@ class StructuredDecider:
             ],
         }
         messages = [Message("system", _PROMPT), Message("user", json.dumps(payload))]
-        chunks = [
-            chunk
-            async for chunk in self.provider.stream(messages, images=images, max_tokens=max(800, 128 * len(questions)))
-        ]
+        try:
+            chunks = [
+                chunk
+                async for chunk in self.provider.stream(
+                    messages, images=images, max_tokens=max(800, 128 * len(questions))
+                )
+            ]
+        finally:
+            if usage is not None:  # counted even when the stream failed or was cancelled
+                usage.record_timing("decider", getattr(self.provider, "timing", None))
         raw = "".join(chunks).strip()
         if raw.startswith("```") and raw.endswith("```"):
             raw = raw[3:-3].removeprefix("json").strip()

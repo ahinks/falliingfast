@@ -432,11 +432,11 @@
       },
       "examples": [
         {"task_id": 1, "state": "active", "title": "show me a dry run", "notes": [], "origin": "user"},
-        {"task_id": 2, "state": "done", "title": "find the invoice", "notes": [], "origin": "user", "usage": {"model_calls": 3, "input_tokens": 5200, "output_tokens": 310, "cost_usd": 0.0042, "elapsed_ms": 8200, "instant": false, "scope": ["planner"]}}
+        {"task_id": 2, "state": "done", "title": "find the invoice", "notes": [], "origin": "user", "usage": {"model_calls": 3, "input_tokens": 5200, "output_tokens": 310, "cost_usd": 0.0042, "elapsed_ms": 8200, "instant": false, "scope": ["planner"], "by_kind": {"planner": {"calls": 3, "input_tokens": 5200, "output_tokens": 310, "cost_usd": 0.0042}}}}
       ]
     },
     "TaskUsage": {
-      "description": "What one task has used so far, cumulative. Model use for this task from the kinds listed in scope; calls of other kinds are not included. Only numbers the provider reported are present: tokens and cost_usd are omitted when unknown (never estimated, no price tables). partial: true when a counted call did not report its tokens, so the token sums are a lower bound. cost_usd sums only the calls that reported a cost (a local model reports none). instant: the task ran without a model. pointer: the pointer lane that ran, when one did.",
+      "description": "What one task has used so far, cumulative. Model use for this task from the kinds listed in scope (the kinds that actually ran: planner, decider, grounder, pointer, stt, live); calls made outside any task are not attributed to one. by_kind splits the same numbers by kind and sums to the totals. stt is measured in audio_s; its tokens and cost are present only when the provider reports them. modality: voice when the request came from speech, else text. Only numbers the provider reported are present: tokens and cost_usd are omitted when unknown (never estimated, no price tables). partial: true when a counted call did not report its tokens, so the token sums are a lower bound. cost_usd sums only the calls that reported a cost (a local model reports none). instant: the task ran without a model. pointer: the pointer lane that ran, when one did.",
       "type": "object", "required": ["model_calls", "elapsed_ms", "instant", "scope"], "additionalProperties": false,
       "properties": {
         "model_calls": {"type": "integer", "minimum": 0},
@@ -446,10 +446,27 @@
         "elapsed_ms": {"type": "integer", "minimum": 0},
         "instant": {"type": "boolean"},
         "pointer": {"enum": ["dexter", "vlm"]},
-        "scope": {"type": "array", "items": {"enum": ["planner", "decider", "grounder", "live", "pointer"]}, "uniqueItems": true, "description": "Which kinds of model call the numbers include."},
+        "scope": {"type": "array", "items": {"enum": ["planner", "decider", "grounder", "live", "pointer", "stt"]}, "uniqueItems": true, "description": "The kinds of model call that ran for this task."},
+        "by_kind": {"type": "object", "propertyNames": {"enum": ["planner", "decider", "grounder", "live", "pointer", "stt"]}, "additionalProperties": {"$ref": "#/$defs/KindUsage"}},
+        "modality": {"enum": ["text", "voice"]},
         "partial": {"const": true}
       },
-      "examples": [{"model_calls": 0, "elapsed_ms": 12, "instant": true, "scope": ["planner"]}]
+      "examples": [
+        {"model_calls": 0, "elapsed_ms": 12, "instant": true, "scope": [], "modality": "text"},
+        {"model_calls": 4, "input_tokens": 5200, "output_tokens": 310, "elapsed_ms": 8200, "instant": false, "scope": ["planner", "decider", "stt"], "modality": "voice", "by_kind": {"planner": {"calls": 2, "input_tokens": 5000, "output_tokens": 300}, "decider": {"calls": 1, "input_tokens": 200, "output_tokens": 10}, "stt": {"calls": 1, "audio_s": 2.4}}}
+      ]
+    },
+    "KindUsage": {
+      "description": "One kind of model call within a task's usage. Only numbers the provider reported are present; audio_s is the audio sent to speech to text.",
+      "type": "object", "required": ["calls"], "additionalProperties": false,
+      "properties": {
+        "calls": {"type": "integer", "minimum": 0},
+        "input_tokens": {"type": "integer", "minimum": 0},
+        "output_tokens": {"type": "integer", "minimum": 0},
+        "cost_usd": {"type": "number", "minimum": 0},
+        "audio_s": {"type": "number", "minimum": 0}
+      },
+      "examples": [{"calls": 1, "audio_s": 2.4}]
     },
     "ClockReport": {
       "x-events": ["clock.report"], "x-direction": "brain-to-client", "x-swift": "ClockReport",

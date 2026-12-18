@@ -439,3 +439,17 @@ def test_swift_codable_fields_agree_with_the_spec():
         if schema["x-direction"] == C2B:
             always = {f for f, (_, opt) in fields.items() if not opt}
             assert required <= always, f"{swift_name} may omit required {sorted(required - always)}"
+
+
+def test_usage_by_kind_is_optional_and_checked():
+    base = {"model_calls": 1, "elapsed_ms": 5, "instant": False, "scope": ["planner"]}
+
+    def update(**extra):
+        return envelope("task.updated", {"task_id": 1, "state": "done", "title": "t", "usage": dict(base, **extra)})
+
+    assert not errors(update())  # an older brain sends neither field
+    ok = {"planner": {"calls": 1, "input_tokens": 9}, "stt": {"calls": 1, "audio_s": 2.4}}
+    assert not errors(update(by_kind=ok, modality="voice", scope=["planner", "stt"]))
+    assert errors(update(by_kind={"telepathy": {"calls": 1}}))  # not a kind of model call
+    assert errors(update(by_kind={"stt": {"audio_s": 2.4}}))  # calls is required
+    assert errors(update(modality="telepathy"))

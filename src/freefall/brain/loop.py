@@ -43,7 +43,7 @@ from ..safety.killswitch import KillSwitch
 from ..tasks import TaskStore
 from ..telemetry import Telemetry
 from ..types import Frame
-from ..usage import TaskUsage
+from ..usage import UsageSink
 from ..platforms import resolve_platform
 from .prompt import build_context, system_prompt
 
@@ -241,7 +241,7 @@ class Brain:
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
         self._turn_mutated = False
         self.last_point = None  # PointResult of the last `point` line
-        self.usage = TaskUsage()  # model calls, tokens and cost so far (the session may share one across runs)
+        self.usage = UsageSink()  # every model call of this task, by kind (the session may share one across runs)
         self._inspected = False  # guide: this turn asked to inspect, so another turn follows
         self._showed = False  # guide: this turn had a line that was not refused
         self._refused_turn = False  # background: a global shortcut was refused, skip the rest of the turn
@@ -286,12 +286,24 @@ class Brain:
             return None
         return Mapping.for_frame(frame).to_shot(gx, gy)
 
+    @property
+    def usage(self) -> UsageSink:
+        return self._usage
+
+    @usage.setter
+    def usage(self, sink: UsageSink) -> None:
+        # The safety gate's risk checks are decider calls of the same task.
+        self._usage = sink
+        self.gate.usage = sink
+
     async def _decide(self, questions, *, text: str, images=()) -> list | None:
         if self.decider is None:
             return None
         t0 = time.perf_counter()
         try:
-            answers = await asyncio.wait_for(self.decider.decide(questions, text=text, images=list(images)), 8.0)
+            answers = await asyncio.wait_for(
+                self.decider.decide(questions, text=text, images=list(images), usage=self.usage), 8.0
+            )
         except Exception as exc:
             self.print(f"decide {','.join(q.name for q in questions)} failed: {type(exc).__name__}: {str(exc)[:120]}")
             self._log("decision_error", questions=[q.name for q in questions], error=str(exc)[:300])

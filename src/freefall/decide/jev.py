@@ -25,7 +25,7 @@ class JevDecider:
         self.openrouter = openrouter
         self.name = f"openrouter:{model}" if openrouter else f"typesafe:{model}"
 
-    async def decide(self, questions, *, text="", images=(), state=None):
+    async def decide(self, questions, *, text="", images=(), state=None, usage=None):
         if not questions:
             return []
         validate(questions)
@@ -65,19 +65,25 @@ class JevDecider:
             }
             evidence["frames"] = list(assets)
             body["assets"] = assets
-        async with httpx.AsyncClient(timeout=30) as client:
-            response = await client.post(
-                f"{self.base_url}/{path}",
-                json=body,
-                headers={"Authorization": f"Bearer {key}"},
-            )
-            response.raise_for_status()
-            rows = []
-            for name, row in response.json()["answers"].items():
-                if row["type"] == "noul":
-                    row = {"type": "predicate", "probability": row["noul"]}
-                rows.append(dict(row, name=name))
-            return answers(questions, rows, self.name, start)
+        reply = None
+        try:
+            async with httpx.AsyncClient(timeout=30) as client:
+                response = await client.post(
+                    f"{self.base_url}/{path}",
+                    json=body,
+                    headers={"Authorization": f"Bearer {key}"},
+                )
+                response.raise_for_status()
+                reply = response.json()
+                rows = []
+                for name, row in reply["answers"].items():
+                    if row["type"] == "noul":
+                        row = {"type": "predicate", "probability": row["noul"]}
+                    rows.append(dict(row, name=name))
+                return answers(questions, rows, self.name, start)
+        finally:
+            if usage is not None:  # the request was sent: counted even when it failed
+                usage.record_reported("decider", reply.get("usage") if isinstance(reply, dict) else None)
 
 
 def create(model, config):

@@ -26,7 +26,7 @@ class OpenAIDecisions:
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
 
-    async def decide(self, questions, *, text="", images=(), state=None):
+    async def decide(self, questions, *, text="", images=(), state=None, usage=None):
         if not questions:
             return []
         validate(questions)
@@ -43,14 +43,20 @@ class OpenAIDecisions:
         key = self.api_key or os.environ["OPENAI_API_KEY"]
         # Pooled per base URL: risk, step_done and replan questions reuse one
         # warm TLS connection instead of a fresh handshake per call.
-        response = await client(self.base_url).post(
-            f"{self.base_url}/decisions",
-            json=body,
-            headers={"Authorization": f"Bearer {key}"},
-            timeout=httpx.Timeout(30.0, connect=10.0),
-        )
-        response.raise_for_status()
-        return answers(questions, response.json()["answers"], self.name, start)
+        reply = None
+        try:
+            response = await client(self.base_url).post(
+                f"{self.base_url}/decisions",
+                json=body,
+                headers={"Authorization": f"Bearer {key}"},
+                timeout=httpx.Timeout(30.0, connect=10.0),
+            )
+            response.raise_for_status()
+            reply = response.json()
+            return answers(questions, reply["answers"], self.name, start)
+        finally:
+            if usage is not None:  # the request was sent: counted even when it failed
+                usage.record_reported("decider", reply.get("usage") if isinstance(reply, dict) else None)
 
 
 def create(model, config):

@@ -89,7 +89,13 @@ class LocalDecider:
     name = "local"
 
     async def decide(
-        self, questions: list[Question], *, text: str = "", images: Sequence[Frame] = (), state: dict | None = None
+        self,
+        questions: list[Question],
+        *,
+        text: str = "",
+        images: Sequence[Frame] = (),
+        state: dict | None = None,
+        usage=None,  # keyword rules, no model: nothing to count
     ) -> list[Answer]:
         start = time.perf_counter()
         out = []

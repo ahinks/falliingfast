@@ -19,6 +19,7 @@ from typing import AsyncIterator, Awaitable, Callable
 from ..decide import base as dq
 from ..decide.base import Decider
 from .stt import STT
+from ..usage import UsageSink
 from .utterance import clean_transcript
 from .vad import EnergyVAD
 
@@ -79,6 +80,11 @@ class VoicePipeline:
     stt_failures: list[str] = field(default_factory=list)
     on_intent: Callable[[str], Awaitable[None] | None] | None = None
     on_final: Callable[[str], Awaitable[None] | None] | None = None
+    # Counts the pipeline's speech-to-text and decider calls (kinds stt, decider).
+    usage: UsageSink | None = None
+
+    def _transcribe(self, pcm: bytes, rate: int):
+        return self.stt.transcribe(pcm, rate, **({"usage": self.usage} if self.usage is not None else {}))
 
     async def _addressed(self, text: str, partial: bool = False) -> tuple[float | None, float]:
         """P(addressed to agent). For partials, batch `intent_complete` in the
@@ -91,7 +97,10 @@ class VoicePipeline:
             questions.append(INTENT_COMPLETE)
         t0 = time.perf_counter()
         try:
-            answers = await asyncio.wait_for(self.decider.decide(questions, text=text), 5.0)
+            answers = await asyncio.wait_for(
+                self.decider.decide(questions, text=text, **({"usage": self.usage} if self.usage is not None else {})),
+                5.0,
+            )
             probs = [a.probability for a in answers if a.probability is not None]
             return (min(probs) if probs else None), (time.perf_counter() - t0) * 1000
         except Exception:
@@ -116,7 +125,7 @@ class VoicePipeline:
             nonlocal pending_fired
             t0 = time.perf_counter()
             try:
-                text = clean_transcript(await self.stt.transcribe(pcm, rate))
+                text = clean_transcript(await self._transcribe(pcm, rate))
             except Exception:
                 return
             stt_ms = (time.perf_counter() - t0) * 1000
@@ -176,7 +185,7 @@ class VoicePipeline:
     async def _final(self, pcm: bytes, rate: int, start: float) -> None:
         t0 = time.perf_counter()
         try:
-            text = clean_transcript(await self.stt.transcribe(pcm, rate))
+            text = clean_transcript(await self._transcribe(pcm, rate))
         except Exception as exc:
             reason = stt_failure_reason(exc)
             self.stt_failures.append(reason)

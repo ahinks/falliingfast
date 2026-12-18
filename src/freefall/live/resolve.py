@@ -22,6 +22,7 @@ from ..commands import POINTER, Command, parse_line
 from ..elements import ElementStore, ElementTable
 from ..providers.base import Message
 from ..types import Frame
+from ..usage import UsageSink
 
 TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"}
 BUTTON_ROLES = {
@@ -209,7 +210,7 @@ class ProviderGrounder:
         self.input_tokens = 0
         self.output_tokens = 0
 
-    async def locate(self, target: str, frame: Frame) -> tuple[int, int] | None:
+    async def locate(self, target: str, frame: Frame, usage=None) -> tuple[int, int] | None:
         from ..commands import GRID, NORM1000, coordinate_space, grid_to_frame
 
         grid = coordinate_space(self.provider) == NORM1000  # e.g. Gemini models point on a 0-1000 grid
@@ -228,8 +229,12 @@ class ProviderGrounder:
         ]
         text = ""
         self.calls += 1
-        async for chunk in self.provider.stream(msgs, images=[frame], max_tokens=200):
-            text += chunk
+        try:
+            async for chunk in self.provider.stream(msgs, images=[frame], max_tokens=200):
+                text += chunk
+        finally:
+            if usage is not None:  # counted even when the stream failed or was cancelled
+                usage.record_timing("grounder", getattr(self.provider, "timing", None))
         t = getattr(self.provider, "timing", None)
         self.input_tokens += getattr(t, "input_tokens", 0) or 0
         self.output_tokens += getattr(t, "output_tokens", 0) or 0
@@ -261,7 +266,11 @@ class Resolver:
         max_choices: int = 40,
         *,
         elements: ElementStore | None = None,
+        usage: Callable[[], UsageSink | None] | None = None,
     ):
+        # `usage` answers with the sink of the task running now, or None: calls
+        # made while no task runs (an idle Live session) are counted nowhere.
+        self.usage = usage or (lambda: None)
         self.ax_query = ax_query
         self.elements = elements
         self.grounder = grounder
@@ -301,7 +310,7 @@ class Resolver:
             options=options,
         )
         try:
-            answers = await asyncio.wait_for(self.chooser.decide([q]), 6)
+            answers = await asyncio.wait_for(self.chooser.decide([q], usage=self.usage()), 6)
         except Exception:
             return None
         a = answers[0] if answers else None
@@ -355,7 +364,7 @@ class Resolver:
         frame = self.frame()
         if self.grounder is not None and frame is not None:
             try:
-                pt = await asyncio.wait_for(self.grounder.locate(target, frame), 15)
+                pt = await asyncio.wait_for(self.grounder.locate(target, frame, usage=self.usage()), 15)
             except Exception:
                 pt = None
             if pt:

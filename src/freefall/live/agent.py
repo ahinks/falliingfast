@@ -416,6 +416,13 @@ class LiveAgent:
             self.agent_text = ""
         elif ev.kind == "usage" and ev.usage:
             self.metrics.usage.add(ev.usage)
+            if sink := self._task_usage():  # Live's own model, while a task it started or joined runs
+                u = ev.usage
+                sink.record(
+                    "live",
+                    input_tokens=u.in_text + u.in_audio + u.in_image,
+                    output_tokens=u.out_text + u.out_audio,
+                )
         elif ev.kind == "error":
             self.metrics.errors.append(ev.text[:200])
 
@@ -555,6 +562,10 @@ class LiveAgent:
             out = await self.s.live_act(ready)
         return {"ok": not any("denied" in o or "error" in o or "not drawn" in o for o in out), "done": out}
 
+    def _task_usage(self):
+        """The running task's UsageSink, or None (nothing runs: not counted)."""
+        return self.s.current_usage()
+
     async def tool_check(self, question: str = "") -> dict:
         if self.last_act_t is not None:
             # look at a frame taken after the last action
@@ -563,7 +574,7 @@ class LiveAgent:
         if frame is None:
             return {"ok": False, "error": "no screen frame"}
         q = Question(name="check", kind="predicate", instructions=question or "Is the task done?")
-        answers = await asyncio.wait_for(self.decider.decide([q], images=[frame]), 8)
+        answers = await asyncio.wait_for(self.decider.decide([q], images=[frame], usage=self._task_usage()), 8)
         self.metrics.decisions += 1
         p = answers[0].probability if answers else None
         if p is None:

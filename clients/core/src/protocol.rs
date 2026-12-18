@@ -416,14 +416,37 @@ pub struct TaskUsage {
     /// "dexter" or "vlm": the pointer lane that ran, if one did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pointer: Option<String>,
-    /// Which kinds of model call the numbers include ("planner", ...).
-    /// Defaults to empty when an older brain leaves it out, so an update
-    /// still parses (an empty scope means: unknown, show no totals).
+    /// The kinds of model call that ran for this task ("planner", "decider",
+    /// "grounder", "pointer", "stt", "live"). Empty for an instant task (no
+    /// model ran) and when an older brain leaves it out; either way there
+    /// are no totals to show beyond `instant`.
     #[serde(default)]
     pub scope: Vec<String>,
+    /// The same numbers split by kind; they sum to the totals above.
+    /// Absent from older brains.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub by_kind: std::collections::BTreeMap<String, KindUsage>,
+    /// "text", or "voice" when the request came from speech. Absent from older brains.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modality: Option<String>,
     /// True when a counted call did not report its tokens (sums are a lower bound).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub partial: bool,
+}
+
+/// One kind of model call within a task's usage. Only reported numbers are
+/// present; `audio_s` is the audio sent to speech to text.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct KindUsage {
+    pub calls: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_s: Option<f64>,
 }
 
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.

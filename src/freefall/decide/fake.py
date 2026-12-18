@@ -17,10 +17,19 @@ class FakeDecider:
         self.answers = answers or {}
         self.delay_s = delay_s
         self.calls: list[dict[str, Any]] = []
+        self.reported: dict[str, Any] = {}  # numbers each call reports to the usage sink (a stand-in model)
 
     async def decide(
-        self, questions: list[Question], *, text: str = "", images: Sequence[Frame] = (), state: dict | None = None
+        self,
+        questions: list[Question],
+        *,
+        text: str = "",
+        images: Sequence[Frame] = (),
+        state: dict | None = None,
+        usage=None,
     ) -> list[Answer]:
+        if usage is not None:
+            usage.record("decider", **self.reported)
         self.calls.append({"questions": [q.name for q in questions], "text": text, "images": len(images)})
         if self.delay_s:
             await asyncio.sleep(self.delay_s)

@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Literal, Protocol, Sequence, runtime_checkable
 
 from ..types import Frame
+from ..usage import UsageSink
 
 __all__ = [
     "Question",
@@ -54,6 +55,9 @@ class Answer:
 
 @runtime_checkable
 class Decider(Protocol):
+    """`usage`: the task's UsageSink. A backend that calls a model reports the
+    call as kind "decider" (also when it fails); the offline heuristic calls none."""
+
     name: str
 
     async def decide(
@@ -63,6 +67,7 @@ class Decider(Protocol):
         text: str = "",
         images: Sequence[Frame] = (),
         state: dict | None = None,
+        usage: UsageSink | None = None,
     ) -> list[Answer]: ...
 
 

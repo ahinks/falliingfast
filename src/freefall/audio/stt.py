@@ -30,6 +30,7 @@ import httpx
 
 from ..config import Config, split_spec
 from ..providers._http import _safe_error_text, client
+from ..usage import UsageSink, reported_tokens
 
 LOCAL_VENDOR = "whisper-local"
 LOCAL_RATE = 16000  # what Whisper models take; resampling here keeps the server simple
@@ -91,7 +92,11 @@ class MissingSTTKey(RuntimeError):
 class STT(Protocol):
     name: str
 
-    async def transcribe(self, pcm: bytes, rate: int) -> str: ...
+    async def transcribe(self, pcm: bytes, rate: int, usage: UsageSink | None = None) -> str:
+        """`usage`: the task's UsageSink. A call that got an answer is reported as
+        kind "stt": audio seconds always, tokens and cost only when the provider
+        says them."""
+        ...
 
 
 def pcm_to_wav(pcm: bytes, rate: int) -> bytes:
@@ -126,7 +131,7 @@ class OpenAITranscription:
             data["language"] = self.language
         return data
 
-    async def transcribe(self, pcm: bytes, rate: int) -> str:
+    async def transcribe(self, pcm: bytes, rate: int, usage: UsageSink | None = None) -> str:
         if not self._key and self.vendor not in KEYLESS_VENDORS:
             raise MissingSTTKey(self.name)
         t0 = time.perf_counter()
@@ -142,7 +147,9 @@ class OpenAITranscription:
         self.last_ms = (time.perf_counter() - t0) * 1000
         if resp.status_code >= 400:
             raise RuntimeError(f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}")
-        return (resp.json().get("text") or "").strip()
+        body = resp.json()
+        _count(usage, pcm, rate, body.get("usage"))
+        return (body.get("text") or "").strip()
 
 
 class GeminiTranscription:
@@ -162,7 +169,7 @@ class GeminiTranscription:
             return self._PROMPT
         return f"The speaker uses {language_name(self.language)}. " + self._PROMPT
 
-    async def transcribe(self, pcm: bytes, rate: int) -> str:
+    async def transcribe(self, pcm: bytes, rate: int, usage: UsageSink | None = None) -> str:
         if not self._key:
             raise MissingSTTKey(self.name)
         audio_b64 = base64.b64encode(pcm_to_wav(pcm, rate)).decode("ascii")
@@ -188,9 +195,11 @@ class GeminiTranscription:
         self.last_ms = (time.perf_counter() - t0) * 1000
         if resp.status_code >= 400:
             raise RuntimeError(f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}")
+        body = resp.json()
+        _count(usage, pcm, rate, body.get("usageMetadata"))
         parts = [
             part.get("text", "")
-            for cand in resp.json().get("candidates", [])
+            for cand in body.get("candidates", [])
             for part in cand.get("content", {}).get("parts", [])
             if part.get("text") and not part.get("thought")
         ]
@@ -240,7 +249,7 @@ class LocalWhisper(OpenAITranscription):
             trust_env=False, follow_redirects=False, timeout=httpx.Timeout(self.timeout_s, connect=2.0)
         )
 
-    async def transcribe(self, pcm: bytes, rate: int) -> str:
+    async def transcribe(self, pcm: bytes, rate: int, usage: UsageSink | None = None) -> str:
         from .sources import resample
 
         t0 = time.perf_counter()
@@ -261,7 +270,9 @@ class LocalWhisper(OpenAITranscription):
             raise RuntimeError(f"local speech-to-text answered with a redirect (HTTP {resp.status_code}); refused")
         if resp.status_code >= 400:
             raise RuntimeError(f"local STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}")
-        return (resp.json().get("text") or "").strip()
+        body = resp.json()
+        _count(usage, pcm, rate, body.get("usage"))  # no cost: it runs on this machine
+        return (body.get("text") or "").strip()
 
 
 async def probe_local(base_url: str, timeout_s: float = 1.0) -> str:
@@ -303,6 +314,14 @@ def pcm_seconds(pcm: bytes, rate: int) -> float:
     return len(pcm) / (2 * rate) if rate > 0 else 0.0
 
 
+def _count(usage: UsageSink | None, pcm: bytes, rate: int, reported) -> None:
+    """One answered transcription: its audio seconds, and the tokens or cost the
+    provider reported (a duration-billed `usage` carries neither)."""
+    if usage is not None:
+        i, o, c = reported_tokens(reported)
+        usage.record("stt", input_tokens=i, output_tokens=o, cost_usd=c, audio_s=pcm_seconds(pcm, rate))
+
+
 class DeepSeekTranscription:
     """The endpoint has no model field and detects the language itself."""
 
@@ -314,7 +333,7 @@ class DeepSeekTranscription:
         self.base_url = base_url
         self.last_ms = 0.0
 
-    async def transcribe(self, pcm: bytes, rate: int) -> str:
+    async def transcribe(self, pcm: bytes, rate: int, usage: UsageSink | None = None) -> str:
         if not self._key:
             raise MissingSTTKey(self.name)
         # Checked before upload: a longer recording would only come back as an
@@ -331,7 +350,9 @@ class DeepSeekTranscription:
         self.last_ms = (time.perf_counter() - t0) * 1000
         if resp.status_code >= 400:
             raise RuntimeError(f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}")
-        return (resp.json().get("text") or "").strip()
+        body = resp.json()
+        _count(usage, pcm, rate, body.get("usage"))
+        return (body.get("text") or "").strip()
 
 
 class FakeSTT:
@@ -340,8 +361,9 @@ class FakeSTT:
         self.name = "fake"
         self.calls = 0
 
-    async def transcribe(self, pcm: bytes, rate: int) -> str:
+    async def transcribe(self, pcm: bytes, rate: int, usage: UsageSink | None = None) -> str:
         self.calls += 1
+        _count(usage, pcm, rate, None)
         # Partial transcripts grow with audio length, like a real recognizer.
         words = self.text.split()
         secs = len(pcm) / 2 / rate
