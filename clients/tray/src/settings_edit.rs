@@ -15,7 +15,7 @@ use crate::mcp_server::{self, McpClient, McpError, McpServer};
 use crate::pointer_auto::{self, Choice, Timings};
 use crate::secrets::Secrets;
 use crate::settings::{
-    self, AutoPick, CLEARTEXT_COPY, LOCAL_VENDORS, Look, PROVIDERS, PointerMode, Settings, dexter_key_account,
+    self, CLEARTEXT_COPY, LOCAL_VENDORS, Look, PROVIDERS, PointerMode, Settings, dexter_key_account,
 };
 
 /// Copy under the pointer model switch.
@@ -1002,7 +1002,9 @@ mod tests {
         assert!(with(&|s| s.model = "gpt-6-luna".into()));
         assert!(with(&|s| s.pointer = PointerMode::Off));
         assert!(with(&|s| s.local.address = "http://127.0.0.1:1234".into()));
-        assert!(with(&|s| s.auto_pointer = Some(AutoPick::Dexter(Default::default()))));
+        assert!(with(
+            &|s| s.auto_pointer = Some(settings::AutoPick::Dexter(Default::default()))
+        ));
         assert!(with(&|s| s.local_pointer = "vlm:ollama:qwen3-vl:2b-instruct".into()));
     }
 
