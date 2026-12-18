@@ -22,6 +22,14 @@ pub enum Look {
     SmokedGlass,
 }
 
+/// What Auto picked: a Dexter server (maybe the loopback one, which is in no
+/// list) or the local vision pointer (its `vlm:<vendor>:<model>` spec).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoPick {
+    Dexter(DexterServer),
+    Local(String),
+}
+
 /// Which Dexter server steers clicks. `Auto` follows `Settings::auto_pointer`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PointerMode {
@@ -67,11 +75,13 @@ pub struct Settings {
     pub local: LocalServer,
     pub pointer: PointerMode,
     pub dexter_servers: Vec<DexterServer>,
+    /// Auto's second tier: a local vision model, `vlm:<vendor>:<model>`
+    /// (Local engines sets it up); empty when there is none.
+    pub local_pointer: String,
     pub mcp_http: bool,
-    /// The server Auto picked (set by the pointer timing check, never saved).
-    /// It may be the loopback one, which is in no list.
+    /// What Auto picked (set by the pointer timing check, never saved).
     #[serde(skip)]
-    pub auto_pointer: Option<DexterServer>,
+    pub auto_pointer: Option<AutoPick>,
 }
 
 impl Default for Settings {
@@ -91,6 +101,7 @@ impl Default for Settings {
             },
             pointer: PointerMode::default(),
             dexter_servers: Vec::new(),
+            local_pointer: String::new(),
             mcp_http: false,
             auto_pointer: None,
         }
@@ -210,11 +221,44 @@ fn local_vendor(local: &LocalServer) -> &'static str {
 
 /// The Dexter server the brain gets, if any: the fixed one, or Auto's pick.
 pub fn pointer_server(s: &Settings) -> Option<&DexterServer> {
-    match s.pointer {
-        PointerMode::Off => None,
-        PointerMode::Auto => s.auto_pointer.as_ref(),
-        PointerMode::Fixed(i) => s.dexter_servers.get(i),
+    match (s.pointer, &s.auto_pointer) {
+        (PointerMode::Auto, Some(AutoPick::Dexter(server))) => Some(server),
+        (PointerMode::Fixed(i), _) => s.dexter_servers.get(i),
+        _ => None,
     }
+}
+
+/// The local vision pointer the brain gets, if Auto picked it.
+pub fn pointer_local(s: &Settings) -> Option<&str> {
+    match (s.pointer, &s.auto_pointer) {
+        (PointerMode::Auto, Some(AutoPick::Local(spec))) => Some(spec),
+        _ => None,
+    }
+}
+
+/// The vendor of a `vlm:<vendor>:<model>` spec, if it is one.
+pub fn local_pointer_vendor(spec: &str) -> Option<&str> {
+    let (vendor, model) = spec.strip_prefix("vlm:")?.split_once(':')?;
+    (!vendor.is_empty() && !model.trim().is_empty()).then_some(vendor)
+}
+
+/// The local pointer's server address for the brain: the Local server's,
+/// when it is the same kind (Ollama, LM Studio...) and set; else none, and
+/// the brain uses that kind's usual address.
+pub fn local_pointer_env(s: &Settings, spec: &str) -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    if let Some(vendor) = local_pointer_vendor(spec)
+        && vendor == local_vendor(&s.local)
+        && !s.local.address.trim().is_empty()
+        && !address_refused(&s.local.address)
+    {
+        let name = vendor.to_uppercase().replace('-', "_");
+        env.push((format!("FREEFALL_{name}_BASE_URL"), s.local.address.trim().to_owned()));
+        if s.local.allow_cleartext {
+            env.push(("FREEFALL_ALLOW_CLEARTEXT_BASE_URL".into(), "1".into()));
+        }
+    }
+    env
 }
 
 /// What the brain the app starts gets in its environment (on top of the app's
@@ -260,6 +304,14 @@ pub fn brain_env(s: &Settings, secrets: &Secrets) -> Result<Vec<(String, String)
     }
     if let Some(k) = dexter_key {
         give(&mut env, &mut names, "FREEFALL_DEXTER_KEY", k);
+    }
+    if let Some(spec) = pointer_local(s) {
+        env.push(("FREEFALL_POINTER".into(), spec.to_owned()));
+        for (name, value) in local_pointer_env(s, spec) {
+            if !env.iter().any(|(n, _)| *n == name) {
+                env.push((name, value));
+            }
+        }
     }
 
     names.sort();
@@ -902,7 +954,7 @@ mod tests {
         s.pointer = PointerMode::Auto; // Auto chose none
         assert!(none(&env_of(&s, &secrets)));
         s.pointer = PointerMode::Off;
-        s.auto_pointer = s.dexter_servers.get(1).cloned();
+        s.auto_pointer = s.dexter_servers.get(1).cloned().map(AutoPick::Dexter);
         assert!(none(&env_of(&s, &secrets)));
         s.pointer = PointerMode::Fixed(7); // not in the list
         assert!(none(&env_of(&s, &secrets)));
@@ -916,11 +968,43 @@ mod tests {
         assert_eq!(get(&env, "FREEFALL_APP_KEYS"), Some("FREEFALL_DEXTER_KEY"));
 
         s.pointer = PointerMode::Auto; // Auto chose the loopback one
-        s.auto_pointer = s.dexter_servers.first().cloned();
+        s.auto_pointer = s.dexter_servers.first().cloned().map(AutoPick::Dexter);
         let env = env_of(&s, &secrets);
         assert_eq!(get(&env, "FREEFALL_DEXTER_URL"), Some("ws://127.0.0.1:8770/ws"));
         assert_eq!(get(&env, "FREEFALL_DEXTER_ALLOW_CLEARTEXT"), None);
         assert_eq!(get(&env, "FREEFALL_DEXTER_KEY"), None);
+    }
+
+    #[test]
+    fn the_local_pointer_reaches_the_brain_only_when_auto_picked_it() {
+        let secrets = Secrets::in_memory();
+        let spec = "vlm:ollama:qwen3-vl:2b-instruct";
+        let mut s = Settings {
+            local_pointer: spec.into(),
+            ..Settings::default()
+        };
+        assert_eq!(
+            get(&env_of(&s, &secrets), "FREEFALL_POINTER"),
+            None,
+            "set up is not picked"
+        );
+        s.auto_pointer = Some(AutoPick::Local(spec.into()));
+        let env = env_of(&s, &secrets);
+        assert_eq!(get(&env, "FREEFALL_POINTER"), Some(spec));
+        assert_eq!(get(&env, "FREEFALL_OLLAMA_BASE_URL"), None, "the usual address");
+        // The Local server's address goes with it when it is the same kind.
+        s.local.address = "http://192.168.1.20:11434".into();
+        s.local.allow_cleartext = true;
+        let env = env_of(&s, &secrets);
+        assert_eq!(get(&env, "FREEFALL_OLLAMA_BASE_URL"), Some("http://192.168.1.20:11434"));
+        assert_eq!(get(&env, "FREEFALL_ALLOW_CLEARTEXT_BASE_URL"), Some("1"));
+        s.local.vendor = "lmstudio".into();
+        assert_eq!(get(&env_of(&s, &secrets), "FREEFALL_OLLAMA_BASE_URL"), None);
+        // Off means off, whatever Auto picked before.
+        s.pointer = PointerMode::Off;
+        assert_eq!(get(&env_of(&s, &secrets), "FREEFALL_POINTER"), None);
+        assert_eq!(local_pointer_vendor("vlm:ollama"), None);
+        assert_eq!(local_pointer_vendor("dexter"), None);
     }
 
     #[cfg(not(windows))]

@@ -6,9 +6,9 @@
 //! pointer-time --url URL`, run in parallel with a time limit; its key comes
 //! from the keyring into the child's environment only.
 //!
-//! Auto's tiers: a Dexter server under [`LIMIT_MS`] per step; else (Task 21)
-//! the local one-shot vision pointer under 3000 ms; else off. The second tier
-//! goes between `choose` returning [`Choice::None`] and the status line.
+//! Auto's tiers: a Dexter server under [`LIMIT_MS`] per step; else the local
+//! one-shot vision pointer (`vlm:<vendor>:<model>`, timed with
+//! `pointer-time --pointer SPEC`) under [`LOCAL_LIMIT_MS`] per click; else off.
 
 use std::io::Read;
 use std::process::{Command, Stdio};
@@ -21,6 +21,9 @@ use crate::settings::{
 
 /// The slowest step Auto accepts (where Dexter's own card says quality drops).
 pub const LIMIT_MS: f64 = 700.0;
+/// The slowest click Auto accepts from the local vision pointer (one request
+/// per click, so seconds are usable).
+pub const LOCAL_LIMIT_MS: f64 = 3000.0;
 /// How long one candidate may take, setup included.
 pub const TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -31,6 +34,11 @@ pub type Candidate = DexterServer;
 pub enum Choice {
     Server {
         candidate: Candidate,
+        ms: f64,
+    },
+    /// The local vision pointer (`spec` is `vlm:<vendor>:<model>`).
+    Local {
+        spec: String,
         ms: f64,
     },
     /// No server is fast enough; why, in plain words, for the status line.
@@ -55,8 +63,33 @@ pub fn candidates(settings: &Settings) -> Vec<Candidate> {
     list
 }
 
-/// The fastest candidate under `limit_ms`, else why none qualifies.
-pub fn choose(timings: &[(Candidate, Result<f64, String>)], limit_ms: f64) -> Choice {
+/// What one Auto run measured: every Dexter candidate, then the local
+/// pointer when one is set up and no Dexter was fast enough.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Timings {
+    pub dexter: Vec<(Candidate, Result<f64, String>)>,
+    pub local: Option<(String, Result<f64, String>)>,
+}
+
+/// The fastest Dexter candidate under `limit_ms`; else the local pointer
+/// under [`LOCAL_LIMIT_MS`]; else why neither qualifies.
+pub fn choose(t: &Timings, limit_ms: f64) -> Choice {
+    let dexter = choose_dexter(&t.dexter, limit_ms);
+    let Choice::None(why) = dexter else {
+        return dexter;
+    };
+    match &t.local {
+        None => Choice::None(why),
+        Some((spec, Ok(ms))) if *ms < LOCAL_LIMIT_MS => Choice::Local {
+            spec: spec.clone(),
+            ms: *ms,
+        },
+        Some((_, Ok(ms))) => Choice::None(format!("{why}; the local pointer took {}", duration_text(*ms))),
+        Some((_, Err(e))) => Choice::None(format!("{why}; the local pointer: {e}")),
+    }
+}
+
+fn choose_dexter(timings: &[(Candidate, Result<f64, String>)], limit_ms: f64) -> Choice {
     let best = timings
         .iter()
         .filter_map(|(c, r)| r.as_ref().ok().map(|ms| (c, *ms)))
@@ -83,19 +116,21 @@ pub fn choose(timings: &[(Candidate, Result<f64, String>)], limit_ms: f64) -> Ch
     })
 }
 
-/// The choice again after `failed` stopped working: the next candidate that
-/// is fast enough, else none.
-pub fn after_failure(timings: &[(Candidate, Result<f64, String>)], failed: &str, limit_ms: f64) -> Choice {
-    let marked: Vec<_> = timings
-        .iter()
-        .map(|(c, r)| {
-            if c.name == failed {
-                (c.clone(), Err("stopped working".to_owned()))
-            } else {
-                (c.clone(), r.clone())
-            }
-        })
-        .collect();
+/// The choice again after `failed` (a server's name or the local pointer's
+/// spec) stopped working: the next that is fast enough, else none.
+pub fn after_failure(t: &Timings, failed: &str, limit_ms: f64) -> Choice {
+    let gone = || Err("stopped working".to_owned());
+    let marked = Timings {
+        dexter: t
+            .dexter
+            .iter()
+            .map(|(c, r)| (c.clone(), if c.name == failed { gone() } else { r.clone() }))
+            .collect(),
+        local: t
+            .local
+            .clone()
+            .map(|(spec, r)| if spec == failed { (spec, gone()) } else { (spec, r) }),
+    };
     choose(&marked, limit_ms)
 }
 
@@ -104,8 +139,20 @@ pub fn after_failure(timings: &[(Candidate, Result<f64, String>)], failed: &str,
 pub fn status_line(choice: &Choice) -> String {
     match choice {
         Choice::Server { candidate, ms } => format!("Using {}, {} per step", candidate.name, duration_text(*ms)),
+        Choice::Local { spec, ms } => format!(
+            "Using the local pointer {}, {} per click",
+            local_model(spec),
+            duration_text(*ms)
+        ),
         Choice::None(why) => format!("Off: {why}. Normal clicking is used."),
     }
+}
+
+/// The model of a `vlm:<vendor>:<model>` spec ("qwen3-vl:2b-instruct").
+pub fn local_model(spec: &str) -> &str {
+    spec.strip_prefix("vlm:")
+        .and_then(|rest| rest.split_once(':'))
+        .map_or(spec, |(_, model)| model)
 }
 
 /// "180 ms", "9.8 s".
@@ -145,7 +192,6 @@ pub fn time_all(
 }
 
 fn time_one(command: &[String], secrets: &Secrets, candidate: &Candidate, timeout: Duration) -> Result<f64, String> {
-    let (program, leading) = command.split_first().ok_or("Freefall could not find its brain.")?;
     // Most PCs run no Dexter: one quick look beats starting Python to find out.
     if candidate.url == LOOPBACK_DEXTER_URL
         && std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], 8770).into(), Duration::from_millis(300)).is_err()
@@ -153,22 +199,37 @@ fn time_one(command: &[String], secrets: &Secrets, candidate: &Candidate, timeou
         return Err("nothing is running here".into());
     }
     let key = secrets.get(&dexter_key_account(&candidate.name))?;
+    let mut env = Vec::new();
+    if candidate.allow_cleartext {
+        env.push(("FREEFALL_DEXTER_ALLOW_CLEARTEXT".to_owned(), "1".to_owned()));
+    }
+    if let Some(key) = key.filter(|k| !k.is_empty()) {
+        env.push(("FREEFALL_DEXTER_KEY".to_owned(), key));
+    }
+    run_timing(command, &["--url", &candidate.url], &env, timeout)
+}
+
+/// Times one click of the local vision pointer `spec`; `env` is its server's
+/// address (`settings::local_pointer_env`). Blocks: off the GUI thread.
+pub fn time_local(command: &[String], spec: &str, env: &[(String, String)], timeout: Duration) -> Result<f64, String> {
+    run_timing(command, &["--pointer", spec], env, timeout)
+}
+
+/// `pointer-time <args>` with `env` on top of a clean environment.
+fn run_timing(command: &[String], args: &[&str], env: &[(String, String)], timeout: Duration) -> Result<f64, String> {
+    let (program, leading) = command.split_first().ok_or("Freefall could not find its brain.")?;
     let mut cmd = Command::new(program);
     // The user's shell must not steer the check.
     for name in MANAGED_ENV {
         cmd.env_remove(name);
     }
     cmd.args(leading)
-        .args(["pointer-time", "--url", &candidate.url])
+        .arg("pointer-time")
+        .args(args)
+        .envs(env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if candidate.allow_cleartext {
-        cmd.env("FREEFALL_DEXTER_ALLOW_CLEARTEXT", "1");
-    }
-    if let Some(key) = key.filter(|k| !k.is_empty()) {
-        cmd.env("FREEFALL_DEXTER_KEY", key);
-    }
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
     let mut child = cmd
@@ -231,10 +292,15 @@ mod tests {
         }
     }
 
-    fn timings(list: &[(&str, Result<f64, &str>)]) -> Vec<(Candidate, Result<f64, String>)> {
-        list.iter()
-            .map(|(n, r)| (server(n), (*r).map_err(str::to_owned)))
-            .collect()
+    /// Dexter candidates only (no local pointer set up).
+    fn timings(list: &[(&str, Result<f64, &str>)]) -> Timings {
+        Timings {
+            dexter: list
+                .iter()
+                .map(|(n, r)| (server(n), (*r).map_err(str::to_owned)))
+                .collect(),
+            local: None,
+        }
     }
 
     #[test]
@@ -279,6 +345,78 @@ mod tests {
             status_line(&silent),
             "Off: no Dexter answered (this PC: cannot reach). Normal clicking is used."
         );
+    }
+
+    const QWEN: &str = "vlm:ollama:qwen3-vl:2b-instruct";
+
+    fn tiers(dexter: &[(&str, Result<f64, &str>)], local: Option<Result<f64, &str>>) -> Timings {
+        Timings {
+            dexter: timings(dexter).dexter,
+            local: local.map(|r| (QWEN.to_owned(), r.map_err(str::to_owned))),
+        }
+    }
+
+    #[test]
+    fn auto_uses_the_local_pointer_when_dexter_is_too_slow() {
+        let t = tiers(&[("this PC", Ok(9800.0))], Some(Ok(1100.0)));
+        let choice = choose(&t, LIMIT_MS);
+        assert_eq!(
+            choice,
+            Choice::Local {
+                spec: QWEN.into(),
+                ms: 1100.0
+            }
+        );
+        assert_eq!(
+            status_line(&choice),
+            "Using the local pointer qwen3-vl:2b-instruct, 1.1 s per click"
+        );
+        // Exactly 3 s is not under it: off, and the line says why for both tiers.
+        let slow = choose(&tiers(&[("this PC", Ok(9800.0))], Some(Ok(3000.0))), LIMIT_MS);
+        assert_eq!(
+            status_line(&slow),
+            "Off: no Dexter fast enough (this PC 9.8 s); the local pointer took 3.0 s. Normal clicking is used."
+        );
+        let broken = choose(&tiers(&[], Some(Err("cannot reach ollama"))), LIMIT_MS);
+        assert_eq!(
+            status_line(&broken),
+            "Off: no Dexter server to try; the local pointer: cannot reach ollama. Normal clicking is used."
+        );
+        // The local pointer failing in use leaves it off.
+        assert!(matches!(after_failure(&t, QWEN, LIMIT_MS), Choice::None(_)));
+    }
+
+    #[test]
+    fn auto_prefers_dexter_under_700ms_over_the_local_pointer() {
+        let t = tiers(&[("this PC", Ok(9800.0)), ("home-box", Ok(650.0))], Some(Ok(400.0)));
+        let Choice::Server { candidate, ms } = choose(&t, LIMIT_MS) else {
+            panic!("Dexter first");
+        };
+        assert_eq!((candidate.name.as_str(), ms), ("home-box", 650.0));
+        // Dexter failing in use falls back to the local pointer, then off.
+        assert!(matches!(after_failure(&t, "home-box", LIMIT_MS), Choice::Local { .. }));
+    }
+
+    #[test]
+    fn the_local_pointer_is_timed_with_its_spec_and_its_server_address() {
+        let dir = std::env::temp_dir().join(format!("freefall-local-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("fake.py"),
+            r#"
+import os, sys
+spec = sys.argv[sys.argv.index("--pointer") + 1]
+ok = spec == "vlm:ollama:qwen3-vl:2b-instruct" and os.environ.get("FREEFALL_OLLAMA_BASE_URL") == "http://box:11434"
+ok = ok and "FREEFALL_POINTER" not in os.environ
+print('{"ms": 1100.0}' if ok else '{"ms": 99999}')
+"#,
+        )
+        .unwrap();
+        let command = vec!["python3".to_owned(), dir.join("fake.py").display().to_string()];
+        let env = vec![("FREEFALL_OLLAMA_BASE_URL".to_owned(), "http://box:11434".to_owned())];
+        let got = time_local(&command, QWEN, &env, Duration::from_secs(5));
+        assert_eq!(got, Ok(1100.0));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

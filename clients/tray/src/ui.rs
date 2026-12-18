@@ -34,9 +34,9 @@ use crate::mcp_server::{McpError, McpServer};
 use crate::overlay::{self, Mark, QtScreen};
 use crate::platform::{self, App};
 use crate::platform_flags;
-use crate::pointer_auto::{self, Candidate, Choice};
+use crate::pointer_auto::{self, Choice, Timings};
 use crate::secrets::Secrets;
-use crate::settings::{self, Look, PointerMode, Settings};
+use crate::settings::{self, AutoPick, Look, PointerMode, Settings};
 use crate::settings_edit::{self, RestartGate, SettingsController};
 use crate::voice::{self, Voice};
 
@@ -1971,30 +1971,35 @@ impl qobject::AssistantsModel {
         self.time_servers();
     }
 
-    /// Times every Dexter server on threads and applies Auto's pick.
+    /// Times every Dexter server on threads, then (when none is fast
+    /// enough) the local pointer, and applies Auto's pick.
     fn time_servers(mut self: Pin<&mut Self>) {
         if !self.as_mut().rust_mut().controller.timing_begin() {
             return;
         }
         self.as_mut().publish_settings();
         let candidates = pointer_auto::candidates(&self.settings);
+        let spec = self.settings.local_pointer.clone();
+        let local_env = settings::local_pointer_env(&self.settings, &spec);
         let secrets = self.controller.secrets().clone();
         let qt = self.qt_thread();
         thread::spawn(move || {
-            let timings = pointer_auto::time_all(
-                &crate::brain::brain_command(),
-                &secrets,
-                &candidates,
-                pointer_auto::TIMEOUT,
-            );
+            let command = crate::brain::brain_command();
+            let dexter = pointer_auto::time_all(&command, &secrets, &candidates, pointer_auto::TIMEOUT);
+            let mut timings = Timings { dexter, local: None };
+            if !spec.is_empty() && matches!(pointer_auto::choose(&timings, pointer_auto::LIMIT_MS), Choice::None(_)) {
+                let ms = pointer_auto::time_local(&command, &spec, &local_env, pointer_auto::TIMEOUT);
+                timings.local = Some((spec, ms));
+            }
             let _ = qt.queue(move |model| model.timed(timings));
         });
     }
 
-    fn timed(mut self: Pin<&mut Self>, timings: Vec<(Candidate, Result<f64, String>)>) {
+    fn timed(mut self: Pin<&mut Self>, timings: Timings) {
         let choice = self.as_mut().rust_mut().controller.timing_done(timings);
         let pick = match choice {
-            Choice::Server { candidate, .. } => Some(candidate),
+            Choice::Server { candidate, .. } => Some(AutoPick::Dexter(candidate)),
+            Choice::Local { spec, .. } => Some(AutoPick::Local(spec)),
             Choice::None(_) => None,
         };
         if self.settings.auto_pointer != pick {

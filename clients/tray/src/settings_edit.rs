@@ -12,10 +12,10 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 
 use crate::mcp_server::{self, McpClient, McpError, McpServer};
-use crate::pointer_auto::{self, Candidate, Choice};
+use crate::pointer_auto::{self, Choice, Timings};
 use crate::secrets::Secrets;
 use crate::settings::{
-    self, CLEARTEXT_COPY, LOCAL_VENDORS, Look, PROVIDERS, PointerMode, Settings, dexter_key_account,
+    self, AutoPick, CLEARTEXT_COPY, LOCAL_VENDORS, Look, PROVIDERS, PointerMode, Settings, dexter_key_account,
 };
 
 /// Copy under the pointer model switch.
@@ -92,7 +92,7 @@ pub struct SettingsController {
     /// The keyring has been read (a key's absence is known).
     keys_known: bool,
     testing: bool,
-    timings: Vec<(Candidate, Result<f64, String>)>,
+    timings: Timings,
     choice: Option<Choice>,
 }
 
@@ -111,7 +111,7 @@ impl SettingsController {
             key_wanted: false,
             keys_known: false,
             testing: false,
-            timings: Vec::new(),
+            timings: Timings::default(),
             choice: None,
         }
     }
@@ -181,14 +181,8 @@ impl SettingsController {
                 "servers": servers,
                 "status": self.pointer_status(s),
                 "testing": self.testing,
-                "results": self.timings.iter().map(|(c, r)| json!({
-                    "name": c.name,
-                    "text": match r {
-                        Ok(ms) => pointer_auto::duration_text(*ms),
-                        Err(why) => why.clone(),
-                    },
-                    "ok": r.is_ok(),
-                })).collect::<Vec<_>>(),
+                "results": self.results(),
+                "local": s.local_pointer,
                 "note": POINTER_NOTE,
             },
             "mcp": {
@@ -210,6 +204,31 @@ impl SettingsController {
             "message": self.message,
             "keyring_error": self.keyring_error,
         })
+    }
+
+    /// Each timing of the last run: the Dexter servers, then the local pointer.
+    fn results(&self) -> Vec<Value> {
+        let local = self
+            .timings
+            .local
+            .iter()
+            .map(|(spec, r)| (format!("local pointer {}", pointer_auto::local_model(spec)), r));
+        self.timings
+            .dexter
+            .iter()
+            .map(|(c, r)| (c.name.clone(), r))
+            .chain(local)
+            .map(|(name, r)| {
+                json!({
+                    "name": name,
+                    "text": match r {
+                        Ok(ms) => pointer_auto::duration_text(*ms),
+                        Err(why) => why.clone(),
+                    },
+                    "ok": r.is_ok(),
+                })
+            })
+            .collect()
     }
 
     fn pointer_status(&self, s: &Settings) -> String {
@@ -301,6 +320,14 @@ impl SettingsController {
                         PointerMode::Fixed(i)
                     }
                 };
+                effects.time_servers = s.pointer == PointerMode::Auto;
+            }
+            "local_pointer" => {
+                let spec = value.trim();
+                if !spec.is_empty() && settings::local_pointer_vendor(spec).is_none() {
+                    return Err("A local pointer is named vlm:<kind>:<model>.".into());
+                }
+                s.local_pointer = spec.to_owned();
                 effects.time_servers = s.pointer == PointerMode::Auto;
             }
             "server.add" => {
@@ -564,7 +591,7 @@ impl SettingsController {
     }
 
     /// A timing run finished: what Auto picks.
-    pub fn timing_done(&mut self, timings: Vec<(Candidate, Result<f64, String>)>) -> Choice {
+    pub fn timing_done(&mut self, timings: Timings) -> Choice {
         self.testing = false;
         let choice = pointer_auto::choose(&timings, pointer_auto::LIMIT_MS);
         self.timings = timings;
@@ -679,6 +706,7 @@ pub fn brain_differs(a: &Settings, b: &Settings) -> bool {
         || a.local != b.local
         || a.pointer != b.pointer
         || a.dexter_servers != b.dexter_servers
+        || a.local_pointer != b.local_pointer
         || a.auto_pointer != b.auto_pointer
 }
 
@@ -908,23 +936,55 @@ mod tests {
         assert!(c.timing_begin());
         assert!(!c.timing_begin(), "one run at a time");
         assert_eq!(c.view(&s, true)["pointer"]["status"], "Testing the servers.");
-        let home = Candidate {
+        let home = pointer_auto::Candidate {
             name: "home-box".into(),
             url: "wss://h/ws".into(),
             allow_cleartext: false,
         };
-        let pc = Candidate {
+        let pc = pointer_auto::Candidate {
             name: "this PC".into(),
             url: "ws://127.0.0.1:8770/ws".into(),
             allow_cleartext: false,
         };
-        let choice = c.timing_done(vec![(pc, Ok(9800.0)), (home, Ok(180.0))]);
+        let choice = c.timing_done(Timings {
+            dexter: vec![(pc.clone(), Ok(9800.0)), (home, Ok(180.0))],
+            local: None,
+        });
         assert!(matches!(choice, Choice::Server { .. }));
         let v = c.view(&s, true);
         assert_eq!(v["pointer"]["status"], "Using home-box, 180 ms per step");
         assert_eq!(v["pointer"]["results"][0]["text"], "9.8 s");
         assert_eq!(v["pointer"]["results"][1]["text"], "180 ms");
         assert!(c.timing_begin(), "free again");
+        // The local pointer's time shows after the servers'.
+        c.timing_done(Timings {
+            dexter: vec![(pc, Ok(9800.0))],
+            local: Some(("vlm:ollama:qwen3-vl:2b-instruct".into(), Ok(1100.0))),
+        });
+        let v = c.view(&s, true);
+        assert_eq!(
+            v["pointer"]["status"],
+            "Using the local pointer qwen3-vl:2b-instruct, 1.1 s per click"
+        );
+        assert_eq!(v["pointer"]["results"][1]["name"], "local pointer qwen3-vl:2b-instruct");
+        assert_eq!(v["pointer"]["results"][1]["text"], "1.1 s");
+    }
+
+    #[test]
+    fn the_local_pointer_is_set_with_its_spec_and_times_auto_again() {
+        let (mut c, mut s) = controller();
+        let effects = c
+            .apply(&mut s, "local_pointer", "vlm:ollama:qwen3-vl:2b-instruct")
+            .unwrap();
+        assert!(effects.time_servers);
+        assert_eq!(c.view(&s, true)["pointer"]["local"], "vlm:ollama:qwen3-vl:2b-instruct");
+        assert!(c.apply(&mut s, "local_pointer", "qwen3-vl").is_err());
+        assert_eq!(
+            s.local_pointer, "vlm:ollama:qwen3-vl:2b-instruct",
+            "a refused edit changes nothing"
+        );
+        c.apply(&mut s, "local_pointer", "").unwrap();
+        assert!(s.local_pointer.is_empty());
     }
 
     #[test]
@@ -942,7 +1002,8 @@ mod tests {
         assert!(with(&|s| s.model = "gpt-6-luna".into()));
         assert!(with(&|s| s.pointer = PointerMode::Off));
         assert!(with(&|s| s.local.address = "http://127.0.0.1:1234".into()));
-        assert!(with(&|s| s.auto_pointer = Some(Candidate::default())));
+        assert!(with(&|s| s.auto_pointer = Some(AutoPick::Dexter(Default::default()))));
+        assert!(with(&|s| s.local_pointer = "vlm:ollama:qwen3-vl:2b-instruct".into()));
     }
 
     #[test]
