@@ -8,7 +8,7 @@
 
 use freefall_client_core::backend::Input;
 use freefall_client_core::lines::Button;
-use freefall_client_core::plan::PlannedEvent;
+use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
 
@@ -101,6 +101,107 @@ impl Input for ElementsOnly {
     }
 }
 
+/// A system input device Drive posts through: XTest (X11) or the
+/// RemoteDesktop portal (Wayland).
+pub trait Hid {
+    /// `input_backend` in session.create.
+    fn name(&self) -> &'static str;
+    /// Before a post: refuse it when the user holds a modifier (keys in
+    /// `held` are the agent's own and do not count).
+    fn check(&mut self, _held: &Held) -> Result<(), String> {
+        Ok(())
+    }
+    fn send(&mut self, op: &Op) -> Result<(), String>;
+    /// After a post's operations: let them reach the server.
+    fn flush(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Drive's input over a device. It tracks the keys and buttons the agent
+/// holds down, so Esc twice, a takeover, a stop, a failed post and exit
+/// (core calls `release_all` for each) let go of them. Other modes post
+/// nothing here: Background acts on elements.
+pub struct HidInput<H> {
+    hid: H,
+    held: Held,
+}
+
+impl<H: Hid> HidInput<H> {
+    pub fn with(hid: H) -> HidInput<H> {
+        HidInput {
+            hid,
+            held: Held::default(),
+        }
+    }
+
+    fn send_all(&mut self, events: &[PlannedEvent]) -> Result<(), String> {
+        for event in events {
+            for op in ops(std::slice::from_ref(event))? {
+                self.hid.send(&op)?;
+            }
+            // Held only once every operation of the event went out.
+            self.held.apply(event);
+        }
+        self.hid.flush()
+    }
+}
+
+impl<H: Hid> Input for HidInput<H> {
+    fn name(&self) -> &'static str {
+        self.hid.name()
+    }
+
+    fn post(
+        &mut self,
+        events: &[PlannedEvent],
+        mode: Mode,
+        target: Option<TargetBinding>,
+    ) -> Result<&'static str, String> {
+        if mode != Mode::Drive {
+            return ElementsOnly.post(events, mode, target);
+        }
+        // Every key is known before anything goes out.
+        ops(events)?;
+        self.hid.check(&self.held)?;
+        if let Err(e) = self.send_all(events) {
+            // Part way through: nothing stays down.
+            let _ = self.release_all();
+            return Err(e);
+        }
+        Ok("hid-events")
+    }
+
+    fn held(&self) -> Vec<String> {
+        self.held.names()
+    }
+
+    fn release_all(&mut self) -> Result<Vec<String>, String> {
+        if self.held.is_empty() {
+            return Ok(Vec::new());
+        }
+        let names = self.held.names();
+        let releases = self.held.release_events();
+        self.held.clear();
+        let mut failed = None;
+        // Each one is tried, so one that fails does not keep the rest down.
+        for event in &releases {
+            for op in ops(std::slice::from_ref(event))? {
+                if let Err(e) = self.hid.send(&op) {
+                    failed.get_or_insert(e);
+                }
+            }
+        }
+        if let Err(e) = self.hid.flush() {
+            failed.get_or_insert(e);
+        }
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(names),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,6 +251,118 @@ mod tests {
         );
         assert!(ops(&[PlannedEvent::KeyDown { key: "hyper".into() }]).is_err());
         assert!(ops(&[PlannedEvent::Unicode { text: "\u{7}".into() }]).is_err());
+    }
+
+    /// A device that records what went out and can fail at the nth op.
+    #[derive(Default)]
+    struct Recording {
+        sent: Vec<Op>,
+        fail_at: Option<usize>,
+        user_modifier: bool,
+    }
+
+    impl Hid for Recording {
+        fn name(&self) -> &'static str {
+            "recording"
+        }
+        fn check(&mut self, _held: &Held) -> Result<(), String> {
+            if self.user_modifier {
+                Err("bad_command: the user holds a modifier key".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn send(&mut self, op: &Op) -> Result<(), String> {
+            if self.fail_at == Some(self.sent.len()) {
+                self.fail_at = None;
+                return Err("the server went away".into());
+            }
+            self.sent.push(op.clone());
+            Ok(())
+        }
+    }
+
+    fn key(key: &str, down: bool) -> PlannedEvent {
+        let key = key.to_string();
+        if down {
+            PlannedEvent::KeyDown { key }
+        } else {
+            PlannedEvent::KeyUp { key }
+        }
+    }
+
+    #[test]
+    fn drive_tracks_held_keys_and_lets_go_of_them() {
+        let mut input = HidInput::with(Recording::default());
+        let hold = [
+            key("shift", true),
+            PlannedEvent::MouseMove { x: 5.0, y: 5.0 },
+            PlannedEvent::MouseDown { button: Button::Left },
+        ];
+        assert_eq!(input.post(&hold, Mode::Drive, None), Ok("hid-events"));
+        assert_eq!(input.held(), ["shift", "mouse_left"]);
+        // Esc twice, a takeover, a stop or exit: core lets go of everything.
+        let sent = input.hid.sent.len();
+        assert_eq!(
+            input.release_all(),
+            Ok(vec!["shift".to_string(), "mouse_left".to_string()])
+        );
+        assert_eq!(
+            &input.hid.sent[sent..],
+            [
+                Op::Button {
+                    button: Button::Left,
+                    press: false
+                },
+                Op::Key {
+                    keysym: 0xffe1,
+                    press: false
+                },
+            ],
+            "the button first, then the keys"
+        );
+        assert!(input.held().is_empty());
+        assert_eq!(input.release_all(), Ok(Vec::new()), "nothing twice");
+
+        // A key let go of by the plan is no longer held.
+        input
+            .post(&[key("ctrl", true), key("ctrl", false)], Mode::Drive, None)
+            .unwrap();
+        assert!(input.held().is_empty());
+    }
+
+    #[test]
+    fn a_post_that_fails_part_way_lets_go_of_what_it_held() {
+        let mut input = HidInput::with(Recording {
+            fail_at: Some(1),
+            ..Recording::default()
+        });
+        let r = input.post(&[key("alt", true), key("tab", true)], Mode::Drive, None);
+        assert_eq!(r, Err("the server went away".into()));
+        assert!(input.held().is_empty());
+        assert_eq!(
+            input.hid.sent.last(),
+            Some(&Op::Key {
+                keysym: 0xffe9,
+                press: false
+            }),
+            "alt went down, so it went up again"
+        );
+
+        let mut busy = HidInput::with(Recording {
+            user_modifier: true,
+            ..Recording::default()
+        });
+        assert!(busy.post(&[key("a", true)], Mode::Drive, None).is_err());
+        assert!(
+            busy.hid.sent.is_empty(),
+            "the user's modifier refuses before anything goes out"
+        );
+        assert_eq!(
+            busy.post(&[key("a", true)], Mode::Background, None),
+            Err(BACKGROUND_REFUSAL.into()),
+            "only Drive posts system input"
+        );
     }
 
     #[test]

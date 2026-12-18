@@ -5,10 +5,16 @@
 //! Only shared-memory buffers in 32-bit RGB layouts are asked for (no DMA-BUF
 //! modifiers), so the compositor falls back to buffers the CPU can read.
 //!
+//! Cursor metadata is asked for too: a session in the portal's metadata
+//! cursor mode reports where the pointer is with each buffer, kept as the
+//! newest cursor (`FrameSource::cursor`) for the takeover watch.
+//!
 //! Never run on real Linux by its author; it needs libpipewire-0.3 and clang
 //! to build, so it is compiled only where those exist (the Linux CI job).
 
+use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use pipewire as pw;
 use pw::properties::properties;
@@ -17,12 +23,14 @@ use pw::spa::param::video::VideoFormat;
 use pw::spa::pod::Pod;
 
 use crate::pixels::PixelFormat;
-use crate::portal_dbus::{FrameSource, RawFrame};
+use crate::portal::CursorAt;
+use crate::portal_dbus::{CursorCell, FrameSource, RawFrame};
 
 type Latest = Arc<Mutex<Option<RawFrame>>>;
 
 pub struct PipeWireFrames {
     latest: Latest,
+    cursor: CursorCell,
     stop: pw::channel::Sender<()>,
 }
 
@@ -30,6 +38,100 @@ impl FrameSource for PipeWireFrames {
     fn latest(&self) -> Option<RawFrame> {
         self.latest.lock().ok()?.clone()
     }
+
+    fn cursor(&self) -> Option<CursorCell> {
+        Some(self.cursor.clone())
+    }
+}
+
+/// A buffer taken from the stream, given back when dropped.
+struct Dequeued<'s> {
+    stream: &'s pw::stream::Stream,
+    raw: NonNull<pw::sys::pw_buffer>,
+}
+
+impl<'s> Dequeued<'s> {
+    fn new(stream: &'s pw::stream::Stream) -> Option<Dequeued<'s>> {
+        // SAFETY: the buffer is the stream's until it is queued again, which
+        // `drop` does; nothing else touches it meanwhile.
+        let raw = unsafe { stream.dequeue_raw_buffer() };
+        NonNull::new(raw).map(|raw| Dequeued { stream, raw })
+    }
+
+    fn spa(&self) -> Option<&spa::sys::spa_buffer> {
+        // SAFETY: a dequeued pw_buffer points at a valid spa_buffer (or null).
+        unsafe { self.raw.as_ref().buffer.as_ref() }
+    }
+
+    /// The cursor's position in this buffer, when it carries valid cursor
+    /// metadata (an id of 0 means none).
+    fn cursor(&self) -> Option<[i32; 2]> {
+        let b = self.spa()?;
+        if b.metas.is_null() || b.n_metas == 0 {
+            return None;
+        }
+        // SAFETY: `metas` holds `n_metas` entries while the buffer is ours.
+        let metas = unsafe { std::slice::from_raw_parts(b.metas, b.n_metas as usize) };
+        let meta = metas.iter().find(|m| {
+            m.type_ == spa::sys::SPA_META_Cursor
+                && !m.data.is_null()
+                && m.size as usize >= std::mem::size_of::<spa::sys::spa_meta_cursor>()
+        })?;
+        // SAFETY: checked above: the metadata is a cursor and large enough.
+        let c = unsafe { std::ptr::read_unaligned(meta.data as *const spa::sys::spa_meta_cursor) };
+        (c.id != 0).then_some([c.position.x, c.position.y])
+    }
+
+    fn datas(&mut self) -> &mut [spa::buffer::Data] {
+        let Some(b) = self.spa() else { return &mut [] };
+        if b.n_datas == 0 || b.datas.is_null() {
+            return &mut [];
+        }
+        // SAFETY: as pipewire's own `Buffer::datas_mut`: `Data` is a
+        // transparent `spa_data`, `n_datas` of them, ours while dequeued.
+        unsafe { std::slice::from_raw_parts_mut(b.datas as *mut spa::buffer::Data, b.n_datas as usize) }
+    }
+}
+
+impl Drop for Dequeued<'_> {
+    fn drop(&mut self) {
+        // SAFETY: dequeued from this stream and not queued yet.
+        unsafe { self.stream.queue_raw_buffer(self.raw.as_ptr()) };
+    }
+}
+
+/// Room for the cursor's position and a bitmap of up to `side` pixels square
+/// (the compositor may send one; only the position is read).
+fn cursor_meta_size(side: i32) -> i32 {
+    (std::mem::size_of::<spa::sys::spa_meta_cursor>() + std::mem::size_of::<spa::sys::spa_meta_bitmap>()) as i32
+        + side * side * 4
+}
+
+/// The Meta param asking for cursor metadata on every buffer.
+fn cursor_meta_param() -> Option<Vec<u8>> {
+    use spa::pod::{ChoiceValue, Object, Property, Value};
+    use spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Id};
+    let meta = Value::Object(Object {
+        type_: spa::utils::SpaTypes::ObjectParamMeta.as_raw(),
+        id: spa::param::ParamType::Meta.as_raw(),
+        properties: vec![
+            Property::new(spa::sys::SPA_PARAM_META_type, Value::Id(Id(spa::sys::SPA_META_Cursor))),
+            Property::new(
+                spa::sys::SPA_PARAM_META_size,
+                Value::Choice(ChoiceValue::Int(Choice(
+                    ChoiceFlags::empty(),
+                    ChoiceEnum::Range {
+                        default: cursor_meta_size(64),
+                        min: cursor_meta_size(1),
+                        max: cursor_meta_size(1024),
+                    },
+                ))),
+            ),
+        ],
+    });
+    spa::pod::serialize::PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &meta)
+        .ok()
+        .map(|(c, _)| c.into_inner())
 }
 
 impl Drop for PipeWireFrames {
@@ -56,9 +158,12 @@ impl PipeWireFrames {
     pub fn start(fd: zbus::zvariant::OwnedFd, node: u32) -> Result<PipeWireFrames, String> {
         let fd: std::os::fd::OwnedFd = fd.into();
         let latest: Latest = Arc::new(Mutex::new(None));
+        let cursor: CursorCell = Arc::new(Mutex::new(None));
         let (stop, stop_rx) = pw::channel::channel::<()>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let shared = latest.clone();
+        let pointer = cursor.clone();
+        let meta = cursor_meta_param().ok_or("pipewire: cursor meta pod")?;
         std::thread::Builder::new()
             .name("freefall-pipewire".into())
             .spawn(move || {
@@ -95,7 +200,7 @@ impl PipeWireFrames {
                         format: None,
                         size: [0, 0],
                     })
-                    .param_changed(|_, n, id, param| {
+                    .param_changed(move |stream, n, id, param| {
                         let Some(param) = param else { return };
                         if id != spa::param::ParamType::Format.as_raw() {
                             return;
@@ -105,13 +210,28 @@ impl PipeWireFrames {
                             n.format = layout(info.format());
                             n.size = [info.size().width, info.size().height];
                         }
+                        // The format is settled: ask for the cursor with each buffer.
+                        if let Some(pod) = Pod::from_bytes(&meta) {
+                            let _ = stream.update_params(&mut [pod]);
+                        }
                     })
                     .process(move |stream, n| {
                         let Some(format) = n.format else { return };
-                        let Some(mut buffer) = stream.dequeue_buffer() else {
+                        let Some(mut buffer) = Dequeued::new(stream) else {
                             return;
                         };
-                        let datas = buffer.datas_mut();
+                        if let Some(position) = buffer.cursor()
+                            && let Ok(mut c) = pointer.lock()
+                        {
+                            *c = Some((
+                                CursorAt {
+                                    position,
+                                    frame: n.size,
+                                },
+                                Instant::now(),
+                            ));
+                        }
+                        let datas = buffer.datas();
                         let Some(d) = datas.first_mut() else { return };
                         let (offset, size, stride) = {
                             let c = d.chunk();
@@ -223,6 +343,6 @@ impl PipeWireFrames {
             })
             .map_err(|e| format!("pipewire thread: {e}"))?;
         ready_rx.recv().map_err(|_| "pipewire thread ended".to_string())??;
-        Ok(PipeWireFrames { latest, stop })
+        Ok(PipeWireFrames { latest, cursor, stop })
     }
 }

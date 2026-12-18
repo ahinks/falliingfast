@@ -144,13 +144,38 @@ pub fn main() -> i32 {
 
 /// The Linux backends for this session.
 pub fn real_backends(mode: Mode, private: Option<&str>) -> Result<Real, String> {
+    build(mode, private, None).map(|(real, _)| real)
+}
+
+/// As `real_backends`, keeping the user's choice in Wayland's screen sharing
+/// (and, for Drive, remote desktop) dialog: `token` is what the last session
+/// handed back, and reopens that choice without the dialog; the new token
+/// comes back for next time. X11 shows no dialog and keeps none.
+pub fn real_backends_with_token(
+    mode: Mode,
+    private: Option<&str>,
+    token: Option<String>,
+) -> Result<(Real, Option<String>), String> {
+    build(
+        mode,
+        private,
+        Some(portal::Ask {
+            restore_token: token,
+            persist: true,
+            ..portal::Ask::default()
+        }),
+    )
+}
+
+/// `keep`: the persistence part of the portal's ask (None keeps nothing).
+fn build(mode: Mode, private: Option<&str>, keep: Option<portal::Ask>) -> Result<(Real, Option<String>), String> {
     #[cfg(target_os = "linux")]
     {
-        linux::build(mode, private)
+        linux::build(mode, private, keep)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (mode, private);
+        let _ = (mode, private, keep);
         Err("the real Linux backends run on Linux only; use --fake here".into())
     }
 }
@@ -164,6 +189,7 @@ pub mod tray {
     use freefall_client_core::privacy::{ProcessProbe, TargetBinding};
 
     use crate::display::{self, DisplayServer};
+    use crate::portal::Ask;
     use crate::proc::ProcProbe;
     use crate::target::{self, Candidate};
     use crate::{atspi_dbus, ax, input, linux, portal_dbus, x11};
@@ -179,16 +205,38 @@ pub mod tray {
         match display_server() {
             DisplayServer::None => Err("no graphical session (DISPLAY or WAYLAND_DISPLAY is not set)".into()),
             DisplayServer::X11 => Ok(Box::new(x11::X11Capture::new(x11::X11::connect()?, target)?)),
-            DisplayServer::Wayland => {
-                let mut session = portal_dbus::Portal::connect()?.start(target.is_some(), false)?;
-                let frames = linux::frame_source(session.fd.take().ok_or("no PipeWire remote")?, session.stream.node)?;
-                Ok(Box::new(portal_dbus::PortalCapture::new(
-                    std::sync::Arc::new(session),
-                    frames,
-                    target,
-                )))
-            }
+            DisplayServer::Wayland => Ok(Box::new(
+                open_portal(&Ask::new(target.is_some(), false), target)?.capture,
+            )),
         }
+    }
+
+    /// A Wayland portal session that was asked for.
+    pub struct Opened {
+        pub capture: portal_dbus::PortalCapture,
+        /// Drive's input in the same session, when the ask was remote.
+        pub remote: Option<portal_dbus::RemoteInput>,
+        /// Where the cursor is, when the session reports it as metadata.
+        pub cursor: Option<portal_dbus::CursorWatch>,
+        /// Reopens this choice without a dialog (asked with `persist`).
+        pub restore_token: Option<String>,
+    }
+
+    /// Open a screen sharing session through the portal: the full screen,
+    /// or (`target`) one app's window, picked in the compositor's dialog
+    /// unless the ask's restore token reopens an earlier choice. Blocks
+    /// until the user answers: call it off the GUI thread.
+    pub fn open_portal(ask: &Ask, target: Option<TargetBinding>) -> Result<Opened, String> {
+        let (session, frames) = linux::portal_session(ask)?;
+        let restore_token = session.restore_token.clone();
+        let remote = ask.remote.then(|| portal_dbus::RemoteInput::new(session.clone()));
+        let capture = portal_dbus::PortalCapture::new(session, frames, target);
+        Ok(Opened {
+            cursor: capture.cursor_watch(),
+            capture,
+            remote,
+            restore_token,
+        })
     }
 
     /// Accessibility for one assistant's session: AT-SPI, reading only the
@@ -210,8 +258,8 @@ pub mod tray {
         Box::new(input::ElementsOnly)
     }
 
-    /// Drive's input: XTest on X11. Wayland's needs the RemoteDesktop portal
-    /// in the capture's session, which the tray does not open yet.
+    /// Drive's input: XTest on X11. Wayland's is the RemoteDesktop portal in
+    /// the capture's own session (`open_portal`).
     pub fn drive_input() -> Result<Box<dyn Input + Send>, String> {
         match display_server() {
             DisplayServer::X11 => Ok(Box::new(x11::XTestInput::new(x11::X11::connect()?)?)),
@@ -264,7 +312,26 @@ mod linux {
             .collect()
     }
 
-    pub fn build(mode: Mode, private: Option<&str>) -> Result<Real, String> {
+    /// A started portal session with its frames.
+    pub(crate) fn portal_session(
+        ask: &portal::Ask,
+    ) -> Result<
+        (
+            std::sync::Arc<portal_dbus::PortalSession>,
+            Box<dyn portal_dbus::FrameSource>,
+        ),
+        String,
+    > {
+        let mut session = portal_dbus::Portal::connect()?.start(ask)?;
+        let frames = frame_source(session.fd.take().ok_or("no PipeWire remote")?, session.stream.node)?;
+        Ok((std::sync::Arc::new(session), frames))
+    }
+
+    pub fn build(
+        mode: Mode,
+        private: Option<&str>,
+        keep: Option<portal::Ask>,
+    ) -> Result<(Real, Option<String>), String> {
         let server = display::detect(&|k| std::env::var(k).ok());
         let probe = ProcProbe;
         let (monitor, tx) = ChannelMonitor::new();
@@ -296,7 +363,7 @@ mod linux {
                     Box::new(input::ElementsOnly)
                 };
                 let monitor = x11::start_monitor(tx).ok().map(|_| monitor);
-                Ok(Real {
+                let real = Real {
                     backends: Backends {
                         capture: Box::new(capture),
                         ax: ax_backend(atspi),
@@ -305,16 +372,21 @@ mod linux {
                     },
                     target,
                     monitor,
-                })
+                };
+                Ok((real, None))
             }
             DisplayServer::Wayland => {
                 let target = match (private, atspi.as_mut()) {
                     (Some(name), Some(a)) => Some(target::resolve(name, &target::merge(atspi_candidates(a, &probe)))?),
                     _ => None,
                 };
-                let mut session = portal_dbus::Portal::connect()?.start(target.is_some(), mode == Mode::Drive)?;
-                let frames = frame_source(session.fd.take().ok_or("no PipeWire remote")?, session.stream.node)?;
-                let session = std::sync::Arc::new(session);
+                let ask = portal::Ask {
+                    private: target.is_some(),
+                    remote: mode == Mode::Drive,
+                    ..keep.unwrap_or_default()
+                };
+                let (session, frames) = portal_session(&ask)?;
+                let token = session.restore_token.clone();
                 let capture = portal_dbus::PortalCapture::new(session.clone(), frames, target);
                 let input: Box<dyn Input> = if mode == Mode::Drive {
                     Box::new(portal_dbus::RemoteInput::new(session))
@@ -323,7 +395,7 @@ mod linux {
                 };
                 // No bound stop shortcut means no monitor: acting modes are refused.
                 let monitor = portal_dbus::start_shortcut_monitor(tx).ok().map(|_| monitor);
-                Ok(Real {
+                let real = Real {
                     backends: Backends {
                         capture: Box::new(capture),
                         ax: ax_backend(atspi),
@@ -332,7 +404,8 @@ mod linux {
                     },
                     target,
                     monitor,
-                })
+                };
+                Ok((real, token))
             }
         }
     }

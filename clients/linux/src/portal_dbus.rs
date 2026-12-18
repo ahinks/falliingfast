@@ -7,29 +7,51 @@
 //! `pipewire` feature.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{Capture, Frame, Input};
-use freefall_client_core::plan::PlannedEvent;
+use freefall_client_core::backend::{Capture, Frame};
 use freefall_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo};
-use freefall_client_core::protocol::{DisplayInfo, Mode};
+use freefall_client_core::protocol::DisplayInfo;
 use zbus::blocking::Connection;
 use zbus::proxy::CacheProperties;
 use zbus::zvariant::{ObjectPath, OwnedFd, OwnedObjectPath, OwnedValue, Value};
 
-use crate::input::{self, Op};
+use crate::input::{Hid, HidInput, Op};
 use crate::keysyms;
 use crate::monitor;
 use crate::pixels::{self, Canvas, PixelFormat};
-use crate::portal::{self, DESTINATION, OBJECT, Stream};
+use crate::portal::{self, Ask, CursorAt, DESTINATION, OBJECT, Opt, Stream};
 
 fn e<E: std::fmt::Display>(err: E) -> String {
     format!("portal: {err}")
 }
 
 type Options<'a> = HashMap<&'a str, Value<'a>>;
+
+/// A request's options: its handle token and `opts`.
+fn options<'a>(token: &'a str, opts: &'a [(&'static str, Opt)]) -> Options<'a> {
+    let mut o = Options::new();
+    o.insert("handle_token", Value::from(token));
+    for (key, value) in opts {
+        let value = match value {
+            Opt::U32(n) => Value::from(*n),
+            Opt::Bool(b) => Value::from(*b),
+            Opt::Str(t) => Value::from(t.as_str()),
+        };
+        o.insert(key, value);
+    }
+    o
+}
+
+/// The restore token in Start's results, when the portal kept the choice.
+fn restore_token(results: &HashMap<String, OwnedValue>) -> Option<String> {
+    match &**results.get("restore_token")? {
+        Value::Str(t) if !t.is_empty() => Some(t.to_string()),
+        _ => None,
+    }
+}
 
 /// One portal session on the session bus (closed when dropped).
 pub struct Portal {
@@ -134,41 +156,41 @@ impl Portal {
     }
 
     /// Start a screencast (and, for drive mode, remote input in the same
-    /// session). Shows the compositor's picker.
-    pub fn start(mut self, private: bool, remote: bool) -> Result<PortalSession, String> {
+    /// session). Shows the compositor's picker unless the ask's restore
+    /// token reopens an earlier choice.
+    pub fn start(mut self, ask: &Ask) -> Result<PortalSession, String> {
         const SC: &str = "org.freedesktop.portal.ScreenCast";
         const RD: &str = "org.freedesktop.portal.RemoteDesktop";
-        let session = self.create_session(if remote { RD } else { SC })?;
+        let session = self.create_session(if ask.remote { RD } else { SC })?;
         let handle = ObjectPath::from(&session);
-        if remote {
+        if ask.remote {
             let token = self.token();
-            let mut o = Options::new();
-            o.insert("handle_token", Value::from(token.as_str()));
-            o.insert("types", Value::from(portal::DEVICE_KEYBOARD | portal::DEVICE_POINTER));
-            self.request(RD, "SelectDevices", &token, &(&handle, o))?;
+            let opts = portal::device_options(ask);
+            self.request(RD, "SelectDevices", &token, &(&handle, options(&token, &opts)))?;
         }
-        let token = self.token();
-        let mut o = Options::new();
-        o.insert("handle_token", Value::from(token.as_str()));
-        o.insert("types", Value::from(portal::source_type(private)));
-        o.insert("multiple", Value::from(false));
-        o.insert("cursor_mode", Value::from(portal::CURSOR_EMBEDDED));
-        if self.request(SC, "SelectSources", &token, &(&handle, o)).is_err() {
-            // Some backends do not offer an embedded cursor: ask without it.
+        // Some backends lack a cursor mode: the next one is asked for then.
+        let mut cursor_metadata = false;
+        let mut picked = Err("the portal offered no screencast source".to_string());
+        for mode in portal::cursor_modes(ask) {
             let token = self.token();
-            let mut o = Options::new();
-            o.insert("handle_token", Value::from(token.as_str()));
-            o.insert("types", Value::from(portal::source_type(private)));
-            o.insert("multiple", Value::from(false));
-            self.request(SC, "SelectSources", &token, &(&handle, o))?;
+            let opts = portal::source_options(ask, mode);
+            picked = self.request(SC, "SelectSources", &token, &(&handle, options(&token, &opts)));
+            if picked.is_ok() {
+                cursor_metadata = mode == Some(portal::CURSOR_METADATA);
+                break;
+            }
         }
+        picked?;
         let token = self.token();
-        let mut o = Options::new();
-        o.insert("handle_token", Value::from(token.as_str()));
-        let results = self.request(if remote { RD } else { SC }, "Start", &token, &(&handle, "", o))?;
+        let results = self.request(
+            if ask.remote { RD } else { SC },
+            "Start",
+            &token,
+            &(&handle, "", options(&token, &[])),
+        )?;
         let streams = results.get("streams").map(|v| parse_streams(v)).unwrap_or_default();
         let stream = streams.into_iter().next().ok_or("the portal started no stream")?;
-        if private && stream.source_type.is_some_and(|t| t != portal::SOURCE_WINDOW) {
+        if ask.private && stream.source_type.is_some_and(|t| t != portal::SOURCE_WINDOW) {
             return Err("Private mode needs a window, and a whole screen was picked".into());
         }
         let fd: OwnedFd = self
@@ -189,6 +211,8 @@ impl Portal {
             handle: session,
             stream,
             fd: Some(fd),
+            restore_token: restore_token(&results),
+            cursor_metadata,
         })
     }
 }
@@ -261,6 +285,10 @@ pub struct PortalSession {
     pub stream: Stream,
     /// The PipeWire remote; taken by the frame source.
     pub fd: Option<OwnedFd>,
+    /// Reopens this choice without a dialog (asked with `persist`).
+    pub restore_token: Option<String>,
+    /// The cursor comes as metadata, not in the frames.
+    pub cursor_metadata: bool,
 }
 
 impl PortalSession {
@@ -305,8 +333,31 @@ pub struct RawFrame {
     pub data: Vec<u8>,
 }
 
+/// The newest cursor a stream reported and when it came, written by the
+/// stream's thread and read by whoever watches for a takeover.
+pub type CursorCell = Arc<Mutex<Option<(CursorAt, Instant)>>>;
+
 pub trait FrameSource {
     fn latest(&self) -> Option<RawFrame>;
+    /// The cursor metadata of the newest buffers, when the stream has any.
+    fn cursor(&self) -> Option<CursorCell> {
+        None
+    }
+}
+
+/// Where a stream's cursor is, in global points, readable from any thread.
+#[derive(Clone)]
+pub struct CursorWatch {
+    cell: CursorCell,
+    stream: Stream,
+}
+
+impl CursorWatch {
+    /// The position and when the buffer that carried it came.
+    pub fn position(&self) -> Option<((f64, f64), Instant)> {
+        let (at, seen) = (*self.cell.lock().ok()?)?;
+        Some((self.stream.cursor_global(at)?, seen))
+    }
 }
 
 /// Capture over a portal stream.
@@ -328,6 +379,17 @@ impl PortalCapture {
 
     fn frame_size(&self) -> Option<[u32; 2]> {
         self.frames.latest().map(|f| [f.width, f.height])
+    }
+
+    /// Where the cursor is, for a session that asked for it as metadata.
+    pub fn cursor_watch(&self) -> Option<CursorWatch> {
+        if !self.session.cursor_metadata {
+            return None;
+        }
+        Some(CursorWatch {
+            cell: self.frames.cursor()?,
+            stream: self.session.stream.clone(),
+        })
     }
 
     fn bounds(&self) -> Option<[f64; 4]> {
@@ -403,67 +465,63 @@ impl Capture for PortalCapture {
 // ------------------------------------------------------------------ drive-mode input
 
 /// RemoteDesktop portal input for drive mode (the user allowed it in the
-/// compositor's dialog).
-pub struct RemoteInput {
+/// compositor's dialog). It lets go of the keys and buttons it holds
+/// (`HidInput`).
+pub type RemoteInput = HidInput<Remote>;
+
+/// The RemoteDesktop devices of a portal session.
+pub struct Remote {
     session: Arc<PortalSession>,
 }
 
 impl RemoteInput {
     pub fn new(session: Arc<PortalSession>) -> Self {
-        RemoteInput { session }
+        HidInput::with(Remote { session })
     }
 }
 
-impl Input for RemoteInput {
+impl Hid for Remote {
     fn name(&self) -> &'static str {
         "portal-remote-desktop"
     }
 
-    fn post(
-        &mut self,
-        events: &[PlannedEvent],
-        mode: Mode,
-        target: Option<TargetBinding>,
-    ) -> Result<&'static str, String> {
-        if mode != Mode::Drive {
-            return input::ElementsOnly.post(events, mode, target);
-        }
+    fn send(&mut self, op: &Op) -> Result<(), String> {
         let s = &self.session;
         let handle = ObjectPath::from(&s.handle);
         let origin = s.stream.position.unwrap_or([0, 0]);
-        for op in input::ops(events)? {
-            match op {
-                Op::Motion { x, y } => s.notify(
-                    "NotifyPointerMotionAbsolute",
-                    &(
-                        &handle,
-                        Options::new(),
-                        s.stream.node,
-                        x - origin[0] as f64,
-                        y - origin[1] as f64,
-                    ),
-                )?,
-                Op::Button { button, press } => s.notify(
-                    "NotifyPointerButton",
-                    &(&handle, Options::new(), keysyms::evdev_button(button), press as u32),
-                )?,
-                Op::Scroll { x_button, count } => {
-                    let axis: u32 = if x_button >= 6 { 1 } else { 0 };
-                    let steps = if x_button == 4 || x_button == 6 {
-                        -(count as i32)
-                    } else {
-                        count as i32
-                    };
-                    s.notify("NotifyPointerAxisDiscrete", &(&handle, Options::new(), axis, steps))?
-                }
-                Op::Key { keysym, press } => s.notify(
-                    "NotifyKeyboardKeysym",
-                    &(&handle, Options::new(), keysym as i32, press as u32),
-                )?,
-                Op::Sleep { ms } => std::thread::sleep(std::time::Duration::from_millis(ms)),
+        match *op {
+            Op::Motion { x, y } => s.notify(
+                "NotifyPointerMotionAbsolute",
+                &(
+                    &handle,
+                    Options::new(),
+                    s.stream.node,
+                    x - origin[0] as f64,
+                    y - origin[1] as f64,
+                ),
+            ),
+            Op::Button { button, press } => s.notify(
+                "NotifyPointerButton",
+                &(&handle, Options::new(), keysyms::evdev_button(button), press as u32),
+            ),
+            Op::Scroll { x_button, count } => {
+                let axis: u32 = if x_button >= 6 { 1 } else { 0 };
+                let steps = if x_button == 4 || x_button == 6 {
+                    -(count as i32)
+                } else {
+                    count as i32
+                };
+                s.notify("NotifyPointerAxisDiscrete", &(&handle, Options::new(), axis, steps))
+            }
+            Op::Key { keysym, press } => s.notify(
+                "NotifyKeyboardKeysym",
+                &(&handle, Options::new(), keysym as i32, press as u32),
+            ),
+            Op::Sleep { ms } => {
+                std::thread::sleep(Duration::from_millis(ms));
+                Ok(())
             }
         }
-        Ok("hid-events")
     }
 }
 
@@ -603,4 +661,31 @@ pub fn start_tray_shortcuts(tx: Sender<monitor::ShortcutEvent>) -> Result<monito
         })?;
     }
     Ok(bound)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn options_and_the_restore_token() {
+        let opts = portal::device_options(&Ask {
+            remote: true,
+            persist: true,
+            restore_token: Some("t1".into()),
+            ..Ask::default()
+        });
+        let o = options("ff_1", &opts);
+        assert_eq!(o.get("handle_token"), Some(&Value::from("ff_1")));
+        assert_eq!(o.get("persist_mode"), Some(&Value::from(portal::PERSIST_UNTIL_REVOKED)));
+        assert_eq!(o.get("restore_token"), Some(&Value::from("t1")));
+
+        let mut results = HashMap::new();
+        assert_eq!(restore_token(&results), None, "the portal kept nothing");
+        results.insert(
+            "restore_token".to_string(),
+            OwnedValue::from(zbus::zvariant::Str::from("t2")),
+        );
+        assert_eq!(restore_token(&results).as_deref(), Some("t2"));
+    }
 }
