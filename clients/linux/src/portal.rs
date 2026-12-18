@@ -124,12 +124,18 @@ pub fn request_path(unique_name: &str, token: &str) -> String {
     format!("{OBJECT}/request/{sender}/{token}")
 }
 
+/// The user closed the portal's dialog (Response code 1).
+pub const CANCELLED: &str = "the user cancelled the portal dialog";
+/// The portal refused the request (Response code 2), for example a restore
+/// token it no longer honours.
+pub const REQUEST_FAILED: &str = "the portal request failed";
+
 /// Request.Response codes.
 pub fn response(code: u32) -> Result<(), String> {
     match code {
         0 => Ok(()),
-        1 => Err("the user cancelled the portal dialog".into()),
-        _ => Err("the portal request failed".into()),
+        1 => Err(CANCELLED.into()),
+        _ => Err(REQUEST_FAILED.into()),
     }
 }
 

@@ -266,16 +266,18 @@ pub fn on_own_thread_timed(
                 let _ = reply.send(known.lock().unwrap_or_else(PoisonError::into_inner).clone());
                 continue;
             }
-            if let Ask::Grab(..) = ask {
-                if matches!(source, Some(Err(_))) && grabbed.elapsed() >= new_task {
-                    source = None;
-                }
-                grabbed = Instant::now();
+            let grab = matches!(ask, Ask::Grab(..));
+            if grab && matches!(source, Some(Err(_))) && grabbed.elapsed() >= new_task {
+                source = None;
             }
-            if source.is_none() {
-                grabbed = Instant::now();
-            }
+            let opening = source.is_none();
             let source = source.get_or_insert_with(&mut open);
+            // Stamped once the open returned: the user may take a while to
+            // answer its dialog, and that wait is neither idle nor a gap
+            // between tasks.
+            if grab || opening {
+                grabbed = Instant::now();
+            }
             // A closed reply channel is an asker that gave up: nothing to do.
             match (source, ask) {
                 (Ok(s), Ask::Displays(reply)) => drop(reply.send(s.displays())),
@@ -662,6 +664,50 @@ mod tests {
         thread::sleep(gap * 2);
         assert!(refused.grab(1, &plan(0.0)).is_err());
         assert_eq!(tries.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_slow_dialog_is_neither_a_new_task_nor_idle() {
+        let gap = Duration::from_millis(100);
+        let tries = Arc::new(AtomicUsize::new(0));
+        let counted = tries.clone();
+        // The user takes longer than the gap to decline the dialog.
+        let mut declined = on_own_thread_timed(
+            Box::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                thread::sleep(gap * 2);
+                Err("the user said no".to_string())
+            }),
+            known(),
+            Duration::from_secs(60),
+            gap,
+        );
+        for _ in 0..4 {
+            assert!(declined.grab(1, &plan(0.0)).is_err());
+            thread::sleep(gap / 2);
+        }
+        assert_eq!(tries.load(Ordering::SeqCst), 1, "one dialog for the task's frames");
+
+        // The user takes longer than the idle time to accept it.
+        let idle = Duration::from_millis(100);
+        let (opens, open_now) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (counted, live) = (opens.clone(), open_now.clone());
+        let mut accepted = on_own_thread_timed(
+            Box::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                thread::sleep(idle * 2);
+                live.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(Counted(live.clone())) as Box<dyn Capture>)
+            }),
+            known(),
+            idle,
+            Duration::from_secs(3),
+        );
+        assert!(accepted.grab(1, &plan(0.0)).is_ok());
+        thread::sleep(idle / 2);
+        assert_eq!(open_now.load(Ordering::SeqCst), 1, "still open after its first frame");
+        assert!(accepted.grab(1, &plan(0.0)).is_ok());
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
     }
 
     #[test]

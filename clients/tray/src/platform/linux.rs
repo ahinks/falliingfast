@@ -17,7 +17,7 @@ use freefall_client_core::protocol::{DisplayInfo, Mode};
 use freefall_client_core::safety::{KillSwitch, UserEventKind};
 use freefall_linux::display::DisplayServer;
 use freefall_linux::monitor::{Shortcut, ShortcutEvent, Signal};
-use freefall_linux::portal::Ask;
+use freefall_linux::portal::{self, Ask};
 use freefall_linux::{portal_dbus, tray, x11};
 
 use super::{App, ByMode, Key, OnKey};
@@ -272,6 +272,8 @@ pub struct Portal {
     tokens: Mutex<PortalTokens>,
     /// Drive's input in the open full screen session.
     remote: Mutex<Option<Box<dyn Input + Send>>>,
+    /// The open app streams, by token key and instance.
+    live: Mutex<Vec<(String, TargetBinding)>>,
 }
 
 impl Portal {
@@ -283,6 +285,7 @@ impl Portal {
             drive_picked: AtomicBool::new(false),
             tokens: Mutex::new(tokens),
             remote: Mutex::new(None),
+            live: Mutex::new(Vec::new()),
         })
     }
 
@@ -342,7 +345,14 @@ impl Stream {
         self.close();
         let p = &self.portal;
         let remote = p.wants_remote(self.app);
-        let key = token_key(self.app.is_some(), self.name.as_deref(), remote);
+        // Another app of the same name has a stream open: its saved window is
+        // not this one's, so the picker shows and nothing is kept for the name.
+        let shared_name = |k: &String| {
+            lock(&p.live)
+                .iter()
+                .any(|(other, binding)| other == k && Some(*binding) != self.app)
+        };
+        let key = token_key(self.app.is_some(), self.name.as_deref(), remote).filter(|k| !shared_name(k));
         let token = key.as_deref().and_then(|k| lock(&p.tokens).get(k).map(str::to_string));
         let ask = |restore_token| Ask {
             private: self.app.is_some(),
@@ -360,8 +370,9 @@ impl Stream {
         };
         let opened = match (p.open)(&ask(token.clone()), self.app) {
             Ok(opened) => opened,
-            // Refused with the token: forget it, and show the dialog instead.
-            Err(_) if token.is_some() => {
+            // The portal refused the request with the token: forget it, and
+            // show the dialog instead. A cancel, or the bus failing, keeps it.
+            Err(e) if token.is_some() && e == portal::REQUEST_FAILED => {
                 keep(None);
                 (p.open)(&ask(None), self.app)?
             }
@@ -374,6 +385,9 @@ impl Stream {
             *lock(&p.remote) = opened.remote;
             p.pointer.watch(opened.cursor);
         }
+        if let (Some(app), Some(k)) = (self.app, token_key(true, self.name.as_deref(), false)) {
+            lock(&p.live).push((k, app));
+        }
         self.session = Some(Session {
             capture: opened.capture,
             remote,
@@ -382,11 +396,16 @@ impl Stream {
     }
 
     fn close(&mut self) {
-        if let Some(session) = self.session.take()
-            && session.remote
-        {
+        let Some(session) = self.session.take() else { return };
+        if session.remote {
             lock(&self.portal.remote).take();
             self.portal.pointer.watch(None);
+        }
+        if let (Some(app), Some(k)) = (self.app, token_key(true, self.name.as_deref(), false)) {
+            let mut live = lock(&self.portal.live);
+            if let Some(i) = live.iter().position(|(other, binding)| *other == k && *binding == app) {
+                live.remove(i);
+            }
         }
     }
 
@@ -542,6 +561,8 @@ mod tests {
         posts: Arc<AtomicUsize>,
         refuse_remote: Arc<AtomicBool>,
         refuse_tokens: Arc<AtomicBool>,
+        /// The next open fails so.
+        fail: Arc<Mutex<Option<String>>>,
     }
 
     impl FakePortal {
@@ -557,7 +578,10 @@ mod tests {
                     return Err("the user cancelled the portal dialog".into());
                 }
                 if ask.restore_token.is_some() && fake.refuse_tokens.load(Ordering::SeqCst) {
-                    return Err("the portal request failed".into());
+                    return Err(portal::REQUEST_FAILED.into());
+                }
+                if let Some(e) = fake.fail.lock().unwrap().take() {
+                    return Err(e);
                 }
                 fake.open.fetch_add(1, Ordering::SeqCst);
                 Ok(Opened {
@@ -688,6 +712,63 @@ mod tests {
             PortalTokens::load(Some(path)).get("screen"),
             Some("t2"),
             "the stale token is gone, the new choice kept"
+        );
+    }
+
+    #[test]
+    fn a_cancel_or_a_bus_failure_keeps_the_token() {
+        let path = token_file("kept");
+        let mut kept = PortalTokens::load(Some(path.clone()));
+        kept.set("screen", Some("good".into())).unwrap();
+        let fake = FakePortal::default();
+        let portal = Portal::new(
+            fake.opener(),
+            Arc::new(Pointer::new()),
+            false,
+            PortalTokens::load(Some(path.clone())),
+        );
+        for e in [portal::CANCELLED, "portal: the bus went away"] {
+            *fake.fail.lock().unwrap() = Some(e.to_string());
+            assert_eq!(portal.capture(None, None).err().as_deref(), Some(e));
+        }
+        assert_eq!(fake.asks().len(), 2, "no second dialog after a cancel");
+        assert_eq!(PortalTokens::load(Some(path)).get("screen"), Some("good"));
+    }
+
+    #[test]
+    fn two_apps_of_one_name_do_not_share_a_window() {
+        let path = token_file("same-name");
+        let mut kept = PortalTokens::load(Some(path.clone()));
+        kept.set("app:gedit", Some("first".into())).unwrap();
+        let fake = FakePortal::default();
+        let portal = Portal::new(
+            fake.opener(),
+            Arc::new(Pointer::new()),
+            false,
+            PortalTokens::load(Some(path.clone())),
+        );
+        let one = portal
+            .capture(Some(TargetBinding { pid: 1, start_time: 1 }), Some("gedit"))
+            .expect("open");
+        let two = portal
+            .capture(Some(TargetBinding { pid: 2, start_time: 2 }), Some("gedit"))
+            .expect("open");
+        let asks = fake.asks();
+        assert_eq!(asks[0].restore_token.as_deref(), Some("first"));
+        assert_eq!(asks[1].restore_token, None, "the second gedit gets the picker");
+        assert_eq!(
+            PortalTokens::load(Some(path.clone())).get("app:gedit"),
+            Some("t1"),
+            "the second's choice does not replace the first's"
+        );
+        drop((one, two));
+        let _again = portal
+            .capture(Some(TargetBinding { pid: 2, start_time: 2 }), Some("gedit"))
+            .expect("open");
+        assert_eq!(
+            fake.asks()[2].restore_token.as_deref(),
+            Some("t1"),
+            "alone again: the kept window"
         );
     }
 
