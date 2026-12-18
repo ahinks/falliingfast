@@ -58,6 +58,8 @@ class StreamTiming:
     # What the provider charged for this request, when it says so itself
     # (OpenRouter does). Never computed from a price table.
     cost_usd: float | None = None
+    # Part of input_tokens the provider served from its prompt cache, when it says so.
+    cached_input_tokens: int | None = None
 
     def mark_headers(self) -> None:
         if self.headers_at is None:

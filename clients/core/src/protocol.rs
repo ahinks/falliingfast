@@ -411,6 +411,14 @@ pub struct TaskUsage {
     pub output_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+    /// Part of `input_tokens` served from the provider's prompt cache, when it says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
+    /// Screenshots sent to a model over all calls, and their total pixels (when known).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_px: Option<u64>,
     pub elapsed_ms: u64,
     pub instant: bool,
     /// "dexter" or "vlm": the pointer lane that ran, if one did.
@@ -447,6 +455,12 @@ pub struct KindUsage {
     pub cost_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_px: Option<u64>,
 }
 
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.

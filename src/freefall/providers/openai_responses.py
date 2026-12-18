@@ -7,6 +7,7 @@ from dataclasses import asdict
 
 import httpx
 
+from ..usage import cached_tokens
 from .base import Frame, Message, ProviderError, StreamTiming
 
 
@@ -77,6 +78,7 @@ class OpenAIResponses:
                         usage = event["response"].get("usage") or {}
                         self.timing.input_tokens = usage.get("input_tokens")
                         self.timing.output_tokens = usage.get("output_tokens")
+                        self.timing.cached_input_tokens = cached_tokens(usage)
                         return
                     elif kind in (
                         "error",

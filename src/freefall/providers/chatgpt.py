@@ -47,6 +47,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Sequence
 
 from .. import __version__
+from ..usage import cached_tokens
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 TOOL_NAME = "freefall_commands"
@@ -833,6 +834,7 @@ class ChatGPTProvider:
                     last = (params.get("tokenUsage") or {}).get("last") or {}
                     self.timing.input_tokens = last.get("inputTokens", self.timing.input_tokens)
                     self.timing.output_tokens = last.get("outputTokens", self.timing.output_tokens)
+                    self.timing.cached_input_tokens = cached_tokens(last) or self.timing.cached_input_tokens
                 elif method == "error" and not params.get("willRetry"):
                     err = params.get("error") or {}
                     raise ProviderError(f"Codex error: {str(err.get('message') or 'unknown')[:200]}")

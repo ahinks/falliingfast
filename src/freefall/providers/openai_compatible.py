@@ -10,6 +10,7 @@ from ..commands import model_space
 from ..config import _is_loopback
 from ..redact import redact
 from ._http import sse_json
+from ..usage import cached_tokens
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 OLLAMA_PORT = 11434
@@ -110,6 +111,7 @@ class OpenAICompatibleProvider:
         """Copy the stream's `usage` object into `self.timing`."""
         self.timing.input_tokens = usage.get("prompt_tokens")
         self.timing.output_tokens = usage.get("completion_tokens")
+        self.timing.cached_input_tokens = cached_tokens(usage)
 
 
 def is_ollama(vendor: str, base_url: str) -> bool:

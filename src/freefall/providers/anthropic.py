@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import AsyncIterator, Sequence
 
 from ._http import sse_json
+from ..usage import cached_tokens
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 API_VERSION = "2023-06-01"
@@ -68,6 +69,7 @@ class AnthropicProvider:
             elif kind == "message_start":
                 usage = ev.get("message", {}).get("usage", {})
                 self.timing.input_tokens = usage.get("input_tokens")
+                self.timing.cached_input_tokens = cached_tokens(usage)
             elif kind == "message_delta":
                 self.timing.output_tokens = ev.get("usage", {}).get("output_tokens")
             elif kind == "error":

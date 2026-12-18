@@ -6,6 +6,7 @@ import re
 from typing import AsyncIterator, Sequence
 
 from ._http import sse_json
+from ..usage import cached_tokens
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 
@@ -104,6 +105,7 @@ class GeminiProvider:
                     if usage:
                         self.timing.input_tokens = usage.get("promptTokenCount")
                         self.timing.output_tokens = usage.get("candidatesTokenCount")
+                        self.timing.cached_input_tokens = cached_tokens(usage)
             except ProviderError as exc:
                 # Some models reject a thinking setting with HTTP 400; drop it once and retry.
                 if self.thinking and not yielded and "HTTP 400" in str(exc):

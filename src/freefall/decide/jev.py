@@ -83,7 +83,7 @@ class JevDecider:
                 return answers(questions, rows, self.name, start)
         finally:
             if usage is not None:  # the request was sent: counted even when it failed
-                usage.record_reported("decider", reply.get("usage") if isinstance(reply, dict) else None)
+                usage.record_reported("decider", reply.get("usage") if isinstance(reply, dict) else None, images)
 
 
 def create(model, config):

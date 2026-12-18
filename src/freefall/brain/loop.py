@@ -878,7 +878,7 @@ class Brain:
             raise
         finally:
             # Counted even when the stream failed or was cancelled: the call was made.
-            self.usage.add_call(getattr(self.provider, "timing", None))
+            self.usage.add_call(getattr(self.provider, "timing", None), images)
             if replan_task:
                 replan_task.cancel()
             aclose = getattr(stream, "aclose", None)

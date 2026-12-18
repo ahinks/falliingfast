@@ -20,6 +20,7 @@ from typing import Any, AsyncIterator, Sequence
 from ..commands import quote
 from ..redact import redact
 from ._http import sse_json
+from ..usage import cached_tokens
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 from .openai_compatible import OpenAICompatibleProvider
 
@@ -124,6 +125,7 @@ class VercelProvider(OpenAICompatibleProvider):
             if usage:
                 self.timing.input_tokens = usage.get("prompt_tokens")
                 self.timing.output_tokens = usage.get("completion_tokens")
+                self.timing.cached_input_tokens = cached_tokens(usage)
         for _, call in sorted(calls.items()):
             if call["name"]:
                 self.timing.mark_token()

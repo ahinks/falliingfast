@@ -133,7 +133,7 @@ class StructuredDecider:
             ]
         finally:
             if usage is not None:  # counted even when the stream failed or was cancelled
-                usage.record_timing("decider", getattr(self.provider, "timing", None))
+                usage.record_timing("decider", getattr(self.provider, "timing", None), images)
         raw = "".join(chunks).strip()
         if raw.startswith("```") and raw.endswith("```"):
             raw = raw[3:-3].removeprefix("json").strip()

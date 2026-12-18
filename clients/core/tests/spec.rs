@@ -267,6 +267,23 @@ fn parses_usage_by_kind() {
     assert_eq!((stt.calls, stt.audio_s, stt.input_tokens), (1, Some(2.4), None));
     assert_eq!(u.by_kind["decider"].audio_s, None);
     keys_fit(&spec(), "TaskUpdated", &t);
+    // Cache and image numbers are optional, per kind and in the totals.
+    let env = json!({"type": "task.updated", "id": "e", "session": "s", "ts": 1.0, "data": {
+        "task_id": 3, "state": "done", "title": "t",
+        "usage": {"model_calls": 2, "input_tokens": 5000, "output_tokens": 300, "cached_input_tokens": 4200,
+                  "images": 2, "image_px": 1966080, "elapsed_ms": 9, "instant": false, "scope": ["planner"],
+                  "by_kind": {"planner": {"calls": 2, "input_tokens": 5000, "output_tokens": 300,
+                                          "cached_input_tokens": 4200, "images": 2, "image_px": 1966080}}}}});
+    let Ok(BrainEvent::TaskUpdated(t)) = BrainEvent::parse(&env.to_string()) else {
+        panic!("not a task update")
+    };
+    let u = t.usage.clone().expect("usage");
+    assert_eq!(
+        (u.cached_input_tokens, u.images, u.image_px),
+        (Some(4200), Some(2), Some(1966080))
+    );
+    assert_eq!(u.by_kind["planner"].cached_input_tokens, Some(4200));
+    keys_fit(&spec(), "TaskUpdated", &t);
     // An older brain sends neither field: both stay empty and are not written back.
     let env = json!({"type": "task.updated", "id": "e", "session": "s", "ts": 1.0, "data": {
         "task_id": 3, "state": "done", "title": "t",
@@ -276,6 +293,7 @@ fn parses_usage_by_kind() {
     };
     let u = t.usage.expect("usage");
     assert!(u.by_kind.is_empty() && u.modality.is_none());
+    assert!(u.cached_input_tokens.is_none() && u.images.is_none() && u.image_px.is_none());
     let wire = serde_json::to_value(&u).unwrap();
     assert!(wire.get("by_kind").is_none() && wire.get("modality").is_none());
 }

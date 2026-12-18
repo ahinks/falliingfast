@@ -23,6 +23,7 @@ from ..config import Config
 from ..providers import _http
 from ..providers.base import ProviderError
 from ..providers.openai_compatible import OLLAMA_THINK_OFF, create
+from ..usage import cached_tokens
 from .dexter import PointerError, PointResult
 
 MAX_TOKENS = 60
@@ -149,15 +150,17 @@ class VlmPointer:
         if should_stop():
             return PointResult("stopped", "interrupted")
         t0 = time.perf_counter()
+        sent = dict(images=1, image_px=frame.width * frame.height)
         try:
             text, usage = await self.ask(frame, instruction)
         except ProviderError as exc:
             # The request was sent: it counts as a model call (tokens unknown).
-            return PointResult("error", str(exc)[:300], model_calls=1)
+            return PointResult("error", str(exc)[:300], model_calls=1, **sent)
         except Exception as exc:
-            return PointResult("error", f"vision model request: {type(exc).__name__}", model_calls=1)
+            return PointResult("error", f"vision model request: {type(exc).__name__}", model_calls=1, **sent)
         ms = (time.perf_counter() - t0) * 1000
-        result = PointResult("error", steps=1, step_ms=[ms], inference_ms=[ms], setup_ms=0.0, model_calls=1)
+        result = PointResult("error", steps=1, step_ms=[ms], inference_ms=[ms], setup_ms=0.0, model_calls=1, **sent)
+        result.cached_input_tokens = cached_tokens(usage)
         result.input_tokens = _number(usage.get("prompt_tokens"))
         result.output_tokens = _number(usage.get("completion_tokens"))
         result.cost_usd = _number(usage.get("cost"))

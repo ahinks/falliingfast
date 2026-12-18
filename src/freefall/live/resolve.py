@@ -234,7 +234,7 @@ class ProviderGrounder:
                 text += chunk
         finally:
             if usage is not None:  # counted even when the stream failed or was cancelled
-                usage.record_timing("grounder", getattr(self.provider, "timing", None))
+                usage.record_timing("grounder", getattr(self.provider, "timing", None), [frame])
         t = getattr(self.provider, "timing", None)
         self.input_tokens += getattr(t, "input_tokens", 0) or 0
         self.output_tokens += getattr(t, "output_tokens", 0) or 0

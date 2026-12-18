@@ -63,6 +63,9 @@ class PointResult:
     input_tokens: int | None = None
     output_tokens: int | None = None
     cost_usd: float | None = None
+    cached_input_tokens: int | None = None
+    images: int = 0  # frames sent to the pointer's model, and their total pixels
+    image_px: int | None = None
 
     def summary(self) -> str:
         s = f"pointer {self.status}"

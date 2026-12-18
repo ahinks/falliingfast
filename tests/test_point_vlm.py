@@ -222,6 +222,7 @@ def test_vlm_call_usage_is_counted_when_reported_and_left_unknown_when_not(endpo
     usage.add_pointer_result(result)
     assert (usage.model_calls, usage.input_tokens, usage.output_tokens, usage.cost_usd) == (1, 900, 12, 0.0004)
     assert usage.pointer_counted
+    assert usage.by_kind["pointer"].images == 1 and usage.by_kind["pointer"].image_px > 0  # the frame it was sent
 
     endpoint('{"x": 5, "y": 6}')  # no usage object
     result, _ = asyncio.run(run(pointer()))

@@ -6,6 +6,7 @@ import asyncio
 from typing import Any, Sequence
 
 from ..types import Frame
+from ..usage import image_stats
 from .base import Answer, Question
 
 
@@ -29,7 +30,7 @@ class FakeDecider:
         usage=None,
     ) -> list[Answer]:
         if usage is not None:
-            usage.record("decider", **self.reported)
+            usage.record("decider", **self.reported, **image_stats(images))
         self.calls.append({"questions": [q.name for q in questions], "text": text, "images": len(images)})
         if self.delay_s:
             await asyncio.sleep(self.delay_s)

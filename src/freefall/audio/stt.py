@@ -30,7 +30,7 @@ import httpx
 
 from ..config import Config, split_spec
 from ..providers._http import _safe_error_text, client
-from ..usage import UsageSink, reported_tokens
+from ..usage import UsageSink, reported
 
 LOCAL_VENDOR = "whisper-local"
 LOCAL_RATE = 16000  # what Whisper models take; resampling here keeps the server simple
@@ -314,12 +314,11 @@ def pcm_seconds(pcm: bytes, rate: int) -> float:
     return len(pcm) / (2 * rate) if rate > 0 else 0.0
 
 
-def _count(usage: UsageSink | None, pcm: bytes, rate: int, reported) -> None:
+def _count(usage: UsageSink | None, pcm: bytes, rate: int, reported_by_provider_usage) -> None:
     """One answered transcription: its audio seconds, and the tokens or cost the
     provider reported (a duration-billed `usage` carries neither)."""
     if usage is not None:
-        i, o, c = reported_tokens(reported)
-        usage.record("stt", input_tokens=i, output_tokens=o, cost_usd=c, audio_s=pcm_seconds(pcm, rate))
+        usage.record("stt", **reported(reported_by_provider_usage), audio_s=pcm_seconds(pcm, rate))
 
 
 class DeepSeekTranscription:

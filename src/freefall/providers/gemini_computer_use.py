@@ -18,6 +18,7 @@ from typing import Any, AsyncIterator, Mapping, Sequence
 from ..act.keys import normalize_key
 from ..commands import MAX_TYPE_CHARS, MAX_WAIT_MS
 from ._http import sse_json
+from ..usage import cached_tokens
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 from .gemini import default_thinking
 
@@ -499,6 +500,8 @@ class GeminiComputerUseProvider:
                     if isinstance(usage, Mapping):
                         if usage.get("promptTokenCount") is not None:
                             self.timing.input_tokens = usage.get("promptTokenCount")
+                        if (cached := cached_tokens(dict(usage))) is not None:
+                            self.timing.cached_input_tokens = cached
                         if usage.get("candidatesTokenCount") is not None:
                             self.timing.output_tokens = usage.get("candidatesTokenCount")
 

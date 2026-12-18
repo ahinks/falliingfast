@@ -386,3 +386,78 @@ def test_by_kind_sums_to_the_totals():
     assert "partial" not in wire
     u.record("decider")  # a call that reported nothing: totals are a lower bound
     assert u.wire(10, False)["partial"] is True
+
+
+# ------------------------------------------------ cached input tokens and images
+
+
+def test_cached_input_tokens_are_read_from_each_providers_spelling():
+    from freefall.usage import cached_tokens
+
+    assert cached_tokens({"prompt_tokens": 9, "prompt_tokens_details": {"cached_tokens": 6}}) == 6  # OpenAI, OpenRouter
+    assert cached_tokens({"input_tokens": 9, "input_tokens_details": {"cached_tokens": 5}}) == 5  # Responses API
+    assert cached_tokens({"input_tokens": 3, "cache_read_input_tokens": 800}) == 800  # Anthropic
+    assert cached_tokens({"promptTokenCount": 9, "cachedContentTokenCount": 7}) == 7  # Gemini
+    assert cached_tokens({"inputTokens": 9, "cachedInputTokens": 4}) == 4  # Codex
+    assert cached_tokens({"prompt_tokens": 9}) is None  # not reported: unknown, not zero
+    assert cached_tokens({"prompt_tokens_details": {"cached_tokens": "many"}}) is None
+    assert cached_tokens(None) is None
+
+
+def test_providers_carry_the_cache_numbers_they_report():
+    from freefall.providers.openai_compatible import OpenAICompatibleProvider
+
+    p = OpenRouterProvider("some/model", "key", "http://x")
+    p.timing = StreamTiming()
+    p.read_usage({"prompt_tokens": 100, "completion_tokens": 3, "prompt_tokens_details": {"cached_tokens": 64}})
+    assert p.timing.cached_input_tokens == 64
+    p.timing = StreamTiming()
+    p.read_usage({"prompt_tokens": 100, "completion_tokens": 3})
+    assert p.timing.cached_input_tokens is None
+    assert issubclass(OpenRouterProvider, OpenAICompatibleProvider)
+
+
+def test_cached_tokens_and_images_are_counted_per_kind_and_in_the_totals():
+    from freefall.types import Frame
+    from freefall.usage import image_stats
+
+    u = UsageSink()
+    shots = [Frame(b"x", 1280, 800, 0.0), Frame(b"x", 640, 400, 0.0)]
+    u.add_call(SimpleNamespace(input_tokens=1000, output_tokens=5, cached_input_tokens=800, cost_usd=None), shots)
+    u.add_call(SimpleNamespace(input_tokens=1000, output_tokens=5, cached_input_tokens=None, cost_usd=None), shots[:1])
+    u.record("decider", input_tokens=50, output_tokens=2, cached_input_tokens=10, images=1, image_px=100)
+    u.record("stt", audio_s=1.0)  # no images, no cache numbers
+    wire = u.wire(1, False)
+    planner = wire["by_kind"]["planner"]
+    assert planner["cached_input_tokens"] == 800  # the call that did not say adds nothing
+    assert (planner["images"], planner["image_px"]) == (3, 1280 * 800 * 2 + 640 * 400)
+    assert "cached_input_tokens" not in wire["by_kind"]["stt"] and "images" not in wire["by_kind"]["stt"]
+    assert wire["cached_input_tokens"] == 810 and wire["images"] == 4
+    assert wire["image_px"] == planner["image_px"] + 100
+    # Unknown stays unknown: nothing reported, nothing written.
+    bare = UsageSink()
+    bare.add_call(SimpleNamespace(input_tokens=1, output_tokens=1, cost_usd=None))
+    assert not {"cached_input_tokens", "images", "image_px"} & bare.wire(1, False).keys()
+    # A frame that does not say its size gives a count but no pixels.
+    odd = UsageSink()
+    odd.record("grounder", input_tokens=1, output_tokens=1, **image_stats([object()]))
+    assert odd.wire(1, False)["by_kind"]["grounder"] == {"calls": 1, "input_tokens": 1, "output_tokens": 1, "images": 1}
+
+
+def test_decider_and_grounder_calls_report_the_images_they_were_sent(monkeypatch):
+    from freefall.types import Frame
+
+    frame = Frame(b"\xff\xd8jpeg", 100, 50, 0.0)
+    sink = UsageSink()
+    asyncio.run(
+        StructuredDecider(AnswerProvider(input_tokens=40, output_tokens=6, cached_input_tokens=30)).decide(
+            [step_done()], images=[frame, frame], usage=sink
+        )
+    )
+    k = sink.by_kind["decider"]
+    assert (k.cached_input_tokens, k.images, k.image_px) == (30, 2, 10000)
+    sink = UsageSink()
+    brain, *_ = make_brain('click 10 10\ndone "ok"\n', FakeDecider({"risk": 0}))
+    brain.usage = sink
+    asyncio.run(brain.run("test"))
+    assert sink.by_kind["planner"].images >= 1 and sink.by_kind["planner"].image_px > 0

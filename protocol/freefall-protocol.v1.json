@@ -443,6 +443,9 @@
         "input_tokens": {"type": "integer", "minimum": 0},
         "output_tokens": {"type": "integer", "minimum": 0},
         "cost_usd": {"type": "number", "minimum": 0},
+        "cached_input_tokens": {"type": "integer", "minimum": 0, "description": "Part of the input the provider served from its prompt cache, when it says so."},
+        "images": {"type": "integer", "minimum": 1, "description": "Screenshots sent to a model, over all calls."},
+        "image_px": {"type": "integer", "minimum": 0, "description": "Total pixels of those screenshots, when every one said its size."},
         "elapsed_ms": {"type": "integer", "minimum": 0},
         "instant": {"type": "boolean"},
         "pointer": {"enum": ["dexter", "vlm"]},
@@ -464,9 +467,12 @@
         "input_tokens": {"type": "integer", "minimum": 0},
         "output_tokens": {"type": "integer", "minimum": 0},
         "cost_usd": {"type": "number", "minimum": 0},
-        "audio_s": {"type": "number", "minimum": 0}
+        "audio_s": {"type": "number", "minimum": 0},
+        "cached_input_tokens": {"type": "integer", "minimum": 0},
+        "images": {"type": "integer", "minimum": 1},
+        "image_px": {"type": "integer", "minimum": 0}
       },
-      "examples": [{"calls": 1, "audio_s": 2.4}]
+      "examples": [{"calls": 1, "audio_s": 2.4}, {"calls": 2, "input_tokens": 5000, "output_tokens": 300, "cached_input_tokens": 4200, "images": 2, "image_px": 1966080}]
     },
     "ClockReport": {
       "x-events": ["clock.report"], "x-direction": "brain-to-client", "x-swift": "ClockReport",

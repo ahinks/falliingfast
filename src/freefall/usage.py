@@ -20,17 +20,45 @@ def _number(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def reported_tokens(usage) -> tuple[int | None, int | None, float | None]:
-    """Input tokens, output tokens and cost out of a provider's `usage` object
-    (OpenAI, OpenRouter or Gemini spelling); anything not a number is None."""
+def cached_tokens(usage) -> int | None:
+    """Input tokens the provider served from its prompt cache, out of a `usage`
+    object: OpenAI/OpenRouter/Vercel `prompt_tokens_details.cached_tokens`,
+    Responses `input_tokens_details.cached_tokens`, Anthropic
+    `cache_read_input_tokens`, Gemini `cachedContentTokenCount`, Codex
+    `cachedInputTokens`. None when the provider does not say."""
     if not isinstance(usage, dict):
-        return None, None, None
+        return None
+    for key in ("cache_read_input_tokens", "cachedContentTokenCount", "cachedInputTokens"):
+        if _number(usage.get(key)):
+            return usage[key]
+    for key in ("prompt_tokens_details", "input_tokens_details"):
+        details = usage.get(key)
+        if isinstance(details, dict) and _number(details.get("cached_tokens")):
+            return details["cached_tokens"]
+    return None
+
+
+def reported(usage) -> dict:
+    """`record()` keyword numbers out of a provider's `usage` object (OpenAI,
+    OpenRouter, Anthropic or Gemini spelling); anything not a number is None."""
+    if not isinstance(usage, dict):
+        return {}
     pick = lambda *keys: next((usage[k] for k in keys if _number(usage.get(k))), None)  # noqa: E731
-    return (
-        pick("input_tokens", "prompt_tokens", "promptTokenCount"),
-        pick("output_tokens", "completion_tokens", "candidatesTokenCount"),
-        pick("cost", "cost_usd"),
+    return dict(
+        input_tokens=pick("input_tokens", "prompt_tokens", "promptTokenCount"),
+        output_tokens=pick("output_tokens", "completion_tokens", "candidatesTokenCount"),
+        cost_usd=pick("cost", "cost_usd"),
+        cached_input_tokens=cached_tokens(usage),
     )
+
+
+def image_stats(images) -> dict:
+    """`record()` keywords for the frames sent with a call: how many, and their
+    total pixels (None when a frame does not say its size)."""
+    images = list(images or ())
+    sizes = [(getattr(f, "width", None), getattr(f, "height", None)) for f in images]
+    known = all(_number(w) and _number(h) for w, h in sizes)
+    return dict(images=len(images), image_px=sum(w * h for w, h in sizes) if images and known else None)
 
 
 @dataclass
@@ -40,12 +68,17 @@ class KindUsage:
     output_tokens: int | None = None
     cost_usd: float | None = None
     audio_s: float | None = None
+    cached_input_tokens: int | None = None  # part of the input served from the provider's cache
+    images: int = 0  # screenshots sent to the model
+    image_px: int | None = None  # their total pixels, when every frame said its size
 
     def wire(self) -> dict:
         out: dict = {"calls": self.calls}
-        for field in ("input_tokens", "output_tokens", "cost_usd", "audio_s"):
+        for field in ("input_tokens", "output_tokens", "cached_input_tokens", "cost_usd", "audio_s", "image_px"):
             if (value := getattr(self, field)) is not None:
                 out[field] = value
+        if self.images:
+            out["images"] = self.images
         return out
 
 
@@ -65,6 +98,9 @@ class UsageSink:
         output_tokens=None,
         cost_usd=None,
         audio_s=None,
+        cached_input_tokens=None,
+        images: int = 0,
+        image_px=None,
     ) -> None:
         """One finished model call (or `calls` of them) of this kind. Speech to
         text is measured in audio seconds: its tokens are optional, so a call
@@ -80,27 +116,32 @@ class UsageSink:
             ("output_tokens", output_tokens),
             ("cost_usd", cost_usd),
             ("audio_s", audio_s),
+            ("cached_input_tokens", cached_input_tokens),
+            ("image_px", image_px),
         ):
             if _number(value):
                 setattr(k, field, (getattr(k, field) or 0) + value)
+        k.images += max(0, int(images))
 
-    def record_timing(self, kind: str, timing) -> None:
-        """A finished provider call; `timing` is its StreamTiming (or None)."""
+    def record_timing(self, kind: str, timing, images=()) -> None:
+        """A finished provider call; `timing` is its StreamTiming (or None);
+        `images`: the frames it was sent."""
         self.record(
             kind,
             input_tokens=getattr(timing, "input_tokens", None),
             output_tokens=getattr(timing, "output_tokens", None),
             cost_usd=getattr(timing, "cost_usd", None),
+            cached_input_tokens=getattr(timing, "cached_input_tokens", None),
+            **image_stats(images),
         )
 
-    def record_reported(self, kind: str, usage) -> None:
+    def record_reported(self, kind: str, usage, images=()) -> None:
         """A finished call whose response carried a `usage` object (or none)."""
-        i, o, c = reported_tokens(usage)
-        self.record(kind, input_tokens=i, output_tokens=o, cost_usd=c)
+        self.record(kind, **reported(usage), **image_stats(images))
 
-    def add_call(self, timing) -> None:
+    def add_call(self, timing, images=()) -> None:
         """One finished planner call; `timing` is the provider's StreamTiming (or None)."""
-        self.record_timing("planner", timing)
+        self.record_timing("planner", timing, images)
 
     def add_pointer_result(self, result) -> None:
         """The pointer lane's own model call (vlm), as its endpoint reported it.
@@ -114,6 +155,9 @@ class UsageSink:
             input_tokens=getattr(result, "input_tokens", None),
             output_tokens=getattr(result, "output_tokens", None),
             cost_usd=getattr(result, "cost_usd", None),
+            cached_input_tokens=getattr(result, "cached_input_tokens", None),
+            images=getattr(result, "images", 0),
+            image_px=getattr(result, "image_px", None),
         )
 
     def note_pointer(self, name: str) -> None:
@@ -131,6 +175,9 @@ class UsageSink:
                 output_tokens=k.output_tokens,
                 cost_usd=k.cost_usd,
                 audio_s=k.audio_s,
+                cached_input_tokens=k.cached_input_tokens,
+                images=k.images,
+                image_px=k.image_px,
             )
         self.partial = self.partial or other.partial
         if other.modality == "voice":
@@ -148,6 +195,9 @@ class UsageSink:
     input_tokens = property(lambda self: self._total("input_tokens"))
     output_tokens = property(lambda self: self._total("output_tokens"))
     cost_usd = property(lambda self: self._total("cost_usd"))
+    cached_input_tokens = property(lambda self: self._total("cached_input_tokens"))
+    image_px = property(lambda self: self._total("image_px"))
+    images = property(lambda self: sum(k.images for k in self.by_kind.values()))
 
     @property
     def scope(self) -> list[str]:
@@ -167,9 +217,11 @@ class UsageSink:
             out["by_kind"] = {kind: self.by_kind[kind].wire() for kind in self.scope}
         if self.partial:
             out["partial"] = True
-        for field in ("input_tokens", "output_tokens", "cost_usd", "pointer"):
+        for field in ("input_tokens", "output_tokens", "cached_input_tokens", "cost_usd", "image_px", "pointer"):
             if (value := getattr(self, field)) is not None:
                 out[field] = value
+        if self.images:
+            out["images"] = self.images
         return out
 
 
