@@ -6,3 +6,6 @@
 0a590036a420244856653cba50c8406faf0746b0:clients/tray/src/brain.rs:generic-api-key:380
 0a590036a420244856653cba50c8406faf0746b0:clients/tray/src/brain.rs:generic-api-key:381
 0a590036a420244856653cba50c8406faf0746b0:clients/tray/tests/brain.rs:generic-api-key:173
+# tests/test_pointer_time.py: "dx-secret-0123456789" is a made-up Dexter test key.
+1ee73cfe7c91930c4c262c1220d59c044af7dacb:tests/test_pointer_time.py:generic-api-key:76
+6bd109a2bade288f4512c98b260c0080338bbc5e:tests/test_pointer_time.py:generic-api-key:76
