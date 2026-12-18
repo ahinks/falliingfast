@@ -26,7 +26,7 @@ use freefall_client_core::runner::FAKE_TARGET;
 use freefall_client_core::safety::ConfirmPolicy;
 
 use crate::assistant::{AssistantHandle, Notify, TookOver, leased_backends};
-use crate::brain::BrainSupervisor;
+use crate::brain::{BrainError, BrainSupervisor};
 use crate::capture::{self, Captures, KnownDisplays, OpenSource};
 use crate::lease::{Lease, shared_input};
 use crate::platform::{self, App, NoInput};
@@ -120,6 +120,7 @@ pub fn launch(backends: Backends) -> Launch {
             Some(path) => Settings::load(&path).map_err(|e| Offline {
                 message: format!("Settings could not be read: {e}"),
                 opens_settings: true,
+                missing_key: false,
             })?,
             None => Settings::default(),
         };
@@ -132,6 +133,15 @@ pub fn launch_with(backends: Backends, brain: BrainSupervisor, settings: Setting
     Box::new(move |notify, screens| start(backends, brain, settings, notify, screens))
 }
 
+/// Why the brain is not up, for the popover and Settings.
+fn offline(e: BrainError) -> Offline {
+    Offline {
+        message: e.to_string(),
+        opens_settings: e.opens_settings(),
+        missing_key: matches!(e, BrainError::MissingKey(_)),
+    }
+}
+
 fn start(
     backends: Backends,
     mut brain: BrainSupervisor,
@@ -139,10 +149,7 @@ fn start(
     notify: Notify,
     screens: Vec<DisplayInfo>,
 ) -> Result<Started, Offline> {
-    let url = brain.ensure(&settings).map_err(|e| Offline {
-        message: e.to_string(),
-        opens_settings: e.opens_settings(),
-    })?;
+    let url = brain.ensure(&settings).map_err(offline)?;
     let lease = Arc::new(Mutex::new(Lease::new()));
     // Where Drive leaves the pointer, for Wayland's takeover watch.
     let pointer = Pointer::shared();
@@ -183,6 +190,7 @@ fn start(
     let assistants = crate::ui::Assistants::new(Mode::DryRun, lease, spawn).map_err(|message| Offline {
         message,
         opens_settings: false,
+        missing_key: false,
     })?;
     let brain = Arc::new(Mutex::new(brain));
     Ok(Started {
@@ -211,6 +219,17 @@ fn start(
 mod tests {
     use super::*;
     use crate::ui::Target;
+
+    #[test]
+    fn a_missing_key_is_flagged_by_its_kind_not_by_its_words() {
+        let missing = offline(BrainError::MissingKey("OpenRouter".into()));
+        assert!(missing.missing_key && missing.opens_settings);
+        // Words that look the same are not a missing key.
+        let other = offline(BrainError::DidNotStart(
+            "Add your OpenRouter key in Settings to start Freefall.".into(),
+        ));
+        assert!(!other.missing_key);
+    }
 
     #[test]
     fn sessions_name_the_tray_and_its_platform_and_ask_before_risky_steps() {

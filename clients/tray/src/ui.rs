@@ -1163,6 +1163,9 @@ pub struct Started {
 pub struct Offline {
     pub message: String,
     pub opens_settings: bool,
+    /// The provider's key is missing: Settings says so for whichever
+    /// provider is chosen, until it has its key.
+    pub missing_key: bool,
 }
 
 /// Starts the brain and the first assistant, off the GUI thread (starting a
@@ -1559,7 +1562,7 @@ impl qobject::AssistantsModel {
                         model.as_mut().rust_mut().starting = false;
                         // A missing key is said for whichever provider is chosen
                         // (and goes once its key is saved); anything else as it is.
-                        if offline.opens_settings && crate::brain::is_missing_key_copy(&offline.message) {
+                        if offline.missing_key {
                             model.as_mut().rust_mut().controller.expect_a_key();
                         } else {
                             model.as_mut().rust_mut().controller.say(&offline.message);
