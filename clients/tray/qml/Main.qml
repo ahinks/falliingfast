@@ -153,6 +153,7 @@ Window {
         targetName: backend.targetName
         driveConsent: backend.driveConsent
         drivePlatform: backend.drivePlatform
+        typingStopsDrive: desktop.typingStopsDrive()
         refusal: backend.refusal
         headline: backend.headline
         headlineTone: backend.headlineTone
@@ -167,6 +168,7 @@ Window {
         onSubmitted: text => backend.submit(text)
         onModePicked: mode => backend.setMode(mode)
         onDriveLockedPicked: backend.driveLocked()
+        onDriveConsentGiven: backend.giveDriveConsent()
         onPrivateToggled: on => backend.setPrivate(on)
         onChooseTarget: backend.listApps()
         onStopRequested: aid => backend.stop(aid)

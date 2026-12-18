@@ -9,7 +9,7 @@
 //! assistants cost nothing.
 
 use std::collections::HashMap;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -181,8 +181,15 @@ impl Captures {
 
 // ------------------------------------------------------------------ a source on its own thread
 
-/// Opens a capture source on the thread that makes it.
-pub type OpenSource = Box<dyn FnOnce() -> Result<Box<dyn Capture>, String> + Send>;
+/// Opens a capture source on the thread that makes it, each time a task
+/// needs it after it closed.
+pub type OpenSource = Box<dyn FnMut() -> Result<Box<dyn Capture>, String> + Send>;
+
+/// A source nothing asked of for this long closes: no task has run for a
+/// minute (a running task grabs every tick). On Wayland that ends the portal
+/// session, so the recording indicator goes off; the next task opens it
+/// again, without a dialog thanks to the portal's restore token.
+pub const IDLE_CLOSE: Duration = Duration::from_secs(60);
 
 enum Ask {
     Displays(Sender<Vec<DisplayInfo>>),
@@ -202,24 +209,41 @@ pub type KnownDisplays = Arc<Mutex<Vec<DisplayInfo>>>;
 /// first needs it (a grab, the windows, a display's bounds); until then a
 /// session's start gets the `known` displays, so connecting an assistant
 /// never opens it. Whoever asks while it opens waits; a source that failed
-/// to open answers every grab with its error. The thread sleeps between
-/// asks and ends with the last handle.
+/// to open answers every grab with its error. After [`IDLE_CLOSE`] without
+/// an ask it closes (a failed one is forgotten), and the next task opens it
+/// again. The thread sleeps between asks and ends with the last handle.
 pub fn on_own_thread(open: OpenSource, known: KnownDisplays) -> Box<dyn Capture + Send> {
+    on_own_thread_closing(open, known, IDLE_CLOSE)
+}
+
+/// As `on_own_thread`, closing after `idle` (tests).
+pub fn on_own_thread_closing(mut open: OpenSource, known: KnownDisplays, idle: Duration) -> Box<dyn Capture + Send> {
     let (tx, rx) = channel::<Ask>();
     let serve = move || {
-        let mut open = Some(open);
         let mut source: Option<Result<Box<dyn Capture>, String>> = None;
-        for ask in rx {
+        loop {
+            // Closed: sleep until asked. Open: until asked or idle too long.
+            let ask = match &source {
+                None => match rx.recv() {
+                    Ok(ask) => ask,
+                    Err(_) => return,
+                },
+                Some(_) => match rx.recv_timeout(idle) {
+                    Ok(ask) => ask,
+                    Err(RecvTimeoutError::Timeout) => {
+                        source = None;
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return,
+                },
+            };
             if let Ask::Displays(reply) = &ask
                 && source.is_none()
             {
                 let _ = reply.send(known.lock().unwrap_or_else(PoisonError::into_inner).clone());
                 continue;
             }
-            let source = source.get_or_insert_with(|| match open.take() {
-                Some(open) => open(),
-                None => Err("the capture could not open".into()),
-            });
+            let source = source.get_or_insert_with(&mut open);
             // A closed reply channel is an asker that gave up: nothing to do.
             match (source, ask) {
                 (Ok(s), Ask::Displays(reply)) => drop(reply.send(s.displays())),
@@ -514,6 +538,80 @@ mod tests {
                 Err("the user said no".to_string())
             );
         }
+    }
+
+    /// A source that counts how many are open.
+    struct Counted(Arc<AtomicUsize>);
+
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Capture for Counted {
+        fn displays(&self) -> Vec<DisplayInfo> {
+            Vec::new()
+        }
+        fn display_bounds(&self, _display: u32) -> Option<[f64; 4]> {
+            None
+        }
+        fn windows(&self) -> Vec<WindowInfo> {
+            Vec::new()
+        }
+        fn grab(&mut self, _display: u32, _plan: &CapturePlan) -> Result<Frame, String> {
+            Ok(Frame {
+                jpeg: vec![1],
+                width: 2,
+                height: 2,
+                owner: None,
+            })
+        }
+    }
+
+    #[test]
+    fn an_idle_source_closes_and_opens_again_for_the_next_task() {
+        let (opens, open_now) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (counted, live) = (opens.clone(), open_now.clone());
+        let open: OpenSource = Box::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            live.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(Counted(live.clone())) as Box<dyn Capture>)
+        });
+        let idle = Duration::from_millis(100);
+        let mut source = on_own_thread_closing(open, known(), idle);
+        // A task grabs on every tick: the source stays open.
+        for _ in 0..4 {
+            assert!(source.grab(1, &plan(0.0)).is_ok());
+            thread::sleep(idle / 2);
+        }
+        assert_eq!((opens.load(Ordering::SeqCst), open_now.load(Ordering::SeqCst)), (1, 1));
+        // No task for a while: closed, and a session's start opens nothing.
+        thread::sleep(idle * 3);
+        assert_eq!(open_now.load(Ordering::SeqCst), 0, "closed when idle");
+        assert_eq!(source.displays()[0].width_pt, 1920.0, "the known displays again");
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        // The next task opens it again.
+        assert!(source.grab(1, &plan(0.0)).is_ok());
+        assert_eq!((opens.load(Ordering::SeqCst), open_now.load(Ordering::SeqCst)), (2, 1));
+
+        // A failed open is forgotten when idle: the next task asks again.
+        let tries = Arc::new(AtomicUsize::new(0));
+        let counted = tries.clone();
+        let mut refused = on_own_thread_closing(
+            Box::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Err("the user said no".to_string())
+            }),
+            known(),
+            idle,
+        );
+        assert!(refused.grab(1, &plan(0.0)).is_err());
+        assert!(refused.grab(1, &plan(0.0)).is_err());
+        assert_eq!(tries.load(Ordering::SeqCst), 1, "one dialog per task");
+        thread::sleep(idle * 3);
+        assert!(refused.grab(1, &plan(0.0)).is_err());
+        assert_eq!(tries.load(Ordering::SeqCst), 2);
     }
 
     #[test]

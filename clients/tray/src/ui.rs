@@ -48,6 +48,8 @@ pub const NO_TASK: &str = "No task yet";
 pub const DRIVE_LOCKED_HERE: &str = "Drive is not available on this desktop yet.";
 /// A tap on Drive before the user agreed to it.
 pub const DRIVE_NEEDS_CONSENT: &str = "Drive needs your consent first.";
+/// The consent sheet's Allow could not be kept (followed by why).
+pub const CONSENT_NOT_SAVED: &str = "Drive's consent could not be saved:";
 
 /// The app a Background or Private session is bound to.
 #[derive(Clone, Debug, PartialEq)]
@@ -1178,6 +1180,12 @@ pub mod qobject {
         #[qinvokable]
         fn drive_locked(self: Pin<&mut AssistantsModel>);
 
+        /// The consent sheet's Allow: the consent is saved in Settings (it
+        /// can be taken back there), and the selected assistant switches to
+        /// Drive.
+        #[qinvokable]
+        fn give_drive_consent(self: Pin<&mut AssistantsModel>);
+
         /// List the apps with a window for the target picker, off the GUI
         /// thread (asking the accessibility bus may take a while);
         /// `apps_listed` brings them.
@@ -1545,6 +1553,23 @@ impl qobject::AssistantsModel {
             DRIVE_NEEDS_CONSENT
         };
         self.tell(why);
+    }
+
+    fn give_drive_consent(mut self: Pin<&mut Self>) {
+        let saved = settings::settings_path()
+            .ok_or_else(|| "there is no settings folder".to_string())
+            .and_then(|path| Settings::consent_to_drive(&path));
+        if let Err(e) = saved {
+            return self.tell(&format!("{CONSENT_NOT_SAVED} {e}"));
+        }
+        // The saved file is read as Settings always are, so new sessions,
+        // the brain and the mode switch all learn it.
+        self.as_mut().refresh_settings();
+        let allowed = self.drive_consent && self.drive_platform;
+        if let Some(ui) = self.as_mut().rust_mut().ui.as_mut() {
+            ui.set_mode(Mode::Drive, allowed);
+        }
+        self.publish();
     }
 
     /// Show `why` where refusals show.

@@ -62,6 +62,26 @@ pub fn input() -> Box<dyn Input + Send> {
     os::input()
 }
 
+/// An assistant starts a session in Drive. On Wayland the full screen's
+/// portal session takes RemoteDesktop from then on (one more dialog, once).
+pub fn drive_picked() {
+    #[cfg(target_os = "linux")]
+    linux::drive_picked();
+}
+
+/// Typing stops Drive here (Windows, X11); Wayland hides the keyboard from
+/// apps, so there only moving the pointer or Super+Esc stops it.
+pub fn typing_stops_drive() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        freefall_linux::tray::display_server() != freefall_linux::display::DisplayServer::Wayland
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 /// Accessibility and the process probe for one assistant's session, made on
 /// its thread. Accessibility that cannot start refuses every read with why.
 pub fn own(target: Option<TargetBinding>) -> (Box<dyn Accessibility>, Box<dyn ProcessProbe>) {

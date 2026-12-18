@@ -36,6 +36,7 @@ use crate::capture::{SharedCapture, next_tick};
 use crate::coordinator::{AssistantId, AssistantState, Coordinator};
 use crate::lease::{Lease, LeasedInput, SharedInput};
 use crate::overlay::{self, Mark};
+use crate::takeover;
 
 /// The first wait before reconnecting to a lost brain; it doubles up to
 /// `RECONNECT_MAX`.
@@ -96,6 +97,11 @@ pub type MakeBackends = Box<dyn FnMut() -> Backends + Send>;
 /// Called on the assistant's thread after each event is sent, so the GUI
 /// thread can be woken to read it (it never polls).
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
+
+/// Asked by the session's user monitor before each command: the user took
+/// the pointer from this assistant (Wayland's takeover watch,
+/// `takeover::holder_took_over`). The session then hears a pointer move.
+pub type TookOver = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// The usual backends: the shared capture stream, the shared OS input behind
 /// the lease, and the assistant's own accessibility and process probe.
@@ -160,16 +166,18 @@ pub struct AssistantHandle {
 
 impl AssistantHandle {
     pub fn spawn(id: AssistantId, cfg: ClientConfig, url: &str, backends: MakeBackends) -> AssistantHandle {
-        Self::spawn_notifying(id, cfg, url, backends, Arc::new(|| {}))
+        Self::spawn_notifying(id, cfg, url, backends, Arc::new(|| {}), Arc::new(|| false))
     }
 
-    /// As `spawn`; `notify` runs after each event is sent.
+    /// As `spawn`; `notify` runs after each event is sent, and `took_over`
+    /// tells the session the user took the pointer back.
     pub fn spawn_notifying(
         id: AssistantId,
         cfg: ClientConfig,
         url: &str,
         backends: MakeBackends,
         notify: Notify,
+        took_over: TookOver,
     ) -> AssistantHandle {
         let (tx, rx) = channel();
         let (events_tx, events) = channel();
@@ -185,6 +193,7 @@ impl AssistantHandle {
             events: events_tx.clone(),
             notify: notify.clone(),
             stop: stop.clone(),
+            took_over,
             connected: connected.clone(),
             serial: 0,
         };
@@ -390,6 +399,7 @@ struct Worker {
     events: Sender<Event>,
     notify: Notify,
     stop: Arc<AtomicBool>,
+    took_over: TookOver,
     connected: Arc<AtomicBool>,
     /// Numbers connections, so a watcher of an old one wakes nothing.
     serial: u64,
@@ -555,12 +565,16 @@ impl Worker {
             }
             sent
         }));
-        let stop = self.stop.clone();
+        let (stop, took_over, clock) = (self.stop.clone(), self.took_over.clone(), Instant::now());
         client.set_user_monitor(Box::new(move || {
             if stop.swap(false, Ordering::SeqCst) {
                 // A stop reaches the session as Esc twice: the rest of the batch
                 // is refused, keys are let go of, the brain is told.
                 esc_twice(0.0).to_vec()
+            } else if took_over() {
+                // As the user moving the pointer on Windows and X11: the rest
+                // of the batch is refused, keys are let go of, the brain is told.
+                takeover::user_moved(clock.elapsed().as_secs_f64()).to_vec()
             } else {
                 Vec::new()
             }

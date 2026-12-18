@@ -112,6 +112,11 @@ pub mod qobject {
         #[qinvokable]
         fn companion_note(self: &Desktop) -> QString;
 
+        /// Typing stops Drive on this desktop (not on Wayland), for the
+        /// consent sheet.
+        #[qinvokable]
+        fn typing_stops_drive(self: &Desktop) -> bool;
+
         /// Bind the global keys (the real app only; once).
         #[qinvokable]
         fn start_hotkeys(self: Pin<&mut Desktop>);
@@ -214,6 +219,10 @@ impl qobject::Desktop {
 
     fn companion_note(&self) -> QString {
         QString::from(COMPANION_INSIDE_NOTE)
+    }
+
+    fn typing_stops_drive(&self) -> bool {
+        platform::typing_stops_drive()
     }
 
     fn start_hotkeys(mut self: Pin<&mut Self>) {

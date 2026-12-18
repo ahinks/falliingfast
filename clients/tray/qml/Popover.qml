@@ -19,6 +19,11 @@ Item {
     property string targetName: ""
     property bool driveConsent: false
     property bool drivePlatform: false
+    // For the consent sheet: typing stops Drive here (not on Wayland).
+    property bool typingStopsDrive: true
+    // The consent sheet shows in place of the rest (Drive picked before
+    // the person agreed to it, where Drive is unlocked).
+    property bool consentAsked: false
     // A refusal to show (it is spoken too), or "".
     property string refusal: ""
     property string headline: "Ready"
@@ -39,7 +44,10 @@ Item {
 
     signal submitted(string text)
     signal modePicked(string mode)
+    // Drive is locked here, or the person declined: say why.
     signal driveLockedPicked
+    // The person allowed Drive on the consent sheet.
+    signal driveConsentGiven
     signal privateToggled(bool on)
     signal chooseTarget
     signal stopRequested(int aid)
@@ -68,7 +76,10 @@ Item {
         })
 
     implicitWidth: 360
-    implicitHeight: column.implicitHeight + 36
+    implicitHeight: (consentAsked ? consentSheet.implicitHeight : column.implicitHeight) + 36
+
+    onDriveConsentChanged: if (driveConsent)
+        consentAsked = false
 
     // Cards keep their delegate (and its hover) while others come and go.
     onCardsChanged: {
@@ -136,7 +147,14 @@ Item {
 
     Shortcut {
         sequence: "Escape"
-        onActivated: popover.lowestAskingAid >= 0 ? popover.pillCancelled(popover.lowestAskingAid) : popover.dismissed()
+        onActivated: {
+            if (popover.lowestAskingAid >= 0)
+                popover.pillCancelled(popover.lowestAskingAid);
+            else if (popover.consentAsked)
+                popover.consentAsked = false;
+            else
+                popover.dismissed();
+        }
     }
 
     ListModel {
@@ -149,11 +167,29 @@ Item {
         anchors.fill: parent
         theme: popover.theme
 
+        ConsentSheet {
+            id: consentSheet
+            objectName: "consentSheet"
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.margins: 18
+            visible: popover.consentAsked
+            theme: popover.theme
+            typingStopsDrive: popover.typingStopsDrive
+            onAccepted: {
+                popover.consentAsked = false;
+                popover.driveConsentGiven();
+            }
+            onDeclined: popover.consentAsked = false
+        }
+
         ColumnLayout {
             id: column
             anchors.fill: parent
             anchors.margins: 18
             spacing: 14
+            visible: !popover.consentAsked
 
             // Mark, name, what is happening, settings.
             RowLayout {
@@ -390,7 +426,13 @@ Item {
                 driveConsent: popover.driveConsent
                 drivePlatform: popover.drivePlatform
                 onPicked: mode => popover.modePicked(mode)
-                onLockedPicked: popover.driveLockedPicked()
+                // Unlocked here but not agreed to yet: ask first.
+                onLockedPicked: {
+                    if (popover.drivePlatform && !popover.driveConsent)
+                        popover.consentAsked = true;
+                    else
+                        popover.driveLockedPicked();
+                }
             }
 
             RowLayout {

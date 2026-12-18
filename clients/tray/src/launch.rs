@@ -8,8 +8,10 @@
 //! the full screen and one per bound app (`capture::Captures`), each on a
 //! thread of its own and opened only when a task first needs it (Wayland's
 //! screen sharing dialog never shows at start; a session starts with Qt's
-//! screens); one OS input behind the input lease. Accessibility and
-//! the process probe are each session's own, made on its thread.
+//! screens) and closed again after a minute without a task; one OS input
+//! behind the input lease, recording where Drive leaves the pointer for
+//! Wayland's takeover watch. Accessibility and the process probe are each
+//! session's own, made on its thread.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -23,13 +25,14 @@ use freefall_client_core::protocol::{DisplayInfo, Mode};
 use freefall_client_core::runner::FAKE_TARGET;
 use freefall_client_core::safety::ConfirmPolicy;
 
-use crate::assistant::{AssistantHandle, Notify, leased_backends};
+use crate::assistant::{AssistantHandle, Notify, TookOver, leased_backends};
 use crate::brain::BrainSupervisor;
 use crate::capture::{self, Captures, KnownDisplays, OpenSource};
 use crate::lease::{Lease, shared_input};
 use crate::platform::{self, App, NoInput};
 use crate::secrets::Secrets;
 use crate::settings::{self, Settings};
+use crate::takeover::{self, Pointer, Tracked};
 use crate::ui::{Launch, Offline, SessionSpec, Spawn, Started};
 
 /// Where the assistants' capture, accessibility and input come from.
@@ -141,10 +144,15 @@ fn start(
         opens_settings: e.opens_settings(),
     })?;
     let lease = Arc::new(Mutex::new(Lease::new()));
-    let input = shared_input(match backends {
-        Backends::Real => platform::input(),
-        Backends::Fake => Box::new(NoInput),
-    });
+    // Where Drive leaves the pointer, for Wayland's takeover watch.
+    let pointer = Pointer::shared();
+    let input = shared_input(Box::new(Tracked::new(
+        match backends {
+            Backends::Real => platform::input(),
+            Backends::Fake => Box::new(NoInput),
+        },
+        pointer.clone(),
+    )));
     // Qt's screens until a task opens a capture, there before the first
     // session starts (the model keeps them current).
     let displays: KnownDisplays = Arc::new(Mutex::new(screens));
@@ -156,12 +164,17 @@ fn start(
     let (spawn_lease, spawn_consent) = (lease.clone(), consent.clone());
     let spawn: Spawn = Box::new(move |id, spec| {
         let app = spec.target.as_ref().map(|t| t.binding);
+        if spec.mode == Mode::Drive && backends == Backends::Real {
+            platform::drive_picked();
+        }
         let stream = captures.get(app)?;
         let cfg = client_config(spec, *lock(&spawn_consent));
         let made = leased_backends(id, stream.clone(), input.clone(), spawn_lease.clone(), move || {
             own(backends, app)
         });
-        let handle = AssistantHandle::spawn_notifying(id, cfg, url.as_str(), made, notify.clone());
+        let (watched, holder) = (pointer.clone(), spawn_lease.clone());
+        let took_over: TookOver = Arc::new(move || takeover::holder_took_over(&watched, &holder, id));
+        let handle = AssistantHandle::spawn_notifying(id, cfg, url.as_str(), made, notify.clone(), took_over);
         Ok((handle, stream))
     });
     let assistants = crate::ui::Assistants::new(Mode::DryRun, lease, spawn).map_err(|message| Offline {

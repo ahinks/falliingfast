@@ -12,6 +12,7 @@ const QML: &[&str] = &[
     "qml/Glass.qml",
     "qml/Popover.qml",
     "qml/ModeSwitch.qml",
+    "qml/ConsentSheet.qml",
     "qml/TargetPicker.qml",
     "qml/AssistantCard.qml",
     "qml/CardButton.qml",

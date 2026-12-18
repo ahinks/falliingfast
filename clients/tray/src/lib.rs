@@ -25,5 +25,6 @@ pub mod platform;
 pub mod platform_flags;
 pub mod secrets;
 pub mod settings;
+pub mod takeover;
 pub mod ui;
 pub mod voice;

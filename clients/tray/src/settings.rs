@@ -378,6 +378,15 @@ impl Settings {
         }
         std::fs::write(path, text).map_err(|e| format!("Could not write settings: {e}"))
     }
+
+    /// The consent sheet's Allow: Drive's consent goes into the settings file
+    /// at `path`, everything else in it as it was. A file that cannot be
+    /// read is left alone.
+    pub fn consent_to_drive(path: &Path) -> Result<(), String> {
+        let mut settings = Self::load(path)?;
+        settings.drive_consent = true;
+        settings.save(path)
+    }
 }
 
 // ---------------------------------------------------------------- start at login
@@ -492,6 +501,37 @@ mod tests {
 
     fn get<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
         env.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn drive_consent_is_saved_with_the_rest_kept() {
+        let dir = temp("consent");
+        let path = dir.join("tray.toml");
+        Settings::consent_to_drive(&path).expect("a new file");
+        assert!(Settings::load(&path).unwrap().drive_consent);
+
+        let mine = Settings {
+            confirm_countdown_s: 6.0,
+            speak_replies: false,
+            ..Settings::default()
+        };
+        mine.save(&path).unwrap();
+        Settings::consent_to_drive(&path).expect("saved");
+        assert_eq!(
+            Settings::load(&path).unwrap(),
+            Settings {
+                drive_consent: true,
+                ..mine
+            }
+        );
+
+        std::fs::write(&path, "look = [").unwrap();
+        assert!(Settings::consent_to_drive(&path).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "look = [",
+            "a broken file is not overwritten"
+        );
     }
 
     #[test]
