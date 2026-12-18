@@ -143,7 +143,9 @@ def worst(run, rows, scale):
 
 
 def render(binary, component, look, background, out, scale, sheen, blur):
-    env = dict(os.environ, QT_QPA_PLATFORM="offscreen", QT_SCALE_FACTOR=scale)
+    # QT_FORCE_STDERR_LOGGING: Qt built with journald (Arch) otherwise sends console.log
+    # to the journal when stderr is not a terminal, and the RUNS lines never arrive.
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen", QT_SCALE_FACTOR=scale, QT_FORCE_STDERR_LOGGING="1")
     options = (["peak"] if sheen == "peak" else []) + (["blur"] if blur else [])
     done = subprocess.run(
         [binary, "--render", component, look, str(background), str(out), *options],
