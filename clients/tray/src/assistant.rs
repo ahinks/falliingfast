@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use freefall_client_core::backend::{Accessibility, Backends};
 use freefall_client_core::lines::{self, Line};
 use freefall_client_core::privacy::ProcessProbe;
-use freefall_client_core::protocol::{BrainEvent, ConfirmRequest, Target, TaskUpdated};
+use freefall_client_core::protocol::{BrainEvent, ConfirmRequest, KindUsage, Target, TaskUpdated};
 use freefall_client_core::safety::{UserEvent, UserEventKind};
 use freefall_client_core::transport::WsTransport;
 use freefall_client_core::{Client, ClientConfig};
@@ -53,8 +53,14 @@ pub enum AssistantEvent {
     Connected,
     Label(String),
     Say(String),
-    /// What the user said (push to talk).
-    Transcript(String),
+    /// What the user said (push to talk), with the brain's id for it (a
+    /// request made of these words passes it on, so its task counts the
+    /// speech) and what transcribing it used.
+    Transcript {
+        text: String,
+        id: Option<String>,
+        usage: Option<KindUsage>,
+    },
     /// The brain asks before a risky step: show the pill, answer with
     /// [`AssistantHandle::answer_confirm`].
     Confirm(ConfirmRequest),
@@ -132,8 +138,9 @@ fn next_generation() -> u64 {
 }
 
 enum Command {
-    /// A request; it starts a task in this generation.
-    Text(String, u64),
+    /// A request (and the transcript it was spoken as); it starts a task in
+    /// this generation.
+    Text(String, Option<String>, u64),
     Audio(Vec<u8>),
     /// End of push to talk; with a generation it starts a task.
     EndAudio {
@@ -257,7 +264,18 @@ impl AssistantHandle {
     /// while the brain is away is dropped and answered with Disconnected.
     pub fn send_text(&self, text: &str) {
         let generation = self.new_generation();
-        self.send(Command::Text(text.to_string(), generation));
+        self.send(Command::Text(text.to_string(), None, generation));
+    }
+
+    /// A request made of the words of `transcript_id` (this session's
+    /// transcript): its task counts that speech and is a voice request.
+    pub fn send_text_from_transcript(&self, text: &str, transcript_id: &str) {
+        let generation = self.new_generation();
+        self.send(Command::Text(
+            text.to_string(),
+            Some(transcript_id.to_owned()),
+            generation,
+        ));
     }
 
     /// Push-to-talk audio, PCM16 24 kHz mono.
@@ -529,7 +547,7 @@ impl Worker {
                 }
                 // No session: no pill to answer, no one to hear the audio.
                 Msg::Command(Command::Confirm(..) | Command::Audio(_)) => {}
-                Msg::Command(Command::Text(_, g)) => {
+                Msg::Command(Command::Text(_, _, g)) => {
                     generation.set(g);
                     self.disconnected(generation);
                 }
@@ -644,10 +662,13 @@ impl Worker {
     fn command(&mut self, s: &mut Session, command: Command, generation: &Cell<u64>) -> Flow {
         let lost = |_: String| End::Lost;
         match command {
-            Command::Text(text, g) => {
+            Command::Text(text, transcript, g) => {
                 generation.set(g);
                 self.start_task(s, generation);
-                s.client.send_text(&text).map_err(lost)
+                match transcript {
+                    Some(id) => s.client.send_text_from_transcript(&text, &id).map_err(lost),
+                    None => s.client.send_text(&text).map_err(lost),
+                }
             }
             Command::Audio(pcm) => s.client.send_audio(&pcm).map_err(lost),
             Command::EndAudio {
@@ -728,7 +749,11 @@ impl Worker {
         match event {
             BrainEvent::Label(l) => emit(AssistantEvent::Label(l.label)),
             BrainEvent::Say(say) => emit(AssistantEvent::Say(say.text)),
-            BrainEvent::Transcript(t) if t.role == "user" => emit(AssistantEvent::Transcript(t.text)),
+            BrainEvent::Transcript(t) if t.role == "user" => emit(AssistantEvent::Transcript {
+                text: t.text,
+                id: t.id,
+                usage: t.usage,
+            }),
             BrainEvent::ConfirmRequest(r) => emit(AssistantEvent::Confirm(r)),
             BrainEvent::Commands(c) => {
                 // Ink went to the overlay as it ran; the drop follows the rest.

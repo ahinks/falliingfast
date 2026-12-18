@@ -33,7 +33,18 @@ Item {
                 tokens: "at least 5,200 tokens in, 310 out",
                 scope: "Main model + pointer",
                 cost: "at least $0.0042",
-                badges: ["Local pointer"]
+                badges: ["Local pointer"],
+                modality: "Voice",
+                kinds: [
+                    {
+                        name: "Main model",
+                        text: "3 calls \u00b7 5,000 tokens in (4,000 cached), 300 out"
+                    },
+                    {
+                        name: "Speech to text",
+                        text: "1 call \u00b7 2.4 s of audio"
+                    }
+                ]
             },
             {
                 title: "Empty the trash",
@@ -99,6 +110,19 @@ Item {
             verify(details.indexOf("at least $0.0042") >= 0, details);
             compare(findChild(counted, "activityRowScope").text, "Counts: Main model + pointer");
             verify(findChild(counted, "activityBadge-Local pointer") !== null);
+
+            compare(findChild(counted, "activityModality").text, "Voice");
+            verify(!findChild(instant, "activityModality").visible, "no modality, no label");
+            // Opened, it shows each kind's numbers.
+            const toggle = findChild(counted, "activityRowToggle");
+            verify(toggle.visible);
+            compare(toggle.text, "Show by kind");
+            mouseClick(counted);
+            compare(counted.expanded, true);
+            compare(toggle.text, "Hide by kind");
+            tryVerify(() => findChild(counted, "activityKind") !== null);
+            verify(findChild(counted, "activityKind").text.indexOf("Main model: 3 calls") === 0);
+            verify(!findChild(instant, "activityRowToggle").visible, "nothing to open");
 
             const dexter = findChild(list, "activityRow-2");
             verify(findChild(dexter, "activityBadge-Dexter") !== null);

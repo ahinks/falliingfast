@@ -46,6 +46,8 @@ struct Brain {
     /// The bytes of audio frames, and each audio end, the brain got.
     audio: Arc<AtomicUsize>,
     ends: Arc<Mutex<Vec<Value>>>,
+    /// Each request's data (its text and any transcript id).
+    texts: Arc<Mutex<Vec<Value>>>,
 }
 
 impl Brain {
@@ -57,14 +59,16 @@ impl Brain {
             script: Arc::default(),
             audio: Arc::default(),
             ends: Arc::default(),
+            texts: Arc::default(),
         };
         let (script, audio, ends) = (brain.script.clone(), brain.audio.clone(), brain.ends.clone());
+        let texts = brain.texts.clone();
         let sessions = Arc::new(AtomicUsize::new(0));
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let n = sessions.fetch_add(1, Ordering::SeqCst) + 1;
-                let (script, audio, ends) = (script.clone(), audio.clone(), ends.clone());
-                thread::spawn(move || serve(stream, n, script, audio, ends));
+                let (script, audio, ends, texts) = (script.clone(), audio.clone(), ends.clone(), texts.clone());
+                thread::spawn(move || serve(stream, n, script, audio, ends, texts));
             }
         });
         brain
@@ -79,11 +83,19 @@ impl Brain {
     }
 }
 
-fn serve(stream: TcpStream, n: usize, script: Script, audio: Arc<AtomicUsize>, ends: Arc<Mutex<Vec<Value>>>) {
+fn serve(
+    stream: TcpStream,
+    n: usize,
+    script: Script,
+    audio: Arc<AtomicUsize>,
+    ends: Arc<Mutex<Vec<Value>>>,
+    texts: Arc<Mutex<Vec<Value>>>,
+) {
     let Ok(mut ws) = tungstenite::accept(stream) else {
         return;
     };
     let mut task = 0;
+    let mut heard = 0;
     let send = |ws: &mut tungstenite::WebSocket<TcpStream>, kind: &str, data: Value| {
         let env = json!({"type": kind, "id": "e", "session": format!("s_{n}"), "ts": 1.0, "data": data});
         ws.send(tungstenite::Message::text(env.to_string()))
@@ -108,6 +120,7 @@ fn serve(stream: TcpStream, n: usize, script: Script, audio: Arc<AtomicUsize>, e
                 json!({"session": format!("s_{n}"), "brain": "wire"}),
             ),
             Some("input.text.append") => {
+                texts.lock().expect("texts").push(event["data"].clone());
                 task += 1;
                 let title = event["data"]["text"].as_str().unwrap_or("").to_string();
                 if title == "dropsession" {
@@ -141,7 +154,9 @@ fn serve(stream: TcpStream, n: usize, script: Script, audio: Arc<AtomicUsize>, e
                         json!({"code": "audio", "message": words.trim_start_matches("<error>")}),
                     ),
                     Some((words, reply)) => {
-                        let said = json!({"role": "user", "text": words, "final": true});
+                        heard += 1;
+                        let said = json!({"role": "user", "text": words, "final": true,
+                            "id": format!("tr_{n}_{heard}"), "usage": {"calls": 1, "audio_s": 0.5}});
                         send(&mut ws, "live.transcript", said).and_then(|()| match reply {
                             Some(text) => send(&mut ws, "say", json!({"text": text})),
                             None => Ok(()),
@@ -400,6 +415,38 @@ fn spoken_text_routes_like_typed() {
         brain.ends.lock().expect("ends").as_slice(),
         [json!({"transcribe_only": true})]
     );
+}
+
+#[test]
+fn spoken_requests_carry_their_transcript_and_speech_alone_keeps_its_row() {
+    let brain = Brain::start();
+    let mut h = Harness::new(&brain.url, 0.5, true);
+    // Run by the session that heard it: the task counts the speech.
+    brain.hear("say hello", None);
+    h.talk();
+    h.until("the spoken task", |_, c| card(c, 0).title == "say hello");
+    h.until("its request", |_, _| !brain.texts.lock().expect("texts").is_empty());
+    assert_eq!(
+        brain.texts.lock().expect("texts")[0],
+        json!({"text": "say hello", "transcript_id": "tr_1_1"})
+    );
+    h.until("its row", |ui, _| ui.activity().iter().any(|r| r.title == "say hello"));
+    assert!(
+        h.ui.activity().iter().all(|r| r.state != "Speech only, no task"),
+        "the task's own row counts the speech"
+    );
+    // A stop word starts no task: its speech keeps a row of its own.
+    brain.hear("Stop.", None);
+    h.talk();
+    h.until("the stop's row", |ui, _| {
+        ui.activity()
+            .iter()
+            .any(|r| r.title == "Stop." && r.state == "Speech only, no task" && r.modality == "Voice")
+    });
+    // Typed requests carry no transcript.
+    h.submit("hold typed");
+    h.until("typed request", |_, _| brain.texts.lock().expect("texts").len() == 2);
+    assert_eq!(brain.texts.lock().expect("texts")[1], json!({"text": "hold typed"}));
 }
 
 #[test]

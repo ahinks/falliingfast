@@ -3,11 +3,14 @@
 //! Clear and quit discard it.
 //!
 //! Nothing is estimated. Numbers say which kinds of model call they count
-//! (`usage.scope`, "Main model" or "Main model + pointer"), a sum with a
-//! call that reported no tokens says "at least", and a cost shows only when
-//! the provider reported one.
+//! (`usage.scope`, "Main model + pointer"), a sum with a call that reported
+//! no tokens says "at least", and a cost shows only when the provider
+//! reported one. Each row says whether it was spoken or typed and opens to
+//! the numbers by kind. Speech that never became a task (a stop word, a
+//! refused request, or one run by another assistant's session) keeps its
+//! own row with what transcribing it used.
 
-use freefall_client_core::protocol::{TaskUpdated, TaskUsage};
+use freefall_client_core::protocol::{KindUsage, TaskUpdated, TaskUsage};
 use serde::Serialize;
 
 /// Requests kept; older ones go.
@@ -21,13 +24,22 @@ pub struct Source {
     pub session: u64,
 }
 
+/// A task, or speech transcribed on its own (by its transcript id).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum What {
+    Task(String),
+    Transcript(String),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
     pub source: Source,
-    pub task_id: String,
+    pub what: What,
     pub title: String,
     pub state: String,
     pub usage: Option<TaskUsage>,
+    /// A transcript's own use (speech to text).
+    pub stt: Option<KindUsage>,
 }
 
 /// One row as the popover shows it. Empty strings are not shown.
@@ -35,11 +47,13 @@ pub struct Entry {
 pub struct Row {
     pub title: String,
     pub state: String,
-    /// "8.2 s".
+    /// "Voice", "Text", or "" from an older brain.
+    pub modality: &'static str,
+    /// "8.2 s"; for speech alone, its audio: "4.2 s of audio".
     pub time: String,
     /// "3 model calls", "No model".
     pub calls: String,
-    /// "5,200 tokens in, 310 out", "at least 5,200 tokens in, 310 out".
+    /// "5,200 tokens in (4,000 cached), 310 out", "at least ...".
     pub tokens: String,
     /// What the numbers count: "Main model", "Main model + pointer".
     pub scope: String,
@@ -47,6 +61,16 @@ pub struct Row {
     pub cost: String,
     /// "Instant", "Dexter", "Local pointer".
     pub badges: Vec<&'static str>,
+    /// The same numbers by kind, for the row opened.
+    pub kinds: Vec<KindRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct KindRow {
+    /// "Main model", "Speech to text".
+    pub name: String,
+    /// "3 calls · 5,200 tokens in, 310 out · 2 screenshots · $0.0040".
+    pub text: String,
 }
 
 #[derive(Debug, Default)]
@@ -57,12 +81,8 @@ pub struct Activity {
 impl Activity {
     /// A task's update: a new task goes first, a known one is updated in place.
     pub fn push(&mut self, source: Source, update: &TaskUpdated) {
-        let task_id = update.task_id.to_string();
-        if let Some(entry) = self
-            .entries
-            .iter_mut()
-            .find(|e| e.source == source && e.task_id == task_id)
-        {
+        let what = What::Task(update.task_id.to_string());
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.source == source && e.what == what) {
             if !update.title.is_empty() {
                 entry.title = update.title.clone();
             }
@@ -72,16 +92,40 @@ impl Activity {
             }
             return;
         }
-        self.entries.insert(
-            0,
-            Entry {
-                source,
-                task_id,
-                title: update.title.clone(),
-                state: update.state.clone(),
-                usage: update.usage.clone(),
-            },
-        );
+        self.insert(Entry {
+            source,
+            what,
+            title: update.title.clone(),
+            state: update.state.clone(),
+            usage: update.usage.clone(),
+            stt: None,
+        });
+    }
+
+    /// Speech turned into words, with what that used. It keeps its own row
+    /// until a task of the same session takes it (`transcript_used`).
+    pub fn push_transcript(&mut self, source: Source, id: &str, text: &str, usage: Option<&KindUsage>) {
+        let Some(usage) = usage else {
+            return; // an older brain: nothing to show
+        };
+        self.insert(Entry {
+            source,
+            what: What::Transcript(id.to_owned()),
+            title: text.to_owned(),
+            state: "transcribed".into(),
+            usage: None,
+            stt: Some(usage.clone()),
+        });
+    }
+
+    /// A task started from this transcript: the task's own row counts it now.
+    pub fn transcript_used(&mut self, source: Source, id: &str) {
+        let what = What::Transcript(id.to_owned());
+        self.entries.retain(|e| !(e.source == source && e.what == what));
+    }
+
+    fn insert(&mut self, entry: Entry) {
+        self.entries.insert(0, entry);
         self.entries.truncate(MAX_ENTRIES);
     }
 
@@ -108,17 +152,38 @@ fn row(e: &Entry) -> Row {
     let mut r = Row {
         title: e.title.clone(),
         state: e.state.clone(),
+        modality: "",
         time: String::new(),
         calls: String::new(),
         tokens: String::new(),
         scope: String::new(),
         cost: String::new(),
         badges: Vec::new(),
+        kinds: Vec::new(),
     };
+    if let Some(stt) = &e.stt {
+        r.state = "Speech only, no task".into();
+        r.modality = "Voice";
+        r.scope = "Speech to text".into();
+        r.time = stt.audio_s.map(|s| format!("{s:.1} s of audio")).unwrap_or_default();
+        r.calls = calls_text(stt.calls);
+        r.tokens = tokens_text(stt.input_tokens, stt.output_tokens, stt.cached_input_tokens, "");
+        r.cost = stt
+            .cost_usd
+            .filter(|c| c.is_finite() && *c >= 0.0)
+            .map(dollars)
+            .unwrap_or_default();
+        return r;
+    }
     let Some(u) = &e.usage else {
         return r;
     };
     r.time = duration_text(u.elapsed_ms);
+    r.modality = match u.modality.as_deref() {
+        Some("voice") => "Voice",
+        Some("text") => "Text",
+        _ => "",
+    };
     if u.instant {
         r.badges.push("Instant");
     }
@@ -127,7 +192,9 @@ fn row(e: &Entry) -> Row {
         Some("vlm") => r.badges.push("Local pointer"),
         _ => {}
     }
-    if u.instant && u.model_calls == 0 {
+    // No model ran (the brain's word for it; a spoken one still has its
+    // speech to text below).
+    if u.instant && u.by_kind.is_empty() {
         r.calls = "No model".into();
         return r;
     }
@@ -137,20 +204,79 @@ fn row(e: &Entry) -> Row {
     }
     r.scope = scope_text(&u.scope);
     let at_least = if u.partial { "at least " } else { "" };
-    r.calls = match u.model_calls {
-        1 => "1 model call".into(),
-        n => format!("{n} model calls"),
+    r.calls = if u.instant {
+        "No model".into()
+    } else {
+        calls_text(u.model_calls)
     };
-    r.tokens = match (u.input_tokens, u.output_tokens) {
-        (Some(i), Some(o)) => format!("{at_least}{} tokens in, {} out", thousands(i), thousands(o)),
-        (Some(i), None) => format!("{at_least}{} tokens in", thousands(i)),
-        (None, Some(o)) => format!("{at_least}{} tokens out", thousands(o)),
-        (None, None) => String::new(),
-    };
+    r.tokens = tokens_text(u.input_tokens, u.output_tokens, u.cached_input_tokens, at_least);
+    if let Some(images) = u.images.filter(|n| *n > 0) {
+        r.tokens = [r.tokens.clone(), screenshots(images)]
+            .into_iter()
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
+    }
     if let Some(cost) = u.cost_usd.filter(|c| c.is_finite() && *c >= 0.0) {
         r.cost = format!("{at_least}{}", dollars(cost));
     }
+    r.kinds = u
+        .by_kind
+        .iter()
+        .map(|(kind, k)| KindRow {
+            name: scope_text(std::slice::from_ref(kind)),
+            text: kind_text(k),
+        })
+        .collect();
     r
+}
+
+fn calls_text(n: u32) -> String {
+    match n {
+        1 => "1 model call".into(),
+        n => format!("{n} model calls"),
+    }
+}
+
+/// "5,200 tokens in (4,000 cached), 310 out".
+fn tokens_text(input: Option<u64>, output: Option<u64>, cached: Option<u64>, at_least: &str) -> String {
+    let cached = cached
+        .filter(|c| *c > 0)
+        .map(|c| format!(" ({} cached)", thousands(c)))
+        .unwrap_or_default();
+    match (input, output) {
+        (Some(i), Some(o)) => format!("{at_least}{} tokens in{cached}, {} out", thousands(i), thousands(o)),
+        (Some(i), None) => format!("{at_least}{} tokens in{cached}", thousands(i)),
+        (None, Some(o)) => format!("{at_least}{} tokens out", thousands(o)),
+        (None, None) => String::new(),
+    }
+}
+
+fn screenshots(n: u32) -> String {
+    match n {
+        1 => "1 screenshot".into(),
+        n => format!("{n} screenshots"),
+    }
+}
+
+/// One kind's numbers on one line.
+fn kind_text(k: &KindUsage) -> String {
+    let mut parts = vec![match k.calls {
+        1 => "1 call".to_owned(),
+        n => format!("{n} calls"),
+    }];
+    parts.push(tokens_text(k.input_tokens, k.output_tokens, k.cached_input_tokens, ""));
+    if let Some(n) = k.images.filter(|n| *n > 0) {
+        parts.push(screenshots(n));
+    }
+    if let Some(s) = k.audio_s {
+        parts.push(format!("{s:.1} s of audio"));
+    }
+    if let Some(c) = k.cost_usd.filter(|c| c.is_finite() && *c >= 0.0) {
+        parts.push(dollars(c));
+    }
+    parts.retain(|p| !p.is_empty());
+    parts.join(" \u{b7} ")
 }
 
 /// "Main model + pointer".
@@ -337,6 +463,74 @@ mod tests {
             );
             assert_eq!(a.rows()[0].badges, [badge]);
         }
+    }
+
+    #[test]
+    fn rows_say_voice_or_text_cached_tokens_and_open_to_each_kind() {
+        let mut a = Activity::default();
+        let spoken: TaskUsage = serde_json::from_value(json!({
+            "model_calls": 4,
+            "input_tokens": 9000,
+            "output_tokens": 400,
+            "cached_input_tokens": 6000,
+            "images": 2,
+            "cost_usd": 0.0031,
+            "elapsed_ms": 5100,
+            "instant": false,
+            "modality": "voice",
+            "scope": ["planner", "stt"],
+            "by_kind": {
+                "planner": {"calls": 3, "input_tokens": 8800, "output_tokens": 390, "cached_input_tokens": 6000, "images": 2, "cost_usd": 0.003},
+                "stt": {"calls": 1, "input_tokens": 200, "output_tokens": 10, "audio_s": 2.4, "cost_usd": 0.0001}
+            }
+        }))
+        .unwrap();
+        a.push(A, &update(1, "done", Some(spoken)));
+        let row = &a.rows()[0];
+        assert_eq!(row.modality, "Voice");
+        assert_eq!(row.tokens, "9,000 tokens in (6,000 cached), 400 out, 2 screenshots");
+        assert_eq!(row.scope, "Main model + speech to text");
+        assert_eq!(
+            row.kinds,
+            [
+                KindRow {
+                    name: "Main model".into(),
+                    text: "3 calls \u{b7} 8,800 tokens in (6,000 cached), 390 out \u{b7} 2 screenshots \u{b7} $0.0030"
+                        .into(),
+                },
+                KindRow {
+                    name: "Speech to text".into(),
+                    text: "1 call \u{b7} 200 tokens in, 10 out \u{b7} 2.4 s of audio \u{b7} $0.0001".into(),
+                },
+            ]
+        );
+        // Instant: no model ran, whatever else counted (its speech to text).
+        let instant: TaskUsage = serde_json::from_value(json!({
+            "model_calls": 1, "elapsed_ms": 90, "instant": true, "modality": "text", "scope": []
+        }))
+        .unwrap();
+        a.push(A, &update(2, "done", Some(instant)));
+        let row = &a.rows()[0];
+        assert_eq!((row.modality, row.calls.as_str()), ("Text", "No model"));
+    }
+
+    #[test]
+    fn speech_without_a_task_keeps_its_own_row_until_a_task_takes_it() {
+        let mut a = Activity::default();
+        let stt: KindUsage = serde_json::from_value(json!({"calls": 1, "audio_s": 1.2, "cost_usd": 0.0002})).unwrap();
+        a.push_transcript(A, "t1", "stop", Some(&stt));
+        a.push_transcript(A, "t2", "open the downloads", Some(&stt));
+        a.push_transcript(A, "t3", "old brain", None);
+        assert_eq!(a.entries().len(), 2, "nothing reported, no row");
+        let row = &a.rows()[1];
+        assert_eq!(row.title, "stop");
+        assert_eq!((row.modality, row.state.as_str()), ("Voice", "Speech only, no task"));
+        assert_eq!((row.time.as_str(), row.cost.as_str()), ("1.2 s of audio", "$0.0002"));
+        // The task of the same session counts it now: the row goes.
+        a.transcript_used(A, "t2");
+        a.transcript_used(Source { aid: 1, session: 9 }, "t1");
+        let titles: Vec<_> = a.entries().iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(titles, ["stop"]);
     }
 
     #[test]

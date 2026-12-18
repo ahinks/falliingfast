@@ -188,6 +188,8 @@ struct Slot {
     detail: String,
     /// A request waiting for the input lease.
     waiting: Option<String>,
+    /// The transcript the waiting request was spoken as (this session's).
+    waiting_transcript: Option<String>,
     /// Where its last command acted, in global points.
     point: Option<Spot>,
     marks: Vec<Mark>,
@@ -261,6 +263,14 @@ impl Slot {
         }
     }
 
+    /// A request to the brain, as the words of `transcript` when it has one.
+    fn send(&self, request: &str, transcript: Option<&str>) {
+        match transcript {
+            Some(id) => self.handle.send_text_from_transcript(request, id),
+            None => self.handle.send_text(request),
+        }
+    }
+
     fn clear_ink(&mut self) {
         self.marks.clear();
         self.ink_until = None;
@@ -303,6 +313,16 @@ pub struct Assistants {
     failed_task: bool,
     /// The last requests and what they used (memory only).
     activity: Activity,
+    /// Spoken requests not started yet, with their transcript: the task
+    /// that runs them counts that speech when it runs in the same session.
+    spoken: Vec<Spoken>,
+}
+
+/// A spoken request on its way to a task.
+struct Spoken {
+    text: String,
+    transcript: String,
+    source: Source,
 }
 
 impl Assistants {
@@ -324,6 +344,7 @@ impl Assistants {
             drive_needs_full_screen: false,
             failed_task: false,
             activity: Activity::default(),
+            spoken: Vec::new(),
         };
         let first = ui.coordinator.selected();
         let spec = ui.spec_for(first);
@@ -336,35 +357,60 @@ impl Assistants {
         self.request(text, now, false);
     }
 
+    /// The transcript a spoken `request` came from, if it was made in the
+    /// session of `id`'s slot (an id is known only to its own session).
+    /// Either way the request is no longer on its way; a transcript that
+    /// goes with it leaves the Activity view (its task counts it).
+    fn transcript_for(&mut self, id: AssistantId, request: &str) -> Option<String> {
+        let at = self.spoken.iter().position(|p| p.text == request.trim())?;
+        let spoken = self.spoken.remove(at);
+        let session = self.slots.get(&id)?.session;
+        if spoken.source.aid != id.0 || spoken.source.session != session {
+            return None;
+        }
+        self.activity.transcript_used(spoken.source, &spoken.transcript);
+        Some(spoken.transcript)
+    }
+
     /// `spoken`: the person said it, so a refusal is said back to them
     /// whatever Settings say about replies.
-    fn request(&mut self, text: &str, now: f64, aloud: bool) {
+    /// True when a task runs or waits for it.
+    fn request(&mut self, text: &str, now: f64, aloud: bool) -> bool {
         let text = text.trim();
         if text.is_empty() {
-            return;
+            return false;
         }
         self.refusal = None;
         if self.private && self.target.is_none() {
             // Without an app, a Private session would see the whole screen.
             self.refuse_aloud(NO_APP_CHOSEN, aloud);
-            return;
+            return false;
         }
-        match self.coordinator.route(text, None, now) {
-            Route::Run(id, request) => self.start(id, request, now),
+        let taken = match self.coordinator.route(text, None, now) {
+            Route::Run(id, request) => {
+                self.start(id, request, now);
+                true
+            }
             Route::Open(id, request) => {
                 // A reused extra starts over: a fresh session, its history gone.
                 self.drop_slot(id);
                 self.start(id, request, now);
+                true
             }
             Route::AnswerHearing(id) => {
                 if let Some(slot) = self.slots.get_mut(&id) {
                     slot.detail = HEARD.into();
                 }
+                false
             }
-            Route::Queue(..) => {}
-            Route::Refuse(copy) => self.refuse_aloud(copy, aloud),
-        }
+            Route::Queue(..) => true,
+            Route::Refuse(copy) => {
+                self.refuse_aloud(copy, aloud);
+                false
+            }
+        };
         self.settle();
+        taken
     }
 
     // ------------------------------------------------------------ voice
@@ -425,13 +471,28 @@ impl Assistants {
 
     /// What the person said, in words: a stop word stops the selected
     /// assistant, anything else is a request.
-    fn spoken(&mut self, words: &str, now: f64) {
+    /// `transcript`: the brain's id for these words and the session that
+    /// made them.
+    fn spoken(&mut self, words: &str, transcript: Option<(String, Source)>, now: f64) {
         if voice::is_stop(words) {
             self.refusal = None;
             let selected = self.coordinator.selected();
             self.stop(selected, now);
-        } else {
-            self.request(words, now, true);
+            return;
+        }
+        if let Some((id, source)) = transcript {
+            self.spoken.push(Spoken {
+                text: words.trim().to_owned(),
+                transcript: id,
+                source,
+            });
+        }
+        if !self.request(words, now, true) {
+            // Refused or answered here: no task takes these words.
+            let text = words.trim();
+            if let Some(at) = self.spoken.iter().rposition(|p| p.text == text) {
+                self.spoken.remove(at);
+            }
         }
     }
 
@@ -658,10 +719,13 @@ impl Assistants {
                         self.voice.speaker().select(selected);
                         self.voice.speaker().say(id, text);
                     }
-                    AssistantEvent::Transcript(text) => {
+                    AssistantEvent::Transcript { text, id: tid, usage } => {
+                        if let Some(tid) = tid {
+                            self.activity.push_transcript(source, tid, text, usage.as_ref());
+                        }
                         if let Some(at) = self.awaiting.iter().position(|a| *a == id) {
                             self.awaiting.remove(at);
-                            heard.push(text.clone());
+                            heard.push((text.clone(), tid.clone().map(|t| (t, source))));
                         }
                     }
                     AssistantEvent::AudioFailed(why) => {
@@ -687,8 +751,8 @@ impl Assistants {
                 }
             }
         }
-        for words in heard {
-            self.spoken(&words, now);
+        for (words, transcript) in heard {
+            self.spoken(&words, transcript, now);
         }
         self.settle();
     }
@@ -871,6 +935,7 @@ impl Assistants {
         let mut slot = Slot {
             session: handle.generation(),
             instant: false,
+            waiting_transcript: None,
             handle,
             capture,
             spec,
@@ -932,6 +997,7 @@ impl Assistants {
             self.fail(id, e, now);
             return;
         }
+        let transcript = self.transcript_for(id, &request);
         let Some(slot) = self.slots.get_mut(&id) else { return };
         slot.title = request.clone();
         slot.detail.clear();
@@ -945,10 +1011,11 @@ impl Assistants {
                 self.coordinator.set_state(id, AssistantState::WaitingForInput);
                 slot.detail = copy.to_string();
                 slot.waiting = Some(request);
+                slot.waiting_transcript = transcript;
             }
             LeaseDecision::Granted | LeaseDecision::NotNeeded => {
                 slot.waiting = None;
-                slot.handle.send_text(&request);
+                slot.send(&request, transcript.as_deref());
             }
         }
     }
@@ -996,7 +1063,8 @@ impl Assistants {
             if let Some(request) = slot.waiting.take() {
                 self.coordinator.set_state(id, AssistantState::Running);
                 slot.detail.clear();
-                slot.handle.send_text(&request);
+                let transcript = slot.waiting_transcript.take();
+                slot.send(&request, transcript.as_deref());
             }
         }
         for slot in self.slots.values() {

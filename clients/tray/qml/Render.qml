@@ -59,6 +59,7 @@ Window {
         headlineTone: "approval"
         // `activity`: the Activity view, with every kind of row it shows.
         activityShown: scene.component === "activity"
+        activityExpanded: true
         activity: [
             {
                 title: "Open the downloads folder",
@@ -78,7 +79,18 @@ Window {
                 tokens: "at least 5,200 tokens in, 310 out",
                 scope: "Main model + pointer",
                 cost: "at least $0.0042",
-                badges: ["Local pointer"]
+                badges: ["Local pointer"],
+                modality: "Voice",
+                kinds: [
+                    {
+                        name: "Main model",
+                        text: "3 calls \u00b7 5,000 tokens in (4,000 cached), 300 out \u00b7 2 screenshots \u00b7 $0.0040"
+                    },
+                    {
+                        name: "Speech to text",
+                        text: "1 call \u00b7 2.4 s of audio \u00b7 $0.0002"
+                    }
+                ]
             },
             {
                 title: "Empty the trash",

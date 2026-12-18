@@ -9,8 +9,11 @@ ColumnLayout {
     id: activity
 
     property Theme theme: Theme {}
-    // [{title, state, time, calls, tokens, scope, cost, badges}]
+    // [{title, state, modality, time, calls, tokens, scope, cost, badges,
+    // kinds: [{name, text}]}]
     property var rows: []
+    // Rows start open (renders).
+    property bool expandAll: false
     // The tallest the list grows before it scrolls.
     property real listHeight: 420
 
@@ -84,6 +87,9 @@ ColumnLayout {
             required property var modelData
             required property int index
             readonly property var details: [modelData.time, modelData.calls, modelData.tokens, modelData.cost].filter(t => (t || "") !== "")
+            readonly property var kinds: modelData.kinds || []
+            // Open: the numbers by kind.
+            property bool expanded: activity.expandAll
             objectName: "activityRow-" + index
             width: list.width
             implicitHeight: rowColumn.implicitHeight + 20
@@ -91,8 +97,18 @@ ColumnLayout {
             color: activity.theme.card
             border.width: 1
             border.color: activity.theme.cardRim
-            Accessible.role: Accessible.ListItem
-            Accessible.name: [modelData.title].concat(details).concat(modelData.badges || []).join(", ")
+            Accessible.role: kinds.length > 0 ? Accessible.Button : Accessible.ListItem
+            Accessible.name: [modelData.title, modelData.modality || ""].concat(details).concat(modelData.badges || []).filter(t => t !== "").join(", ")
+            Accessible.onPressAction: if (kinds.length > 0)
+                expanded = !expanded
+            activeFocusOnTab: kinds.length > 0
+            Keys.onSpacePressed: if (kinds.length > 0)
+                expanded = !expanded
+
+            TapHandler {
+                enabled: row.kinds.length > 0
+                onTapped: row.expanded = !row.expanded
+            }
 
             ColumnLayout {
                 id: rowColumn
@@ -115,6 +131,12 @@ ColumnLayout {
                         wrapMode: Text.WordWrap
                         maximumLineCount: 2
                         elide: Text.ElideRight
+                    }
+
+                    Badge {
+                        objectName: "activityModality"
+                        visible: (row.modelData.modality || "") !== ""
+                        text: row.modelData.modality || ""
                     }
 
                     Repeater {
@@ -146,6 +168,30 @@ ColumnLayout {
                     color: activity.theme.textSecondary
                     font.pixelSize: 12
                     wrapMode: Text.WordWrap
+                }
+
+                Text {
+                    objectName: "activityRowToggle"
+                    visible: row.kinds.length > 0
+                    text: row.expanded ? "Hide by kind" : "Show by kind"
+                    color: activity.theme.text
+                    font.pixelSize: 12
+                    font.weight: Font.DemiBold
+                    font.underline: true
+                }
+
+                Repeater {
+                    model: row.expanded ? row.kinds : []
+
+                    Text {
+                        required property var modelData
+                        objectName: "activityKind"
+                        Layout.fillWidth: true
+                        text: modelData.name + ": " + modelData.text
+                        color: activity.theme.textSecondary
+                        font.pixelSize: 12
+                        wrapMode: Text.WordWrap
+                    }
                 }
             }
         }

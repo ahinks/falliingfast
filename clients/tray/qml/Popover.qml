@@ -45,6 +45,8 @@ Item {
     property var activity: []
     // The Activity view shows in place of the rest.
     property bool activityShown: false
+    // Its rows start open (renders).
+    property bool activityExpanded: false
 
     signal submitted(string text)
     signal modePicked(string mode)
@@ -207,6 +209,7 @@ Item {
             visible: popover.activityShown && !popover.consentAsked
             theme: popover.theme
             rows: popover.activity
+            expandAll: popover.activityExpanded
             onCleared: popover.activityCleared()
             onClosed: popover.activityShown = false
         }
