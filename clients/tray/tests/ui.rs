@@ -755,7 +755,24 @@ fn the_app_starts_its_assistants_on_a_running_brain_with_the_fake_backends() {
     let notify = Arc::new(move || {
         wakes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     });
-    let started = launch::launch_with(Backends::Fake, supervisor, settings)(notify).expect("started");
+    // Qt's screens: two, the second at 200 %.
+    let screens = vec![
+        DisplayInfo {
+            id: 1,
+            width_pt: 1920.0,
+            height_pt: 1080.0,
+            scale: 1.0,
+            origin: [0.0, 0.0],
+        },
+        DisplayInfo {
+            id: 2,
+            width_pt: 1280.0,
+            height_pt: 720.0,
+            scale: 2.0,
+            origin: [1920.0, 0.0],
+        },
+    ];
+    let started = launch::launch_with(Backends::Fake, supervisor, settings)(notify, screens.clone()).expect("started");
     let mut ui = started.assistants;
     let begin = Instant::now();
     let until = |ui: &mut Assistants, what: &str, ok: &dyn Fn(&[Card]) -> bool| {
@@ -781,9 +798,10 @@ fn the_app_starts_its_assistants_on_a_running_brain_with_the_fake_backends() {
         "connecting opens no capture (no screen sharing dialog at start)"
     );
     let create = &brain.got("session.create")[0]["data"];
-    assert!(
-        create["displays"].as_array().is_some(),
-        "the session started all the same"
+    assert_eq!(
+        create["displays"],
+        serde_json::to_value(&screens).expect("screens"),
+        "the first session starts with Qt's screens, not an empty list"
     );
     // A drawing ends at the next frame: the fake capture, on its own
     // thread, opened for the task and sent one.

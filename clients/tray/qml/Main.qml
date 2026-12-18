@@ -12,8 +12,8 @@ Window {
     id: popoverWindow
     title: "Freefall"
     // The glass plus the room its shadow takes around it.
-    width: popover.width + theme.shadowMargins[0] + theme.shadowMargins[2]
-    height: popover.implicitHeight + theme.shadowMargins[1] + theme.shadowMargins[3]
+    width: popover.width + popoverTheme.shadowMargins[0] + popoverTheme.shadowMargins[2]
+    height: popover.implicitHeight + popoverTheme.shadowMargins[1] + popoverTheme.shadowMargins[3]
     visible: false
     color: "transparent"
     flags: Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
@@ -45,7 +45,7 @@ Window {
 
     function applyBlur() {
         if (visible)
-            blurKind = desktop.blur(popoverWindow, Qt.rect(popover.x, popover.y, popover.width, popover.height), theme.radius, theme.smoked);
+            blurKind = desktop.blur(popoverWindow, Qt.rect(popover.x, popover.y, popover.width, popover.height), popoverTheme.radius, popoverTheme.smoked);
     }
 
     onActiveChanged: if (!active && visible) {
@@ -105,7 +105,7 @@ Window {
     }
 
     Theme {
-        id: theme
+        id: popoverTheme
         look: backend.look
         systemDark: Application.styleHints.colorScheme === Qt.ColorScheme.Dark
         reduceMotion: desktop.reduceMotion
@@ -117,7 +117,7 @@ Window {
     Theme {
         id: overlayTheme
         look: backend.look
-        systemDark: theme.systemDark
+        systemDark: popoverTheme.systemDark
         reduceMotion: desktop.reduceMotion
     }
 
@@ -129,11 +129,11 @@ Window {
 
     Popover {
         id: popover
-        x: theme.shadowMargins[0]
-        y: theme.shadowMargins[1]
+        x: popoverTheme.shadowMargins[0]
+        y: popoverTheme.shadowMargins[1]
         width: 360
         height: implicitHeight
-        theme: theme
+        theme: popoverTheme
         cards: JSON.parse(backend.cards || "[]")
         mode: backend.mode
         privateMode: backend.privateMode

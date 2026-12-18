@@ -174,6 +174,11 @@ void overlayFocus(QObject* object, const QString& token)
   }
 #endif
   desktopActivate(window, token);
+#ifdef Q_OS_WIN
+  // Changing a flag can make Qt re-create the native window: keep the pill
+  // out of Freefall's own screenshots all the same.
+  SetWindowDisplayAffinity(reinterpret_cast<HWND>(window->winId()), WDA_EXCLUDEFROMCAPTURE);
+#endif
 }
 
 }

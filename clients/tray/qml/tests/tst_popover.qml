@@ -10,12 +10,12 @@ Item {
     height: 900
 
     Theme {
-        id: theme
+        id: looks
     }
 
     Popover {
         id: popover
-        theme: theme
+        theme: looks
         width: 360
     }
 
@@ -87,7 +87,7 @@ Item {
             popover.refusal = "";
             popover.mode = "dry-run";
             popover.privateMode = false;
-            theme.reduceMotion = false;
+            looks.reduceMotion = false;
             popover.listening = false;
             popover.companionInside = false;
             popover.drops = [];
@@ -191,7 +191,7 @@ Item {
             const dot = findChild(popover, "dot-0");
             verify(glass.animated);
             verify(dot.breathing);
-            theme.reduceMotion = true;
+            looks.reduceMotion = true;
             verify(!glass.animated);
             verify(!dot.breathing);
         }

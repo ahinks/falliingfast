@@ -16,7 +16,7 @@ Item {
     }
 
     Window {
-        id: popover
+        id: popoverWindow
         width: 100
         height: 100
     }
@@ -24,7 +24,7 @@ Item {
     Overlay {
         id: overlay
         theme: looks
-        popover: popover
+        popover: popoverWindow
         lingerMs: 200
     }
 
@@ -106,24 +106,24 @@ Item {
         }
 
         function test_popover_closes_while_an_assistant_acts() {
-            popover.show();
-            tryVerify(() => popover.visible);
+            popoverWindow.show();
+            tryVerify(() => popoverWindow.visible);
             overlay.view = root.view(true, [], true);
-            verify(!popover.visible, "closed when a task starts acting");
+            verify(!popoverWindow.visible, "closed when a task starts acting");
             // Reopened while the task runs: it stays open until the next one.
-            popover.show();
+            popoverWindow.show();
             overlay.view = root.view(true, [root.circle], true);
-            verify(popover.visible);
-            popover.hide();
+            verify(popoverWindow.visible);
+            popoverWindow.hide();
 
             // Without an overlay layer (Task 12's fallback) the popover shows
             // the work, so it stays open.
             overlay.view = root.view(false, [], false);
             overlay.available = false;
-            popover.show();
+            popoverWindow.show();
             overlay.view = root.view(true, [], true);
-            verify(popover.visible);
-            popover.hide();
+            verify(popoverWindow.visible);
+            popoverWindow.hide();
         }
 
         function test_ink_stays_after_the_task_until_it_is_cleared() {

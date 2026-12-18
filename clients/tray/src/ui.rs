@@ -894,8 +894,10 @@ pub struct Offline {
 }
 
 /// Starts the brain and the first assistant, off the GUI thread (starting a
-/// brain blocks). `Notify` wakes the GUI thread after each assistant event.
-pub type Launch = Box<dyn FnOnce(Notify) -> Result<Started, Offline> + Send>;
+/// brain blocks). `Notify` wakes the GUI thread after each assistant event;
+/// the displays are Qt's screens, which every session starts with until its
+/// capture opens (the first session included).
+pub type Launch = Box<dyn FnOnce(Notify, Vec<DisplayInfo>) -> Result<Started, Offline> + Send>;
 
 static LAUNCH: Mutex<Option<Launch>> = Mutex::new(None);
 
@@ -1137,8 +1139,10 @@ impl qobject::AssistantsModel {
             // The GUI thread is gone when this fails: nothing left to wake.
             let _ = waker.queue(|model| model.drain());
         });
+        // Qt's screens are known by now (Main sets them before `start`).
+        let screens = self.screens.clone();
         thread::spawn(move || {
-            let started = launch(notify);
+            let started = launch(notify, screens);
             let _ = qt.queue(move |mut model| {
                 match started {
                     Ok(Started {

@@ -19,7 +19,7 @@ use freefall_client_core::ClientConfig;
 use freefall_client_core::backend::{Accessibility, Capture};
 use freefall_client_core::fakes::{FakeAccessibility, FakeCapture, FakeProbe};
 use freefall_client_core::privacy::{CaptureScope, ProcessProbe, TargetBinding};
-use freefall_client_core::protocol::Mode;
+use freefall_client_core::protocol::{DisplayInfo, Mode};
 use freefall_client_core::runner::FAKE_TARGET;
 use freefall_client_core::safety::ConfirmPolicy;
 
@@ -112,7 +112,7 @@ fn apps(backends: Backends) -> Result<Vec<App>, String> {
 /// The app's start, for `ui::install`: Settings from their file, keys from
 /// the OS keyring.
 pub fn launch(backends: Backends) -> Launch {
-    Box::new(move |notify| {
+    Box::new(move |notify, screens| {
         let settings = match settings::settings_path() {
             Some(path) => Settings::load(&path).map_err(|e| Offline {
                 message: format!("Settings could not be read: {e}"),
@@ -120,13 +120,13 @@ pub fn launch(backends: Backends) -> Launch {
             })?,
             None => Settings::default(),
         };
-        start(backends, BrainSupervisor::new(Secrets::os()), settings, notify)
+        start(backends, BrainSupervisor::new(Secrets::os()), settings, notify, screens)
     })
 }
 
 /// As `launch`, with this brain supervisor and these Settings (tests).
 pub fn launch_with(backends: Backends, brain: BrainSupervisor, settings: Settings) -> Launch {
-    Box::new(move |notify| start(backends, brain, settings, notify))
+    Box::new(move |notify, screens| start(backends, brain, settings, notify, screens))
 }
 
 fn start(
@@ -134,6 +134,7 @@ fn start(
     mut brain: BrainSupervisor,
     settings: Settings,
     notify: Notify,
+    screens: Vec<DisplayInfo>,
 ) -> Result<Started, Offline> {
     let url = brain.ensure(&settings).map_err(|e| Offline {
         message: e.to_string(),
@@ -144,8 +145,9 @@ fn start(
         Backends::Real => platform::input(),
         Backends::Fake => Box::new(NoInput),
     });
-    // Qt's screens until a task opens a capture (the model fills them in).
-    let displays = KnownDisplays::default();
+    // Qt's screens until a task opens a capture, there before the first
+    // session starts (the model keeps them current).
+    let displays: KnownDisplays = Arc::new(Mutex::new(screens));
     let known = displays.clone();
     let mut captures = Captures::new(Box::new(move |app| {
         Ok(capture::on_own_thread(open_source(backends, app), known.clone()))

@@ -46,8 +46,19 @@ struct Rig {
     sup: BrainSupervisor,
 }
 
+/// A port free now and never handed to another test in this run: tests run
+/// in parallel, and a test that finds another's brain on its port would use
+/// it (a listening brain is reused before anything else).
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    static GIVEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+    let mut given = GIVEN.lock().unwrap();
+    loop {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        if !given.contains(&port) {
+            given.push(port);
+            return port;
+        }
+    }
 }
 
 fn listening(port: u16) -> bool {

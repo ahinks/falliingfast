@@ -10,12 +10,12 @@ Item {
     height: 120
 
     Theme {
-        id: theme
+        id: looks
     }
 
     ModeSwitch {
         id: modes
-        theme: theme
+        theme: looks
         width: 324
         mode: "dry-run"
     }
