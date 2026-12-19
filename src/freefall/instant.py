@@ -358,7 +358,9 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
         return [f"scroll {x} {y} {_scaled(intent.dx, intent.scale)} {_scaled(intent.dy, intent.scale)}"]
     if k == "press":
         return ["press " + "+".join(intent.keys)]
-    if k in ("type", "calc"):
+    if k == "calc":
+        return (["press escape"] if intent.keys else []) + ["type " + quote(intent.text)]
+    if k == "type":
         return ["type " + quote(intent.text)]
     if k == "say":
         return []
@@ -430,20 +432,22 @@ _BROWSERS = {
     "zenbrowser",
 }
 _TAB_ZOOM_APPS = {
-    "windows": _BROWSERS | {"windowsterminal", "notepad", "code", "visualstudiocode", "notepad++"},
-    "linux": _BROWSERS | {"gnometerminal", "tilix", "dolphin", "nautilus", "files", "code", "visualstudiocode", "kate"},
-    "macos": _BROWSERS | {"safari", "arc", "terminal", "iterm2", "iterm", "code", "visualstudiocode", "finder"},
+    "windows": _BROWSERS | {"windowsterminal", "notepad"},
+    "linux": _BROWSERS | {"gnometerminal"},
+    "macos": _BROWSERS | {"safari", "arc", "terminal", "iterm2", "iterm"},
 }
-# Apps where only one of the two is standard.
-_TAB_ONLY = {"windows": {"fileexplorer", "explorer"}, "linux": {"konsole"}, "macos": set()}
-_ZOOM_ONLY = {"windows": set(), "linux": {"konsole", "gedit", "texteditor"}, "macos": {"textedit"}}
+# Apps where only one of the two is standard. VS Code is zoom only: Ctrl+Tab
+# there is the recent-files picker, not "next tab". Konsole, Kate and the
+# file managers are left to the model: their next-tab chords differ.
+_TAB_ONLY = {"windows": {"fileexplorer", "explorer"}, "linux": set(), "macos": {"finder"}}
+_ZOOM_ONLY = {"windows": {"code", "visualstudiocode"}, "linux": {"code", "visualstudiocode"}, "macos": {"code"}}
 _CALCULATOR = {"calculator", "calc", "gnomecalculator", "kcalc", "microsoftcalculator", "windowscalculator"}
 
 
 def _app_key(name: str | None) -> str:
     s = (name or "").lower().strip()
     s = re.sub(r"\.(exe|app)$", "", s)
-    return re.sub(r"[\s_.-]+", "", s) if s != "notepad++" else s
+    return re.sub(r"[\s_.-]+", "", s)
 
 
 def supported_app(kind: str, app: str | None, platform: str | None = None) -> bool:
@@ -471,7 +475,7 @@ def ax_supports(kind: str, elements) -> bool:
         return sum(_role(e) in ("tab", "tabitem", "pagetab") for e in els) >= 2
     if kind == "zoom":
         return any(
-            _role(e) in ("button", "menuitem", "slider", "splitbutton", "pushbutton", "menubutton")
+            _role(e) in ("menuitem", "slider", "spinbutton", "combobox")  # not "button": the Zoom meeting app
             and re.search(r"\bzoom\b", " ".join(str(e.get(k, "")) for k in ("title", "label", "id")), re.I)
             for e in els
         )
@@ -499,35 +503,66 @@ _TENS = {w: 10 * (i + 2) for i, w in enumerate("twenty thirty forty fifty sixty 
 _SCALES = {"thousand": 1000, "million": 1_000_000}
 _DIGITS = re.compile(r"^\d{1,3}(?:,\d{3})+(?:\.\d+)?$|^\d+(?:\.\d+)?$")
 MAX_OPERAND = Decimal(10) ** 12
+MAX_RESULT = Decimal(10) ** 15
+
+
+_ONES = {w: n for w, n in _SMALL.items() if 1 <= n <= 9}
+
+
+def _under_thousand(words: list[str], lone_a: bool) -> int | None:
+    """0..999 from words in strict order: [N hundred] [tens [ones] | 0..19]."""
+    total, i = 0, 0
+    if len(words) >= 2 and words[1] == "hundred" and (words[0] in _ONES or words[0] == "a"):
+        total, i = 100 * _ONES.get(words[0], 1), 2
+    rest = words[i:]
+    if not rest:
+        return total if i else None
+    if len(rest) == 1 and rest[0] in _SMALL:
+        return total + _SMALL[rest[0]] if (rest[0] != "zero" or not i) else None
+    if len(rest) == 1 and rest[0] in _TENS:
+        return total + _TENS[rest[0]]
+    if len(rest) == 2 and rest[0] in _TENS and rest[1] in _ONES:
+        return total + _TENS[rest[0]] + _ONES[rest[1]]
+    if rest == ["a"] and not i and lone_a:
+        return 1
+    return None
 
 
 def parse_number(text: str) -> Decimal | None:
-    """`12`, `1,250.5`, `twelve`, `twenty five`, `a hundred and five`; None otherwise."""
+    """`12`, `1,250.5`, `twelve`, `twenty five`, `a hundred and five`; None when
+    it is not a valid number ("two five", "twenty twenty") or does not survive
+    a round trip through format_number (0.0000001 would be said as 0)."""
     s = text.strip().lower()
     if _DIGITS.match(s):
         n = Decimal(s.replace(",", ""))
-        return n if n < MAX_OPERAND else None
-    words = [w for w in re.split(r"[\s-]+", s) if w and w != "and"]
-    if not words:
-        return None
-    total = current = 0
-    seen = False
-    for w in words:
-        if w in ("a", "an") and not seen:
-            current += 1
-        elif w in _SMALL:
-            current += _SMALL[w]
-        elif w in _TENS:
-            current += _TENS[w]
-        elif w == "hundred":
-            current = max(current, 1) * 100
-        elif w in _SCALES:
-            total += max(current, 1) * _SCALES[w]
-            current = 0
-        else:
+        if n >= MAX_OPERAND or n != n.quantize(Decimal("0.000001")):
             return None
-        seen = True
-    return Decimal(total + current)
+        return n
+    words = [w for w in re.split(r"[\s-]+", s) if w]
+    cleaned: list[str] = []
+    for i, w in enumerate(words):
+        if w == "and":
+            if not cleaned or cleaned[-1] not in ("hundred", "thousand", "million") or i == len(words) - 1:
+                return None
+            continue
+        cleaned.append(w)
+    if not cleaned:
+        return None
+    total, chunk, last_scale = 0, [], None
+    for w in cleaned:
+        if w in _SCALES:
+            n = _under_thousand(chunk, lone_a=True)
+            if n is None or (last_scale is not None and _SCALES[w] >= last_scale):
+                return None
+            total, chunk, last_scale = total + n * _SCALES[w], [], _SCALES[w]
+        else:
+            chunk.append(w)
+    if chunk:
+        n = _under_thousand(chunk, lone_a=False)
+        if n is None:
+            return None
+        total += n
+    return Decimal(total)
 
 
 def format_number(n: Decimal) -> str:
@@ -548,6 +583,14 @@ _SYM_OP = {"×": "*", "÷": "/"}
 
 
 def arithmetic(text: str) -> tuple[str, str, str, str] | None:
+    """Never raises; see _arithmetic."""
+    try:
+        return _arithmetic(text)
+    except (ArithmeticError, ValueError):
+        return None
+
+
+def _arithmetic(text: str) -> tuple[str, str, str, str] | None:
     """A spoken sum as (a, op, b, answer words), or None. `a` and `b` are the
     operands as numbers, `op` one of + - * / %. Division by zero answers so."""
     s = text.strip().rstrip("?").strip()
@@ -585,8 +628,8 @@ def arithmetic(text: str) -> tuple[str, str, str, str] | None:
             r = a * b / 100
     except (DivisionByZero, InvalidOperation):
         return sa, op, sb, "I cannot divide by zero."
-    if abs(r) >= MAX_OPERAND * MAX_OPERAND:
-        return None
+    if abs(r) >= MAX_RESULT or (r != 0 and r.quantize(Decimal("0.000001")) == 0):
+        return None  # too big to say, or it would be said as 0: the model answers
     words = f"{sa} percent of {sb}" if op == "%" else f"{sa} {_OP_WORDS[op]} {sb}"
     return sa, op, sb, f"{words} is {format_number(r)}."
 
@@ -624,5 +667,5 @@ def _calculator(low: str, front_app: str | None) -> Intent | None:
         return None
     a, op, b, answer = sum_
     if op != "%" and is_calculator(front_app) and "divide by zero" not in answer and not a.startswith("-"):
-        return Intent("calc", text=f"{a}{op}{b}=", spoken=answer)
+        return Intent("calc", text=f"{a}{op}{b}=", spoken=answer, keys=("escape",))  # clear, then type the sum
     return Intent("say", spoken=answer)

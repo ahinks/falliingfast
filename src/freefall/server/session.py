@@ -980,20 +980,34 @@ class Session:
         return False if newest is not None and newest.t >= t_post + 0.2 else None
 
     async def check_instant(self, intent, lines_ok, probe):
-        """The Verdict for an instant step that ran (lines_ok) or was refused."""
+        """The Verdict for an instant step that ran (lines_ok) or was refused.
+        Scroll, zoom and tab are read; everything else the client only
+        acknowledged, which is "sent", never "worked". `open` is the one
+        exception: the client refuses with open_not_found unless it launched."""
         if not lines_ok:
             return verdict.DidNotHappen("it did not run")
         if self.mode == "dry-run":
             return verdict.CannotTell("dry run: nothing was sent")
+        if intent.kind == "open":
+            return verdict.Happened("the client launched it")
         kind = "scroll" if intent.kind in ("scroll", "repeat") else intent.gate
         if kind not in ("scroll", "tab", "zoom"):
-            return verdict.Happened("the client confirmed it")
+            return verdict.Sent()
         scroll0, changes0 = probe
         t_post = self.clock.now()
-        changed = await self.screen_changed_since(changes0, t_post)
         if kind == "scroll":
-            after = verdict.scroll_position(await self.read_ax()) if scroll0 is not None else None
+            after = None
+            if scroll0 is not None:  # leave as soon as the accessibility reading shows the move
+                loop = asyncio.get_running_loop()
+                end = loop.time() + 0.5
+                while True:
+                    after = verdict.scroll_position(await self.read_ax())
+                    if after is None or after != scroll0 or loop.time() >= end:
+                        break
+                    await asyncio.sleep(0.05)
+            changed = None if after is not None else await self.screen_changed_since(changes0, t_post)
             return verdict.scroll_verdict(scroll0, after, screen_changed=changed)
+        changed = await self.screen_changed_since(changes0, t_post)
         return verdict.zoom_verdict(changed) if kind == "zoom" else verdict.tab_verdict(changed)
 
     async def run_instant(self, t, intent, decider=None):
@@ -1039,16 +1053,19 @@ class Session:
             self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
             if why:
                 self.stopped.add(t.id)
+                self.verdicts[t.id] = verdict.DidNotHappen(f"it did not run: {why}")
                 await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300])
             elif v is not None:
                 await self.report_verdict(t, intent, v)
         except instant.InstantError as exc:
             self.stopped.add(t.id)
+            self.verdicts[t.id] = verdict.DidNotHappen(str(exc))
             self.tasks.note(str(exc), t.id)
             await self.emit("error", code="instant", message=str(exc))
         except TimeoutError:
             message = "Task exceeded its time limit"
             self.stopped.add(t.id)
+            self.verdicts[t.id] = verdict.DidNotHappen(message)
             self.tasks.note(message, t.id)
             await self.emit("error", code="timeout", message=message)
         except Exception as exc:
@@ -1057,8 +1074,9 @@ class Session:
 
     async def report_verdict(self, t, intent, v):
         """Record the verdict on the task (note and `verdict` field) and say
-        it when it is not a plain success. A calculator sum says its numbers
-        first; "could not check" is never turned into "done"."""
+        it only when it matters: a plain send stays silent (no "could not
+        check" after every press). A calculator sum says its numbers first;
+        "could not check" is never turned into "done"."""
         self.verdicts[t.id] = v
         self.tasks.note(v.note(), t.id)
         if self.mode == "dry-run":

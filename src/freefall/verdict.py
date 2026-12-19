@@ -32,21 +32,34 @@ MAX_READ_S = 0.3  # a reading that takes longer than this counts as unreadable (
 class Verdict:
     kind: str  # "happened" | "did_not_happen" | "cannot_tell"
     reason: str = ""
+    # "observed": a reading showed the effect (or its absence). "delivered":
+    # the client only acknowledged the input; nothing checked what it did.
+    basis: str = "observed"
 
     @property
     def happened(self) -> bool:
         return self.kind == "happened"
 
+    @property
+    def sent_only(self) -> bool:
+        return self.kind == "happened" and self.basis == "delivered"
+
     def wire(self) -> dict:
-        return {"kind": self.kind, "reason": self.reason}
+        return {"kind": self.kind, "basis": self.basis, "reason": self.reason}
 
     def note(self) -> str:
-        return f"verdict: {self.kind.replace('_', ' ')}" + (f" ({self.reason})" if self.reason else "")
+        """For the task's notes: never claims an unchecked step worked."""
+        if self.sent_only:
+            return "verdict: Sent. Not checked."
+        text = "verdict: " + self.kind.replace("_", " ")
+        return text + (f" ({self.reason})" if self.reason else "")
 
     def sentence(self) -> str | None:
-        """What to tell the user; None when nothing needs saying (it happened)."""
+        """What to say aloud; None when nothing needs saying: a verified
+        success, and a plain send (no "could not check" after every press)."""
         if self.kind == "did_not_happen":
-            return self.reason[:1].upper() + self.reason[1:] if self.reason else "That did not happen."
+            text = self.reason[:1].upper() + self.reason[1:] if self.reason else "That did not happen"
+            return text.rstrip(".") + "."
         if self.kind == "cannot_tell":
             return "I could not check that it worked."
         return None
@@ -54,6 +67,11 @@ class Verdict:
 
 def Happened(reason: str = "") -> Verdict:  # noqa: N802  (reads like the type it stands for)
     return Verdict("happened", reason)
+
+
+def Sent(reason: str = "the client confirmed it") -> Verdict:  # noqa: N802
+    """Input the client acknowledged and nothing verified."""
+    return Verdict("happened", reason, "delivered")
 
 
 def DidNotHappen(reason: str) -> Verdict:  # noqa: N802
@@ -101,34 +119,36 @@ def scroll_verdict(
 ) -> Verdict:
     """Did a scroll move the page?
 
-    Accessibility first: the same number of scroll bars readable before and
-    after, and any value different, is Happened; all equal is DidNotHappen.
-    Otherwise the screen: a changed frame is Happened, a newer frame that did
-    not change is DidNotHappen, `screen_changed` None (no newer frame) is
-    CannotTell.
+    Accessibility first: the same scroll bars readable before and after, any
+    value different, is Happened; all equal is DidNotHappen; a different
+    number of bars means the readings are not comparable (CannotTell).
+    Without both readings the screen decides, and says only what the screen
+    shows: it changed, or did not.
     """
-    if before is not None and after is not None and len(before) == len(after):
+    if before is not None and after is not None:
+        if len(before) != len(after):
+            return CannotTell("the scroll bars changed, so the readings do not compare")
         if before != after:
             return Happened("the scroll position moved")
         return DidNotHappen("the page did not move")
-    return _screen_verdict(screen_changed, "the page did not move", "the page moved", unchanged_proves=True)
+    return _screen_verdict(screen_changed, "the screen did not change", unchanged_proves=True)
 
 
 def zoom_verdict(screen_changed: bool | None) -> Verdict:
-    return _screen_verdict(screen_changed, "the zoom did not change", "the zoom changed", unchanged_proves=True)
+    return _screen_verdict(screen_changed, "the screen did not change", unchanged_proves=True)
 
 
 def tab_verdict(screen_changed: bool | None) -> Verdict:
-    """A changed screen shows the tab switched. An unchanged one proves
+    """A changed screen shows something changed. An unchanged one proves
     nothing: two tabs can look the same, and so can a single tab."""
-    return _screen_verdict(screen_changed, "", "the screen changed", unchanged_proves=False)
+    return _screen_verdict(screen_changed, "", unchanged_proves=False)
 
 
-def _screen_verdict(changed: bool | None, none_reason: str, yes_reason: str, *, unchanged_proves: bool) -> Verdict:
+def _screen_verdict(changed: bool | None, none_reason: str, *, unchanged_proves: bool) -> Verdict:
     if changed is None:
         return CannotTell("no newer screen picture to compare")
     if changed:
-        return Happened(yes_reason)
+        return Happened("the screen changed")
     if unchanged_proves:
         return DidNotHappen(none_reason)
     return CannotTell("the screen looked the same after it")

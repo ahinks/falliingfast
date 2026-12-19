@@ -1084,6 +1084,8 @@ class Brain:
     async def run(self, task: str) -> RunResult:
         """Run a task. Held keys and buttons are released however it ends,
         including a cancel (user stop, session closed) or an unexpected error."""
+        self._loop = LoopGuard()  # a new run starts the repeat count over
+        self._loop_stopped = None
         try:
             return await self._run(task)
         except BaseException:
