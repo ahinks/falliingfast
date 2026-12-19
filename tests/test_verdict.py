@@ -47,22 +47,43 @@ def test_the_session_gate_follows_the_front_app(monkeypatch):
     asyncio.run(run())
 
 
+def _bars(*pairs):
+    return tuple(((name,), value) for name, value in pairs)
+
+
 def test_scroll_that_does_not_move_says_so():
-    still = verdict.scroll_verdict((0.2,), (0.2,), screen_changed=None)
+    still = verdict.scroll_verdict(_bars(("v", 0.2)), _bars(("v", 0.2)), direction=1, screen_changed=None)
     assert still.kind == "did_not_happen" and "did not move" in still.sentence()
-    moved = verdict.scroll_verdict((0.2,), (0.4,), screen_changed=False)
-    assert moved.happened and moved.reason == "the scroll position moved"
-    assert verdict.scroll_verdict((0.2,), (0.4, 0.1), screen_changed=True).kind == "cannot_tell"  # bars differ
-    frame_only = verdict.scroll_verdict(None, None, screen_changed=True)
+    frame_only = verdict.scroll_verdict(None, None, direction=1, screen_changed=True)
     assert frame_only.happened and frame_only.reason == "the screen changed"  # never "the page moved"
-    assert verdict.scroll_verdict(None, None, screen_changed=False).reason == "the screen did not change"
+    assert verdict.scroll_verdict(None, None, direction=1, screen_changed=False).reason == "the screen did not change"
     assert verdict.zoom_verdict(True).reason == "the screen changed"
-    pos = verdict.scroll_position([{"role": "AXScrollBar", "value": "25%"}, {"role": "AXButton", "value": "3"}])
-    assert pos == (25.0,)
+    els = [{"role": "AXScrollBar", "value": "25%", "id": "vbar"}, {"role": "AXButton", "value": "3"}]
+    assert verdict.scroll_position(els) == ((("vbar",), 25.0),)
+
+
+def test_a_matched_bar_that_moved_the_scrolled_way_is_happened():
+    down = verdict.scroll_verdict(_bars(("v", 0.2)), _bars(("v", 0.4)), direction=1, screen_changed=False)
+    assert down.happened and down.reason == "the scroll position moved"
+    up = verdict.scroll_verdict(_bars(("v", 0.4)), _bars(("v", 0.2)), direction=-1, screen_changed=None)
+    assert up.happened
+
+
+def test_bars_that_cannot_be_matched_prove_nothing():
+    # Another count, or the same count with other identities (the page re-populated).
+    more = verdict.scroll_verdict(_bars(("v", 0.2)), _bars(("v", 0.4), ("h", 0.1)), direction=1, screen_changed=True)
+    assert more.kind == "cannot_tell"
+    other = verdict.scroll_verdict(_bars(("old", 0.2)), _bars(("new", 0.6)), direction=1, screen_changed=True)
+    assert other.kind == "cannot_tell"
+
+
+def test_a_bar_that_moved_the_wrong_way_is_cannot_tell():
+    wrong = verdict.scroll_verdict(_bars(("v", 0.4)), _bars(("v", 0.2)), direction=1, screen_changed=True)
+    assert wrong.kind == "cannot_tell" and "other way" in wrong.reason
 
 
 def test_cannot_tell_is_never_reported_as_done():
-    v = verdict.scroll_verdict(None, None, screen_changed=None)
+    v = verdict.scroll_verdict(None, None, direction=1, screen_changed=None)
     assert v.kind == "cannot_tell"
     assert v.sentence() == "I could not check that it worked."
     assert "done" not in v.sentence().lower() and "worked" not in v.note()
@@ -177,14 +198,13 @@ def test_the_scroll_wait_ends_as_soon_as_accessibility_shows_the_move(monkeypatc
 
     async def run():
         async with client("drive") as (ws, s):
-            reads = iter([[{"role": "AXScrollBar", "value": "0.4"}]])
 
             async def read_ax():
-                return next(reads, [{"role": "AXScrollBar", "value": "0.4"}])
+                return [{"role": "AXScrollBar", "value": "0.4", "id": "v"}]
 
             s.read_ax = read_ax
             t0 = asyncio.get_running_loop().time()
-            v = await s.check_instant(instant.match("scroll down"), True, ((0.1,), s.ring.changes))
+            v = await s.check_instant(instant.match("scroll down"), True, (_bars(("v", 0.1)), s.ring.changes))
             assert v.happened and v.reason == "the scroll position moved"
             assert asyncio.get_running_loop().time() - t0 < 0.3
 

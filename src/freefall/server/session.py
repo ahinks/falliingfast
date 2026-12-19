@@ -1006,7 +1006,8 @@ class Session:
                         break
                     await asyncio.sleep(0.05)
             changed = None if after is not None else await self.screen_changed_since(changes0, t_post)
-            return verdict.scroll_verdict(scroll0, after, screen_changed=changed)
+            way = intent.dy or intent.dx or intent.pages
+            return verdict.scroll_verdict(scroll0, after, direction=1 if way > 0 else -1, screen_changed=changed)
         changed = await self.screen_changed_since(changes0, t_post)
         return verdict.zoom_verdict(changed) if kind == "zoom" else verdict.tab_verdict(changed)
 

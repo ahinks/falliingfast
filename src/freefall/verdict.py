@@ -97,9 +97,10 @@ def _number(v) -> float | None:
     return None
 
 
-def scroll_position(elements) -> tuple[float, ...] | None:
-    """The page's scroll position from accessibility values: one number per
-    scroll bar that reports one, in table order. None when none is readable."""
+def scroll_position(elements) -> tuple[tuple[tuple, float], ...] | None:
+    """The page's scroll bars from accessibility: (identity, value) per bar that
+    reports a value, in table order. Identity is the client's element `id` when
+    it gives one, else role, name and rectangle. None when none is readable."""
     if not isinstance(elements, list):
         return None
     out = []
@@ -107,29 +108,41 @@ def scroll_position(elements) -> tuple[float, ...] | None:
         if isinstance(el, dict) and _SCROLLBAR.search(str(el.get("role", ""))):
             n = _number(el.get("value"))
             if n is not None:
-                out.append(n)
+                who = el.get("id") or (
+                    el.get("role"),
+                    el.get("title") or el.get("label"),
+                    *(el.get(k) for k in ("x", "y", "w", "h")),
+                )
+                out.append(((who,), n))
     return tuple(out) or None
 
 
 def scroll_verdict(
-    before: tuple[float, ...] | None,
-    after: tuple[float, ...] | None,
+    before,
+    after,
     *,
+    direction: int,
     screen_changed: bool | None,
 ) -> Verdict:
-    """Did a scroll move the page?
+    """Did the scroll we sent move what we scrolled? `direction` is +1 for
+    down (or right), -1 for up (or left).
 
-    Accessibility first: the same scroll bars readable before and after, any
-    value different, is Happened; all equal is DidNotHappen; a different
-    number of bars means the readings are not comparable (CannotTell).
-    Without both readings the screen decides, and says only what the screen
-    shows: it changed, or did not.
+    Accessibility first: the bars must match one to one by identity before and
+    after. Happened needs a matched bar whose value moved in the scroll's
+    direction; all equal is DidNotHappen; bars that cannot be matched (other
+    count, other identities: the page re-populated) or a value that moved the
+    other way prove nothing (CannotTell). Without both readings the screen
+    decides and says only what it shows: it changed, or did not.
     """
     if before is not None and after is not None:
-        if len(before) != len(after):
-            return CannotTell("the scroll bars changed, so the readings do not compare")
-        if before != after:
+        old, new = dict(before), dict(after)
+        if len(old) != len(before) or len(new) != len(after) or old.keys() != new.keys():
+            return CannotTell("the scroll bars could not be matched before and after")
+        deltas = [new[k] - old[k] for k in old]
+        if any(d * direction > 0 for d in deltas):
             return Happened("the scroll position moved")
+        if any(deltas):
+            return CannotTell("the scroll position moved the other way")
         return DidNotHappen("the page did not move")
     return _screen_verdict(screen_changed, "the screen did not change", unchanged_proves=True)
 
