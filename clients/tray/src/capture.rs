@@ -9,6 +9,7 @@
 //! assistants cost nothing.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread;
@@ -193,6 +194,22 @@ impl Captures {
 /// needs it after it closed.
 pub type OpenSource = Box<dyn FnMut() -> Result<Box<dyn Capture>, String> + Send>;
 
+/// Sources opened, process-wide (each open on Wayland is a screen sharing
+/// session from the portal), and frames grabbed from them: what the idle
+/// budgets (tests/idle.rs) and the benchmark (scripts/bench.py) count.
+static OPENS: AtomicU64 = AtomicU64::new(0);
+static GRABS: AtomicU64 = AtomicU64::new(0);
+
+/// Capture sources opened (tried) since the app started.
+pub fn opens() -> u64 {
+    OPENS.load(Ordering::Relaxed)
+}
+
+/// Frames grabbed from a source since the app started.
+pub fn grabs() -> u64 {
+    GRABS.load(Ordering::Relaxed)
+}
+
 /// A source that grabbed nothing for this long closes: no task has run for
 /// a minute (a running task grabs every tick; asking for the windows or a
 /// display's bounds does not keep it open). On Wayland that ends the portal
@@ -271,6 +288,9 @@ pub fn on_own_thread_timed(
                 source = None;
             }
             let opening = source.is_none();
+            if opening {
+                OPENS.fetch_add(1, Ordering::Relaxed);
+            }
             let source = source.get_or_insert_with(&mut open);
             // Stamped once the open returned: the user may take a while to
             // answer its dialog, and that wait is neither idle nor a gap
@@ -283,7 +303,13 @@ pub fn on_own_thread_timed(
                 (Ok(s), Ask::Displays(reply)) => drop(reply.send(s.displays())),
                 (Ok(s), Ask::Bounds(display, reply)) => drop(reply.send(s.display_bounds(display))),
                 (Ok(s), Ask::Windows(reply)) => drop(reply.send(s.windows())),
-                (Ok(s), Ask::Grab(display, plan, reply)) => drop(reply.send(s.grab(display, &plan))),
+                (Ok(s), Ask::Grab(display, plan, reply)) => {
+                    let frame = s.grab(display, &plan);
+                    if frame.is_ok() {
+                        GRABS.fetch_add(1, Ordering::Relaxed);
+                    }
+                    drop(reply.send(frame))
+                }
                 (Err(_), Ask::Displays(reply)) => drop(reply.send(Vec::new())),
                 (Err(_), Ask::Bounds(_, reply)) => drop(reply.send(None)),
                 (Err(_), Ask::Windows(reply)) => drop(reply.send(Vec::new())),
