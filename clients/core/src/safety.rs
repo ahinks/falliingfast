@@ -91,6 +91,13 @@ pub const TAKEOVER_WINDOW_S: f64 = 0.25;
 pub struct InputArbiter {
     pub kill: KillSwitch,
     moves: Vec<f64>,
+    /// The newest event time seen, in the monitor's own clock.
+    latest: f64,
+    /// Input at or before this time is older than the current step's own work
+    /// and is not a takeover (the Return that sent a typed request, the click
+    /// on "Allow once"). Escape always counts. Idea from Airglide's
+    /// `HumanTakeoverMonitor.arm` (MIT), reimplemented.
+    armed_at: Option<f64>,
 }
 
 impl InputArbiter {
@@ -98,9 +105,21 @@ impl InputArbiter {
         InputArbiter {
             kill: KillSwitch::new(),
             moves: Vec::new(),
+            latest: f64::NEG_INFINITY,
+            armed_at: None,
         }
     }
+    /// A step's own work begins now: every event seen so far is older than it.
+    /// The caller feeds the monitor's pending events first, so a key that
+    /// started the request is behind this line, not a takeover.
+    pub fn arm(&mut self) {
+        self.armed_at = Some(self.latest);
+        self.moves.clear();
+    }
     pub fn observe(&mut self, e: UserEvent, agent_busy: bool) -> Decision {
+        if e.t > self.latest {
+            self.latest = e.t;
+        }
         if e.tag == EVENT_TAG {
             return Decision::Ignore;
         }
@@ -114,7 +133,7 @@ impl InputArbiter {
                 Decision::Ignore
             };
         }
-        if !agent_busy {
+        if !agent_busy || self.armed_at.is_some_and(|a| e.t <= a) {
             return Decision::Ignore;
         }
         match e.kind {
@@ -186,6 +205,29 @@ mod tests {
         assert_eq!(a.observe(key(true, 1.5), false), Decision::Ignore); // too slow: starts again
         assert_eq!(a.observe(key(true, 2.2), true), Decision::KillAll);
         assert!(a.kill.stopped());
+    }
+
+    #[test]
+    fn input_at_or_before_the_arm_line_is_older_than_the_step() {
+        let mut a = InputArbiter::new();
+        let click = |t| UserEvent {
+            kind: UserEventKind::MouseDown,
+            tag: 0,
+            t,
+        };
+        // Seen while idle (the Return that sent the request), then the step starts.
+        assert_eq!(a.observe(click(1.0), false), Decision::Ignore);
+        a.arm();
+        assert_eq!(a.observe(click(1.0), true), Decision::Ignore, "same moment: older");
+        assert_eq!(
+            a.observe(click(0.5), true),
+            Decision::Ignore,
+            "a late delivery of old input"
+        );
+        assert_eq!(a.observe(click(1.2), true), Decision::Interrupt);
+        // Esc twice always counts, armed or not.
+        assert_eq!(a.observe(key(true, 0.1), true), Decision::Interrupt);
+        assert_eq!(a.observe(key(true, 0.5), true), Decision::KillAll);
     }
 
     #[test]

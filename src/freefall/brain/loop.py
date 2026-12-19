@@ -44,6 +44,7 @@ from ..tasks import TaskStore
 from ..telemetry import Telemetry
 from ..types import Frame
 from ..usage import UsageSink
+from ..verdict import LoopGuard
 from ..platforms import resolve_platform
 from .prompt import build_context, system_prompt
 
@@ -257,6 +258,10 @@ class Brain:
         self._prev_actions: list[str] = []
         self._repeat_streak = 0
         self._repeat_blocked = 0
+        # Command-level backstop (verdict.LoopGuard): one command more than
+        # three times in a row with no screen change, across turns too.
+        self._loop = LoopGuard()
+        self._loop_stopped: str | None = None
 
     # ------------------------------------------------------------------ utils
     def _log(self, type_: str, **fields) -> None:
@@ -505,6 +510,16 @@ class Brain:
             self.confirmed.append(f"{cmd.as_written} (skipped: the same action already ran in the last two turns)")
             self.print(f"  SKIPPED {cmd.raw}: repeated")
             self._log("repeat_skipped", line=cmd.raw)
+            self._finish_timing(timing)
+            return
+        if cmd.verb in MUTATING and not self._loop.before(cmd.as_written, getattr(self.ring, "changes", None)):
+            if assessment is not None:
+                assessment.cancel()
+            timing.dispatched_t = self.clock.now()
+            timing.extra["verdict"] = "deny"
+            self._loop_stopped = cmd.as_written
+            self.confirmed.append(f"{cmd.as_written} (skipped: it already ran {self._loop.limit} times in a row)")
+            self._log("loop_guard", line=cmd.raw)
             self._finish_timing(timing)
             return
         self._showed = True
@@ -1200,6 +1215,13 @@ class Brain:
                 break
             # Let the screen react before the next observation.
             await self._settle()
+            if self._loop_stopped is not None:
+                result.status = "stuck"
+                result.error = (
+                    f"the same command ran {self._loop.limit} times in a row without changing the screen: "
+                    + self._loop_stopped
+                )[:300]
+                break
             if self._after_repeat(changes0):
                 result.status = "stuck"
                 result.error = (

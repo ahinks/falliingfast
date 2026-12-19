@@ -368,13 +368,24 @@ impl<T: Transport> Client<T> {
             BrainEvent::Say(s) => self.said.push(s.text.clone()),
             BrainEvent::Error(e) => self.log.push(format!("brain error {}: {}", e.code, e.message)),
             BrainEvent::Commands(c) => {
+                // Take in what the user did before this step began (the Return
+                // that sent the request, the click on Allow once): it is older
+                // than the step's own work and never a takeover. Esc twice in
+                // that backlog still stops the session.
+                let mut backlog = Some(self.poll_user()?);
+                self.arbiter.arm();
                 let mut results: Vec<CommandResult> = Vec::new();
                 for (i, cmd) in c.cmds.iter().enumerate() {
                     // In flight: this command and the ones after it.
                     self.in_flight = c.cmds[i..].iter().map(|c| c.cmd_id.clone()).collect();
                     // The user moves first: a takeover or Esc twice since the
                     // last command NACKs the rest, which then never run.
-                    if self.poll_user()? != Decision::Ignore {
+                    // The first command's poll is the backlog poll above.
+                    let seen = match backlog.take() {
+                        Some(d) => d,
+                        None => self.poll_user()?,
+                    };
+                    if seen != Decision::Ignore {
                         let at = self.now();
                         results.extend(c.cmds[i..].iter().map(|c| CommandResult {
                             cmd_id: c.cmd_id.clone(),

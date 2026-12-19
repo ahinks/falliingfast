@@ -351,6 +351,7 @@ def test_instant_runs_through_gate_and_mode(monkeypatch):
 
     async def run():
         async with client("background") as (ws, s):
+            await send(ws, "client.state", held=[], frontmost_app="Firefox")  # a browser: tab keys are standard
             await send(ws, "input.text.append", text="next tab")
             safety = await until(ws, "computer.safety.finished")
             assert safety["outcome"] == "allow"  # control+tab is a safe navigation combo

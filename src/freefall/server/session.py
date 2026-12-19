@@ -14,7 +14,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from .. import draw, instant, workflows
+from .. import draw, instant, verdict, workflows
 from ..workflows import Workflows
 from ..audio.stt import AudioTooLong, MissingSTTKey, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
@@ -221,6 +221,7 @@ class Session:
         self.runs = {}  # task id -> TaskRun: usage and time of tasks run in this session
         self.user_tasks = set()  # task ids the user started in the app (origin "user")
         self.displays = {}  # display id -> session.create display info (origin, size in points)
+        self.verdicts = {}  # task id -> Verdict of its last instant step (verdict.py)
         self.last_scroll = None  # (brain clock, dx, dy) of the last scroll that ran: "again"
         self.request_pointer = None  # {x, y} global points sent with the current request
         self.telemetry = None  # also set by the bench for planner runs
@@ -622,6 +623,8 @@ class Session:
         )
         if run := self.runs.get(t.id):
             out["usage"] = run.wire()
+        if v := self.verdicts.get(t.id):
+            out["verdict"] = v.wire()  # additive: older apps ignore it
         return out
 
     def begin_run(self, t, instant, spoken=None):
@@ -771,7 +774,15 @@ class Session:
         # A task re-activated from the list or sent to a named provider is
         # always planned by the model.
         if key is None and provider is None:
-            intent = instant.match(text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform)
+            intent = instant.match(
+                text,
+                last_scroll=self.last_scroll,
+                now=self.clock.now(),
+                platform=self.platform,
+                front_app=self.front_app(),
+            )
+            if intent is not None and intent.gate and not await self.gate_open(intent):
+                intent = None  # tab/zoom keys are not standard in this app: the model looks at the screen
             if intent is not None and intent.kind == "workflow" and not self.workflow_exists(intent.text):
                 intent = None  # not one of the user's workflows: "run the CI workflow and email me" is a task
             if intent is not None:
@@ -931,9 +942,66 @@ class Session:
         names = store.names()
         return "Saved workflows: " + ", ".join(names) + "." if names else "No saved workflows yet."
 
+    def front_app(self):
+        """The app that receives this session's keys, when known: the shared
+        app, else the client's last frontmost report. None: unknown."""
+        name = self.target_app or self.state.get("frontmost_app")
+        return name if isinstance(name, str) and name.strip() else None
+
+    async def read_ax(self):
+        """The front app's accessibility table, bounded (verdict.MAX_READ_S);
+        None when the client has none, is slow, or fails: unreadable, not an error."""
+        if "ax.query" not in self.capabilities:
+            return None
+        try:
+            return await asyncio.wait_for(self.ax_query(), verdict.MAX_READ_S)
+        except Exception:
+            return None
+
+    async def gate_open(self, intent):
+        """May this tab/zoom intent run without the model: the front app is in
+        instant.py's supported set, or accessibility shows the control."""
+        app = self.front_app()
+        if instant.supported_app(intent.gate, app, self.platform):
+            return True
+        return instant.gate_allows(intent, app, await self.read_ax(), self.platform)
+
+    async def screen_changed_since(self, changes0, t_post, wait=0.5):
+        """True: a changed frame arrived. False: none did although a frame
+        captured well after the action exists (the screen looked the same).
+        None: no such later frame, so the screen proves nothing."""
+        loop = asyncio.get_running_loop()
+        end = loop.time() + wait
+        while self.ring.changes <= changes0 and loop.time() < end:
+            await asyncio.sleep(0.02)
+        if self.ring.changes > changes0:
+            return True
+        newest = self.ring.newest()
+        return False if newest is not None and newest.t >= t_post + 0.2 else None
+
+    async def check_instant(self, intent, lines_ok, probe):
+        """The Verdict for an instant step that ran (lines_ok) or was refused."""
+        if not lines_ok:
+            return verdict.DidNotHappen("it did not run")
+        if self.mode == "dry-run":
+            return verdict.CannotTell("dry run: nothing was sent")
+        kind = "scroll" if intent.kind in ("scroll", "repeat") else intent.gate
+        if kind not in ("scroll", "tab", "zoom"):
+            return verdict.Happened("the client confirmed it")
+        scroll0, changes0 = probe
+        t_post = self.clock.now()
+        changed = await self.screen_changed_since(changes0, t_post)
+        if kind == "scroll":
+            after = verdict.scroll_position(await self.read_ax()) if scroll0 is not None else None
+            return verdict.scroll_verdict(scroll0, after, screen_changed=changed)
+        return verdict.zoom_verdict(changed) if kind == "zoom" else verdict.tab_verdict(changed)
+
     async def run_instant(self, t, intent, decider=None):
         """The matched lines go through the same safety gate, mode checks and
-        client acknowledgements as a model's lines; no model is called."""
+        client acknowledgements as a model's lines; no model is called.
+        Every step ends in a Verdict (verdict.py): what happened is said as it
+        is, and "could not check" is never reported as done."""
+        v = None
         try:
             async with asyncio.timeout(self.cfg.max_seconds):
                 await self.fresh()
@@ -942,9 +1010,20 @@ class Session:
                     await self.emit("say", text=self.manage_workflows(store, intent))
                     await self.finish_instant(t)
                     return
+                if intent.kind == "say":  # a sum answered in words: no screen, no model
+                    await self.emit("say", text=intent.spoken)
+                    self.tasks.note("instant: " + intent.spoken, t.id)
+                    self.verdicts[t.id] = verdict.Happened("answered here without a model")
+                    await self.finish_instant(t)
+                    return
                 frame = self.ring.newest() or await self.ring.wait_first()
                 if frame is None:
                     raise instant.InstantError("No screen frame yet: Freefall needs Screen Recording to act.")
+                probe = (None, 0)
+                if intent.kind in ("scroll", "repeat") and self.mode != "dry-run":
+                    probe = (verdict.scroll_position(await self.read_ax()), self.ring.changes)
+                elif intent.gate:
+                    probe = (None, self.ring.changes)
                 if intent.kind == "workflow":
                     steps = store.run(intent.text, dict(intent.values), self.platform)
                     b = self.brain(decider=decider, model=NoModel())
@@ -956,10 +1035,13 @@ class Session:
                     await self.publish_tasks()
                     await b.raw(lines)
                     why = self.instant_failure(b, 0, len(lines))
+                v = await self.check_instant(intent, not why, probe)
             self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
             if why:
                 self.stopped.add(t.id)
                 await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300])
+            elif v is not None:
+                await self.report_verdict(t, intent, v)
         except instant.InstantError as exc:
             self.stopped.add(t.id)
             self.tasks.note(str(exc), t.id)
@@ -972,6 +1054,22 @@ class Session:
         except Exception as exc:
             await self.task_crashed(t, exc)
         await self.finish_instant(t)
+
+    async def report_verdict(self, t, intent, v):
+        """Record the verdict on the task (note and `verdict` field) and say
+        it when it is not a plain success. A calculator sum says its numbers
+        first; "could not check" is never turned into "done"."""
+        self.verdicts[t.id] = v
+        self.tasks.note(v.note(), t.id)
+        if self.mode == "dry-run":
+            return  # a preview: nothing ran, so nothing to confirm or deny
+        parts = [intent.spoken] if intent.spoken else []
+        if sentence := v.sentence():
+            parts.append(sentence)
+        if v.kind == "did_not_happen":
+            self.stopped.add(t.id)
+        if parts:
+            await self.emit("say", text=" ".join(parts))
 
     # ------------------------------------------------------------- live mode
     async def live_start(self, provider=None):

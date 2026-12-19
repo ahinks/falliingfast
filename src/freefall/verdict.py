@@ -1,0 +1,162 @@
+"""Honest results for instant commands: did it happen, did it not, or can we not tell.
+
+A shortcut that was sent is not a shortcut that worked. Every instant step
+ends in one of three verdicts, each with a plain reason:
+
+    Happened      a reading shows the effect (the scroll position moved, the
+                  screen changed, the client launched the app)
+    DidNotHappen  a reading that WOULD have shown the effect was available
+                  before and after, and it stayed the same
+    CannotTell    no usable reading (accessibility not readable, no new frame
+                  arrived, the command was only planned): never reported as done
+
+The rule is Airglide's "deny only what a reading proves" (castor639/airglide,
+MIT licence; ideas reimplemented here, no code copied): a missing or unequal
+reading proves nothing, so it is CannotTell, not a failure.
+
+Also here: a loop guard that stops one command repeating more than three
+times in a row while the screen stays the same, and the small readers the
+verdicts use (scroll position from accessibility values).
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+MAX_SAME_COMMAND = 3  # the fourth identical command in a row, with no change on screen, is stopped
+MAX_READ_S = 0.3  # a reading that takes longer than this counts as unreadable (Airglide's cap)
+
+
+@dataclass(frozen=True)
+class Verdict:
+    kind: str  # "happened" | "did_not_happen" | "cannot_tell"
+    reason: str = ""
+
+    @property
+    def happened(self) -> bool:
+        return self.kind == "happened"
+
+    def wire(self) -> dict:
+        return {"kind": self.kind, "reason": self.reason}
+
+    def note(self) -> str:
+        return f"verdict: {self.kind.replace('_', ' ')}" + (f" ({self.reason})" if self.reason else "")
+
+    def sentence(self) -> str | None:
+        """What to tell the user; None when nothing needs saying (it happened)."""
+        if self.kind == "did_not_happen":
+            return self.reason[:1].upper() + self.reason[1:] if self.reason else "That did not happen."
+        if self.kind == "cannot_tell":
+            return "I could not check that it worked."
+        return None
+
+
+def Happened(reason: str = "") -> Verdict:  # noqa: N802  (reads like the type it stands for)
+    return Verdict("happened", reason)
+
+
+def DidNotHappen(reason: str) -> Verdict:  # noqa: N802
+    return Verdict("did_not_happen", reason)
+
+
+def CannotTell(reason: str) -> Verdict:  # noqa: N802
+    return Verdict("cannot_tell", reason)
+
+
+_SCROLLBAR = re.compile(r"scroll\s*[-_]?\s*bar", re.I)
+
+
+def _number(v) -> float | None:
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    if isinstance(v, str):
+        m = re.fullmatch(r"\s*(-?\d+(?:[.,]\d+)?)\s*%?\s*", v)
+        if m:
+            return float(m.group(1).replace(",", "."))
+    return None
+
+
+def scroll_position(elements) -> tuple[float, ...] | None:
+    """The page's scroll position from accessibility values: one number per
+    scroll bar that reports one, in table order. None when none is readable."""
+    if not isinstance(elements, list):
+        return None
+    out = []
+    for el in elements:
+        if isinstance(el, dict) and _SCROLLBAR.search(str(el.get("role", ""))):
+            n = _number(el.get("value"))
+            if n is not None:
+                out.append(n)
+    return tuple(out) or None
+
+
+def scroll_verdict(
+    before: tuple[float, ...] | None,
+    after: tuple[float, ...] | None,
+    *,
+    screen_changed: bool | None,
+) -> Verdict:
+    """Did a scroll move the page?
+
+    Accessibility first: the same number of scroll bars readable before and
+    after, and any value different, is Happened; all equal is DidNotHappen.
+    Otherwise the screen: a changed frame is Happened, a newer frame that did
+    not change is DidNotHappen, `screen_changed` None (no newer frame) is
+    CannotTell.
+    """
+    if before is not None and after is not None and len(before) == len(after):
+        if before != after:
+            return Happened("the scroll position moved")
+        return DidNotHappen("the page did not move")
+    return _screen_verdict(screen_changed, "the page did not move", "the page moved", unchanged_proves=True)
+
+
+def zoom_verdict(screen_changed: bool | None) -> Verdict:
+    return _screen_verdict(screen_changed, "the zoom did not change", "the zoom changed", unchanged_proves=True)
+
+
+def tab_verdict(screen_changed: bool | None) -> Verdict:
+    """A changed screen shows the tab switched. An unchanged one proves
+    nothing: two tabs can look the same, and so can a single tab."""
+    return _screen_verdict(screen_changed, "", "the screen changed", unchanged_proves=False)
+
+
+def _screen_verdict(changed: bool | None, none_reason: str, yes_reason: str, *, unchanged_proves: bool) -> Verdict:
+    if changed is None:
+        return CannotTell("no newer screen picture to compare")
+    if changed:
+        return Happened(yes_reason)
+    if unchanged_proves:
+        return DidNotHappen(none_reason)
+    return CannotTell("the screen looked the same after it")
+
+
+class LoopGuard:
+    """Stops a task that sends the same command again and again.
+
+    `before(key, changes)` is asked ahead of every acting command. `key` is the
+    command as written; `changes` is a counter that rises whenever the screen
+    changed (FrameRing.changes). The same key more than `limit` times in a row
+    with no screen change in between is refused, which also covers a step
+    that keeps failing the same way (a failed step changes nothing). Another
+    command, or a change on screen since the last attempt, starts the count over.
+    """
+
+    def __init__(self, limit: int = MAX_SAME_COMMAND) -> None:
+        self.limit = limit
+        self._key: str | None = None
+        self._count = 0
+        self._changes: int | None = None
+
+    def before(self, key: str, changes: int | None = None) -> bool:
+        """True: run it. False: this would be the repeat past the limit."""
+        moved = changes is not None and changes != self._changes
+        self._changes = changes
+        if key != self._key or moved:
+            self._key, self._count = key, 1
+            return True
+        self._count += 1
+        return self._count <= self.limit

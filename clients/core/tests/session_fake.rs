@@ -405,6 +405,38 @@ fn takeover_fires_while_a_batch_runs_and_the_rest_never_runs() {
 }
 
 #[test]
+fn input_older_than_the_step_is_no_takeover() {
+    // The click (t = 1.0) was made before the batch arrived, like the Return
+    // that sent a typed request: it is behind the step's start and ignored.
+    let (mut c, mut brain, h) = drive_session();
+    c.set_user_monitor(monitor(vec![vec![CLICK], vec![], vec![]]));
+    let r = command(&mut brain, &mut c, json!([cmd("c1", "press a"), cmd("c2", "press b")]));
+    assert!(r.iter().all(|r| r["ok"] == json!(true)), "{r:?}");
+    assert_eq!(h.posted.borrow().len(), 4, "both keys went down and up");
+}
+
+#[test]
+fn input_newer_than_the_step_still_takes_over() {
+    let (mut c, mut brain, h) = drive_session();
+    let later = UserEvent { t: 2.0, ..CLICK };
+    c.set_user_monitor(monitor(vec![vec![CLICK], vec![], vec![later]]));
+    brain.say(
+        "computer.commands",
+        json!({"cmds": [cmd("c1", "press a"), cmd("c2", "press b"), cmd("c3", "press c")]}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(brain.expect("computer.input.nack")["cmd_ids"], json!(["c3"]));
+    let r = brain.expect("computer.command.results")["results"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(r[0]["ok"], json!(true));
+    assert_eq!(r[1]["ok"], json!(true));
+    assert_eq!(r[2]["error"], json!("bad_command: interrupted by the user"));
+    assert_eq!(h.posted.borrow().len(), 4, "c3 never posted");
+}
+
+#[test]
 fn escape_twice_mid_batch_stops_before_the_next_command_in_any_mode() {
     // Background: takeover is off, Esc twice still stops the batch at once.
     let (mut c, mut brain, h) = session(Mode::Background, true);

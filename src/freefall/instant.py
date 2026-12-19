@@ -5,7 +5,15 @@
     scroll down a [full] page | page down | scroll up 2 pages | half a page
                                -> scroll X Y 0 DY   (a page is 85% of the frame height)
     next tab | previous tab    -> press control+tab | press control+shift+tab
-    zoom in | zoom out         -> press cmd+= | press cmd+-   (ctrl on Windows and Linux)
+    zoom in | zoom out | reset zoom
+                               -> press cmd+= | cmd+- | cmd+0   (ctrl on Windows and Linux)
+                                  tab and zoom run only in an app where those keys are
+                                  standard (supported_app) or that shows tabs/zoom
+                                  through accessibility; any other app: the model decides
+    what is 12 times 7 | what's 15 percent of 80 | add 2 and 2
+                               -> answered here in words (no model, no screen); typed into
+                                  Calculator instead when Calculator is in front
+    press 7, 8, 9              -> typed into Calculator, only when Calculator is in front
     press <key chord>          -> press <chord>
     click | double click | right click   -> at the pointer
     type <text>                -> type "<text>"
@@ -23,6 +31,11 @@ model wrote. Anything else, including a phrase that only looks like one of
 these ("open the settings and turn on dark mode", "type a reply to Anna"),
 returns None and goes to the model as before. No model, network or key is
 needed for a match.
+
+Ideas from Airglide (castor639/airglide, MIT licence), reimplemented, no code
+copied: shortcuts gated by the front app, spoken arithmetic answered exactly,
+Calculator keys with the numbers spoken back, and (verdict.py) results that
+say "did not happen" or "could not tell" instead of claiming success.
 """
 
 from __future__ import annotations
@@ -31,6 +44,7 @@ import json
 import math
 import re
 from dataclasses import dataclass
+from decimal import Decimal, DivisionByZero, InvalidOperation
 
 from .act.keys import parse_combo
 from .platforms import resolve_platform
@@ -78,7 +92,10 @@ _WF_LIST = re.compile(r"^list\s+(?:my\s+|saved\s+|the\s+)?workflows$", re.I)
 _WF_DELETE = re.compile(r"^delete\s+(?:the\s+|my\s+)?workflow\s+([\w -]{1,60})$", re.I)
 MAX_SAVE_CHARS = 4000
 _TAB = re.compile(r"^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?(next|previous|prev)\s+tab$", re.I)
-_ZOOM = re.compile(r"^zoom\s+(in|out)$", re.I)
+_ZOOM = re.compile(
+    r"^(?:zoom\s+(in|out)|((?:reset|restore)\s+(?:the\s+)?zoom|(?:actual|normal|default)\s+size|zoom\s+(?:reset|to\s+(?:100|normal))))$",
+    re.I,
+)
 _CLICK = re.compile(r"^(double[\s-]?click|right[\s-]?click|click)(?:\s+(?:here|there|it|that))?$", re.I)
 _REPEAT = re.compile(
     r"^(?:(again|once\s+more|one\s+more\s+time|keep\s+going|keep\s+scrolling|scroll\s+more|more)"
@@ -93,7 +110,7 @@ class InstantError(ValueError):
 
 @dataclass(frozen=True)
 class Intent:
-    kind: str  # open | scroll | press | click | type | repeat | workflow | wf_save | wf_list | wf_delete
+    kind: str  # open | scroll | press | click | type | repeat | workflow | wf_save | wf_list | wf_delete | say | calc
     text: str = ""  # open: the name; type: the text
     keys: tuple[str, ...] = ()
     dx: int = 0
@@ -104,6 +121,8 @@ class Intent:
     pages: float = 0.0  # scroll: signed pages (down > 0); plan() turns it into pixels of the frame
     values: tuple[tuple[str, str], ...] = ()  # workflow: (field, value) pairs; field "" is the single field
     payload: str = ""  # wf_save: the steps JSON; text is the workflow name
+    gate: str = ""  # press: "tab" or "zoom" shortcuts only run in an app that supports them (supported_app)
+    spoken: str = ""  # say, calc: the sentence to say back ("12 times 7 is 84.")
 
 
 def _clean(text: str) -> str:
@@ -155,12 +174,16 @@ def match(
     last_scroll: tuple[float, int, int] | None = None,
     now: float | None = None,
     platform: str | None = None,
+    front_app: str | None = None,
 ) -> Intent | None:
     """The instant command `text` asks for, or None (send it to the model).
 
     `last_scroll` is (time, dx, dy) of the last scroll that ran in this
     session; "again" and "a little more" match only within 15 s of it.
     `platform` (session.create; None: the brain's own OS): zoom uses ctrl off macOS.
+    `front_app`: the app that receives the keys, when known; Calculator keys
+    are used only when it is Calculator. Tab and zoom matches carry `gate`;
+    the session checks it (gate_allows) before running them.
     """
     if not isinstance(text, str) or "\n" in text.strip():
         return None
@@ -226,6 +249,10 @@ def match(
         name = _workflow_name(m.group(1))
         return Intent("wf_delete", text=name) if name else None
 
+    calc = _calculator(low, front_app)
+    if calc is not None:
+        return calc
+
     m = _SCROLL.match(low)
     if m:
         sign = 1 if m.group(1) == "down" else -1
@@ -265,12 +292,13 @@ def match(
     m = _TAB.match(low)
     if m:
         keys = ("control", "tab") if m.group(1) == "next" else ("control", "shift", "tab")
-        return Intent("press", keys=keys)
+        return Intent("press", keys=keys, gate="tab")
 
     m = _ZOOM.match(low)
     if m:
         shortcut = "cmd" if resolve_platform(platform) == "macos" else "control"  # ctrl on Windows and Linux
-        return Intent("press", keys=(shortcut, "=") if m.group(1) == "in" else (shortcut, "-"))
+        key = "0" if m.group(2) else "=" if m.group(1) == "in" else "-"
+        return Intent("press", keys=(shortcut, key), gate="zoom")
 
     if verb == "press" and rest:
         chord = re.sub(r"^(the\s+)", "", rest, flags=re.I)
@@ -330,8 +358,10 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
         return [f"scroll {x} {y} {_scaled(intent.dx, intent.scale)} {_scaled(intent.dy, intent.scale)}"]
     if k == "press":
         return ["press " + "+".join(intent.keys)]
-    if k == "type":
+    if k in ("type", "calc"):
         return ["type " + quote(intent.text)]
+    if k == "say":
+        return []
     if k == "open":
         return ["open " + quote(intent.text)]
     if k in ("workflow", "wf_save", "wf_list", "wf_delete"):
@@ -375,3 +405,224 @@ def pointer_in_frame(gx: float, gy: float, frame, displays: dict) -> tuple[int, 
     if not (0 <= lx < w_pt and 0 <= ly < h_pt):
         return None
     return int(lx * frame.width / w_pt), int(ly * frame.height / h_pt)
+
+
+# ------------------------------------------------------------- app gating
+# Tab and zoom shortcuts are only "standard" in some apps. Anywhere else the
+# same keys do something else (or nothing), so the phrase goes to the model,
+# which can look at the screen. Names are lower case, compared after
+# normalising the reported app name (extension, spaces, dashes dropped).
+# Reasoned from each vendor's documented shortcuts, not verified on devices;
+# keep it short and add an app only when its keys are known.
+_BROWSERS = {
+    "firefox",
+    "googlechrome",
+    "chrome",
+    "chromium",
+    "brave",
+    "bravebrowser",
+    "microsoftedge",
+    "msedge",
+    "edge",
+    "opera",
+    "vivaldi",
+    "librewolf",
+    "zenbrowser",
+}
+_TAB_ZOOM_APPS = {
+    "windows": _BROWSERS | {"windowsterminal", "notepad", "code", "visualstudiocode", "notepad++"},
+    "linux": _BROWSERS | {"gnometerminal", "tilix", "dolphin", "nautilus", "files", "code", "visualstudiocode", "kate"},
+    "macos": _BROWSERS | {"safari", "arc", "terminal", "iterm2", "iterm", "code", "visualstudiocode", "finder"},
+}
+# Apps where only one of the two is standard.
+_TAB_ONLY = {"windows": {"fileexplorer", "explorer"}, "linux": {"konsole"}, "macos": set()}
+_ZOOM_ONLY = {"windows": set(), "linux": {"konsole", "gedit", "texteditor"}, "macos": {"textedit"}}
+_CALCULATOR = {"calculator", "calc", "gnomecalculator", "kcalc", "microsoftcalculator", "windowscalculator"}
+
+
+def _app_key(name: str | None) -> str:
+    s = (name or "").lower().strip()
+    s = re.sub(r"\.(exe|app)$", "", s)
+    return re.sub(r"[\s_.-]+", "", s) if s != "notepad++" else s
+
+
+def supported_app(kind: str, app: str | None, platform: str | None = None) -> bool:
+    """Is `app` one where the `kind` ("tab" or "zoom") shortcut is standard?"""
+    key = _app_key(app)
+    if not key:
+        return False
+    plat = resolve_platform(platform)
+    plat = plat if plat in _TAB_ZOOM_APPS else "linux"
+    extra = _TAB_ONLY[plat] if kind == "tab" else _ZOOM_ONLY[plat]
+    return key in _TAB_ZOOM_APPS[plat] or key in extra
+
+
+def _role(el: dict) -> str:
+    return re.sub(r"^ax|[\s_-]+", "", str(el.get("role", "")).lower())
+
+
+def ax_supports(kind: str, elements) -> bool:
+    """Does the front app show tabs (two or more tab items) or a zoom control
+    (a button, menu item or slider named zoom) in its accessibility table?"""
+    if not isinstance(elements, list):
+        return False
+    els = [e for e in elements if isinstance(e, dict)]
+    if kind == "tab":
+        return sum(_role(e) in ("tab", "tabitem", "pagetab") for e in els) >= 2
+    if kind == "zoom":
+        return any(
+            _role(e) in ("button", "menuitem", "slider", "splitbutton", "pushbutton", "menubutton")
+            and re.search(r"\bzoom\b", " ".join(str(e.get(k, "")) for k in ("title", "label", "id")), re.I)
+            for e in els
+        )
+    return False
+
+
+def gate_allows(intent: Intent, app: str | None, elements=None, platform: str | None = None) -> bool:
+    """May this matched intent run without the model? Only tab/zoom shortcuts
+    are gated: the app is in the supported set, or accessibility shows the
+    control. `elements` is an `ax.query` result, or None when not read."""
+    if not intent.gate:
+        return True
+    return supported_app(intent.gate, app, platform) or ax_supports(intent.gate, elements)
+
+
+# ------------------------------------------------------------- arithmetic
+_SMALL = {
+    w: i
+    for i, w in enumerate(
+        "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen "
+        "seventeen eighteen nineteen".split()
+    )
+}
+_TENS = {w: 10 * (i + 2) for i, w in enumerate("twenty thirty forty fifty sixty seventy eighty ninety".split())}
+_SCALES = {"thousand": 1000, "million": 1_000_000}
+_DIGITS = re.compile(r"^\d{1,3}(?:,\d{3})+(?:\.\d+)?$|^\d+(?:\.\d+)?$")
+MAX_OPERAND = Decimal(10) ** 12
+
+
+def parse_number(text: str) -> Decimal | None:
+    """`12`, `1,250.5`, `twelve`, `twenty five`, `a hundred and five`; None otherwise."""
+    s = text.strip().lower()
+    if _DIGITS.match(s):
+        n = Decimal(s.replace(",", ""))
+        return n if n < MAX_OPERAND else None
+    words = [w for w in re.split(r"[\s-]+", s) if w and w != "and"]
+    if not words:
+        return None
+    total = current = 0
+    seen = False
+    for w in words:
+        if w in ("a", "an") and not seen:
+            current += 1
+        elif w in _SMALL:
+            current += _SMALL[w]
+        elif w in _TENS:
+            current += _TENS[w]
+        elif w == "hundred":
+            current = max(current, 1) * 100
+        elif w in _SCALES:
+            total += max(current, 1) * _SCALES[w]
+            current = 0
+        else:
+            return None
+        seen = True
+    return Decimal(total + current)
+
+
+def format_number(n: Decimal) -> str:
+    """Whole numbers plain, others to 6 places with trailing zeros dropped."""
+    return format(n.quantize(Decimal("0.000001")).normalize(), "f")
+
+
+_OP_WORDS = {"+": "plus", "-": "minus", "*": "times", "/": "divided by"}
+_OPERATOR = re.compile(
+    r"^(?P<a>.+?)\s*(?:(?P<sym>[+*×÷/])|\s(?P<dash>-)\s|\s(?P<w>plus|minus|times|multiplied by|divided by|over|x)\s)\s*(?P<b>.+)$",
+    re.I,
+)
+_PERCENT = re.compile(r"^(?P<a>.+?)\s*(?:percent|%)\s+of\s+(?P<b>.+)$", re.I)
+_ASK = re.compile(r"^(?:what\s+is|what's|whats|how\s+much\s+is|calculate|compute|work\s+out)\s+(.+)$", re.I)
+_ADD = re.compile(r"^add\s+(.+?)\s+(?:and|to|plus)\s+(.+)$", re.I)
+_WORD_OP = {"plus": "+", "minus": "-", "times": "*", "multiplied by": "*", "divided by": "/", "over": "/", "x": "*"}
+_SYM_OP = {"×": "*", "÷": "/"}
+
+
+def arithmetic(text: str) -> tuple[str, str, str, str] | None:
+    """A spoken sum as (a, op, b, answer words), or None. `a` and `b` are the
+    operands as numbers, `op` one of + - * / %. Division by zero answers so."""
+    s = text.strip().rstrip("?").strip()
+    m = _ADD.match(s)
+    if m:
+        a, b, op = parse_number(m.group(1)), parse_number(m.group(2)), "+"
+    else:
+        q = _ASK.match(s)
+        if not q:
+            return None
+        body = q.group(1).strip()
+        p = _PERCENT.match(body)
+        if p:
+            a, b, op = parse_number(p.group("a")), parse_number(p.group("b")), "%"
+        else:
+            o = _OPERATOR.match(body)
+            if not o:
+                return None
+            raw = o.group("sym") or o.group("dash") or o.group("w").lower()
+            op = _SYM_OP.get(raw) or _WORD_OP.get(raw) or raw
+            a, b = parse_number(o.group("a")), parse_number(o.group("b"))
+    if a is None or b is None:
+        return None
+    sa, sb = format_number(a), format_number(b)
+    try:
+        if op == "+":
+            r = a + b
+        elif op == "-":
+            r = a - b
+        elif op == "*":
+            r = a * b
+        elif op == "/":
+            r = a / b
+        else:
+            r = a * b / 100
+    except (DivisionByZero, InvalidOperation):
+        return sa, op, sb, "I cannot divide by zero."
+    if abs(r) >= MAX_OPERAND * MAX_OPERAND:
+        return None
+    words = f"{sa} percent of {sb}" if op == "%" else f"{sa} {_OP_WORDS[op]} {sb}"
+    return sa, op, sb, f"{words} is {format_number(r)}."
+
+
+def is_calculator(app: str | None) -> bool:
+    return _app_key(app) in _CALCULATOR
+
+
+_KEYS = re.compile(
+    r"^press\s+((?:[0-9+\-*/=.]|plus|minus|times|divide|equals|point|zero|one|two|three|four|five|six|seven|eight|nine)"
+    r"(?:\s*(?:,|and|\s)\s*(?:[0-9+\-*/=.]|plus|minus|times|divide|equals|point|zero|one|two|three|four|five|six|seven|eight|nine))*)$",
+    re.I,
+)
+_KEY_WORDS = {
+    "plus": "+", "minus": "-", "times": "*", "divide": "/", "equals": "=", "point": ".",
+    "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4", "five": "5", "six": "6", "seven": "7",
+    "eight": "8", "nine": "9",
+}  # fmt: skip
+
+
+def _calculator(low: str, front_app: str | None) -> Intent | None:
+    """Spoken arithmetic and Calculator keys. A sum is answered in words; with
+    Calculator in front it is typed there as well (so the user sees it) and the
+    numbers are spoken back. "press 7, 8, 9" types digits only into Calculator."""
+    m = _KEYS.match(low)
+    if m:
+        if not is_calculator(front_app):
+            return None
+        keys = [_KEY_WORDS.get(t, t) for t in re.findall(r"[0-9+\-*/=.]|[a-z]+", m.group(1)) if t != "and"]
+        if not keys or len(keys) > 20 or not all(len(k) == 1 for k in keys):
+            return None
+        return Intent("calc", text="".join(keys), spoken="Pressed " + ", ".join(keys) + ".")
+    sum_ = arithmetic(low)
+    if sum_ is None:
+        return None
+    a, op, b, answer = sum_
+    if op != "%" and is_calculator(front_app) and "divide by zero" not in answer and not a.startswith("-"):
+        return Intent("calc", text=f"{a}{op}{b}=", spoken=answer)
+    return Intent("say", spoken=answer)

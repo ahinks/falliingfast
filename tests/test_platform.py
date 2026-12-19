@@ -115,6 +115,7 @@ def test_a_windows_session_plans_ctrl_end_to_end():
                 await send(ws, "media.frame.meta", seq=17, display=1)
                 s = next(iter(hub.sessions))
                 await s.ring.wait_first()
+                await send(ws, "client.state", held=[], frontmost_app="Google Chrome")  # zoom keys are standard there
                 await send(ws, "input.text.append", text="zoom in")
                 async with asyncio.timeout(5):
                     while True:
