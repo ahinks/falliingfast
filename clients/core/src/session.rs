@@ -74,6 +74,12 @@ pub struct Client<T: Transport> {
     table_serial: u32,
     arbiter: InputArbiter,
     in_flight: Vec<String>,
+    /// The task the brain last said is active (task.updated), if any.
+    active_task: Option<Value>,
+    /// The task the takeover line was last drawn for: `None` before the
+    /// first batch. Input older than a task's start is not a takeover; input
+    /// between batches of the same task is.
+    armed_for: Option<Option<Value>>,
     stopped: bool,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
     /// brain messages and before every command, so takeover and Esc twice
@@ -107,6 +113,8 @@ impl<T: Transport> Client<T> {
             table_serial: 0,
             arbiter: InputArbiter::new(),
             in_flight: Vec::new(),
+            active_task: None,
+            armed_for: None,
             stopped: false,
             monitor: None,
             overlay: None,
@@ -372,8 +380,18 @@ impl<T: Transport> Client<T> {
                 // that sent the request, the click on Allow once): it is older
                 // than the step's own work and never a takeover. Esc twice in
                 // that backlog still stops the session.
-                let mut backlog = Some(self.poll_user()?);
-                self.arbiter.arm();
+                // Only the first batch of a task draws that line: a move
+                // between two batches of the same task is the user taking over.
+                let new_task = self.armed_for.as_ref() != Some(&self.active_task);
+                let mut backlog = if new_task {
+                    let d = self.poll_user()?;
+                    self.arbiter.arm();
+                    self.armed_for = Some(self.active_task.clone());
+                    Some(d)
+                } else {
+                    self.in_flight = c.cmds.iter().map(|c| c.cmd_id.clone()).collect();
+                    Some(self.poll_user()?)
+                };
                 let mut results: Vec<CommandResult> = Vec::new();
                 for (i, cmd) in c.cmds.iter().enumerate() {
                     // In flight: this command and the ones after it.
@@ -437,7 +455,12 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Transcript(_) | BrainEvent::Other(_) => {}
+            BrainEvent::TaskUpdated(t) => {
+                if t.state == "active" {
+                    self.active_task = Some(t.task_id.clone());
+                }
+            }
+            BrainEvent::Transcript(_) | BrainEvent::Other(_) => {}
         }
         Ok(())
     }

@@ -737,3 +737,44 @@ fn a_transcript_from_an_older_brain_has_no_id_or_usage() {
     };
     assert!(t.id.is_none() && t.usage.is_none());
 }
+
+#[test]
+fn a_move_between_two_batches_of_one_task_takes_over() {
+    // Task 14's rule kept with Task 24's: the line is drawn once per task.
+    let (mut c, mut brain, h) = drive_session();
+    brain.say("task.updated", json!({"task_id": 1, "state": "active", "title": "t"}));
+    c.pump(T).unwrap();
+    c.set_user_monitor(monitor(vec![]));
+    let r = command(&mut brain, &mut c, json!([cmd("c1", "press a")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    // The user grabs the mouse after batch one, before batch two arrives.
+    let later = UserEvent { t: 2.0, ..CLICK };
+    c.set_user_monitor(monitor(vec![vec![later]]));
+    brain.say("computer.commands", json!({"cmds": [cmd("c2", "press b")]}));
+    c.pump(T).unwrap();
+    assert_eq!(brain.expect("computer.input.nack")["cmd_ids"], json!(["c2"]));
+    let r = brain.expect("computer.command.results")["results"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(r[0]["error"], json!("bad_command: interrupted by the user"));
+    assert_eq!(h.posted.borrow().len(), 2, "c2 never posted");
+}
+
+#[test]
+fn a_new_task_draws_the_line_again() {
+    let (mut c, mut brain, h) = drive_session();
+    brain.say("task.updated", json!({"task_id": 1, "state": "active", "title": "t"}));
+    c.pump(T).unwrap();
+    c.set_user_monitor(monitor(vec![]));
+    let r = command(&mut brain, &mut c, json!([cmd("c1", "press a")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    // Task 2 starts; the click (made before its first batch, like the Return
+    // that sent it) is older than its work.
+    brain.say("task.updated", json!({"task_id": 2, "state": "active", "title": "u"}));
+    c.pump(T).unwrap();
+    c.set_user_monitor(monitor(vec![vec![CLICK]]));
+    let r = command(&mut brain, &mut c, json!([cmd("c2", "press b")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert_eq!(h.posted.borrow().len(), 4);
+}
