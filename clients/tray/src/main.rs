@@ -38,6 +38,8 @@ struct Render {
 }
 
 fn main() -> ExitCode {
+    // Before any child: on Windows the app joins its own kill-on-close job.
+    freefall_tray::tied::tie_this_process();
     let argv: Vec<String> = env::args().collect();
     let args: Vec<String> = argv.iter().skip(1).cloned().collect();
     let (self_test, render) = match args.first().map(String::as_str) {

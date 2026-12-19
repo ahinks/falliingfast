@@ -23,8 +23,8 @@ use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -482,15 +482,25 @@ pub fn install(plan: &Plan, progress: &dyn Fn(Progress), cancel: &Cancel) -> Res
 /// The last step of an install, after the download: no Cancel is offered.
 pub const TIMING_STEP: &str = "Timing one step on this PC";
 
+/// Whether an install runs, behind the one lock that a half install's wipe
+/// holds from its check to the end of its delete: an install cannot begin
+/// in between ([`Engines::dexter_begin`]).
+pub type Installing = Arc<Mutex<bool>>;
+
 /// A half install (the app quit or crashed mid-way: no marker) is removed;
 /// true when there was one. Not while an install runs (`installing`).
-pub fn wipe_half_install(layout: &Layout, installing: &AtomicBool) -> bool {
-    if installing.load(Ordering::SeqCst) || !layout.root.exists() || layout.marker().exists() {
+pub fn wipe_half_install(layout: &Layout, installing: &Mutex<bool>) -> bool {
+    let running = installing.lock().unwrap_or_else(PoisonError::into_inner);
+    if *running || !layout.root.exists() || layout.marker().exists() {
         return false;
     }
     remove_dir(&layout.root);
+    drop(running);
     true
 }
+
+/// Shown when Install is pressed while an unfinished install is being deleted.
+pub const WIPING: &str = "An unfinished install is being removed. Try again in a moment.";
 
 fn run_plan(plan: &Plan, progress: &dyn Fn(Progress), cancel: &Cancel) -> Result<Installed, String> {
     let layout = &plan.layout;
@@ -1144,7 +1154,7 @@ pub struct Engines {
     dexter_job: Job,
     dexter_cancel: Cancel,
     /// An install runs (or its first timing): a probe must not wipe it.
-    installing: Arc<AtomicBool>,
+    installing: Installing,
     dexter_message: String,
     verdict: Option<Verdict>,
     small_job: Job,
@@ -1188,8 +1198,12 @@ impl Engines {
     }
 
     /// Set while an install runs, for `wipe_half_install` on another thread.
-    pub fn installing(&self) -> Arc<AtomicBool> {
+    pub fn installing(&self) -> Installing {
         self.installing.clone()
+    }
+
+    fn set_installing(&self, on: bool) {
+        *self.installing.lock().unwrap_or_else(PoisonError::into_inner) = on;
     }
 
     /// The plan for an install, or why there is none. Starts the job.
@@ -1203,8 +1217,17 @@ impl Engines {
                     .into();
             return Err(self.dexter_message.clone());
         };
+        // A wipe holds the lock from its check to the end of its delete:
+        // the install waits for it to finish (never the GUI thread).
+        match self.installing.try_lock() {
+            Ok(mut running) => *running = true,
+            Err(TryLockError::Poisoned(p)) => *p.into_inner() = true,
+            Err(TryLockError::WouldBlock) => {
+                self.dexter_message = WIPING.into();
+                return Err(self.dexter_message.clone());
+            }
+        }
         self.dexter_cancel = Cancel::default();
-        self.installing.store(true, Ordering::SeqCst);
         self.dexter_message.clear();
         self.verdict = None;
         self.dexter_job = Job::Running(Progress {
@@ -1236,7 +1259,7 @@ impl Engines {
             }
             Err(why) => {
                 self.dexter_job = Job::Idle;
-                self.installing.store(false, Ordering::SeqCst);
+                self.set_installing(false);
                 self.dexter_message = why;
             }
         }
@@ -1245,7 +1268,7 @@ impl Engines {
     /// The step timed right after the install.
     pub fn dexter_timed(&mut self, timing: Result<f64, String>) -> Verdict {
         self.dexter_job = Job::Idle;
-        self.installing.store(false, Ordering::SeqCst);
+        self.set_installing(false);
         if let (Ok(ms), Some(done)) = (&timing, self.installed.as_mut()) {
             done.step_ms = Some(*ms);
         }
@@ -1771,10 +1794,10 @@ mod tests {
         let root = temp("half");
         let layout = Layout::new(root.clone());
         std::fs::create_dir_all(layout.hf_home()).unwrap();
-        let installing = AtomicBool::new(true);
+        let installing = Mutex::new(true);
         assert!(!wipe_half_install(&layout, &installing), "an install runs");
         assert!(root.exists());
-        installing.store(false, Ordering::SeqCst);
+        *installing.lock().unwrap() = false;
         assert!(wipe_half_install(&layout, &installing));
         assert!(!root.exists());
         // A finished install stays.
@@ -1800,9 +1823,31 @@ mod tests {
         let mut e = Engines::new(Torch::Cpu, Some("uv".into()), None, None);
         let flag = e.installing();
         e.dexter_begin(Layout::new(temp("flag"))).unwrap();
-        assert!(flag.load(Ordering::SeqCst));
+        assert!(*flag.lock().unwrap());
         e.dexter_installed(Err("failed".into()));
-        assert!(!flag.load(Ordering::SeqCst));
+        assert!(!*flag.lock().unwrap());
+    }
+
+    #[test]
+    fn an_install_cannot_begin_while_a_half_install_is_being_wiped() {
+        let mut e = Engines::new(Torch::Cpu, Some("uv".into()), None, None);
+        let flag = e.installing();
+        // A wipe is between its check and the end of its delete.
+        let wiping = flag.lock().unwrap();
+        assert_eq!(
+            e.dexter_begin(Layout::new(temp("wiping"))).err().as_deref(),
+            Some(WIPING)
+        );
+        assert_eq!(e.dexter_job, Job::Idle, "nothing started");
+        drop(wiping);
+        e.dexter_begin(Layout::new(temp("wiping")))
+            .expect("once the wipe is done");
+        assert!(*flag.lock().unwrap());
+        // And a wipe then finds the install running and leaves its folder.
+        let root = temp("wiping-root");
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(!wipe_half_install(&Layout::new(root.clone()), &flag));
+        assert!(root.exists());
     }
 
     #[test]
