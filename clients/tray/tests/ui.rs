@@ -113,6 +113,9 @@ fn serve(stream: TcpStream, log: Arc<Mutex<Vec<Vec<Value>>>>) {
         sessions.len()
     };
     let mut task = 0;
+    // After a quick one, the brain repeats its last report before the next
+    // request's (as the brain does with its task list).
+    let mut repeat: Option<Value> = None;
     // The last frame's number, and the task that ends at the next frame.
     let (mut frame, mut ends_at_next_frame) = (0, false);
     let mut clears_at_next_frame = false;
@@ -139,13 +142,19 @@ fn serve(stream: TcpStream, log: Arc<Mutex<Vec<Vec<Value>>>>) {
             Some("input.text.append") => {
                 task += 1;
                 let title = event["data"]["text"].as_str().unwrap_or("").to_string();
+                if let Some(earlier) = repeat.take()
+                    && send(&mut ws, "task.updated", earlier).is_err()
+                {
+                    return;
+                }
                 if title.starts_with("quick") {
                     // As the brain reports an instant command: done, never active.
                     let usage = json!({"model_calls": 0, "elapsed_ms": 0, "instant": true, "scope": []});
                     let done = json!({"task_id": task, "state": "done", "title": title, "usage": usage});
-                    if send(&mut ws, "task.updated", done).is_err() {
+                    if send(&mut ws, "task.updated", done.clone()).is_err() {
                         return;
                     }
+                    repeat = Some(done);
                     continue;
                 }
                 let active = json!({"task_id": task, "state": "active", "title": title});
@@ -481,11 +490,17 @@ fn a_task_reported_done_at_once_ends_and_sends_no_more_frames() {
         frames,
         "the ended task gets no more frames"
     );
-    // And the next request runs at once instead of waiting behind it.
-    h.submit("finish next");
-    h.until("the next one ran", |c| {
-        c[0].title == "finish next" && c[0].status == "Done"
+    // The next request runs at once instead of waiting behind it, and the
+    // brain repeating the quick one's report does not end it.
+    h.submit("hold next");
+    h.until("the next one runs", |c| {
+        c[0].title == "hold next" && c[0].status == "Working"
     });
+    thread::sleep(Duration::from_millis(300));
+    let now = h.now();
+    h.ui.drain(now);
+    let card = card(&h.ui.cards(), 0).clone();
+    assert!(card.busy && card.status == "Working", "{card:#?}");
 }
 
 #[test]

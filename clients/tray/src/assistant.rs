@@ -438,6 +438,9 @@ struct Session {
     socket: TcpStream,
     task: Task,
     next_frame: Instant,
+    /// The task ids this session has heard of: the brain repeats earlier
+    /// tasks' last reports, and only a new one can answer a request.
+    seen: std::collections::HashSet<String>,
 }
 
 impl Drop for Session {
@@ -618,6 +621,7 @@ impl Worker {
             socket,
             task: Task::default(),
             next_frame: Instant::now(),
+            seen: std::collections::HashSet::new(),
         })
     }
 
@@ -796,13 +800,15 @@ impl Worker {
                     }
                     s.task.asked = false;
                     s.task.id = Some(t.task_id.to_string());
-                } else if ended && s.task.asked && s.task.id.is_none() {
+                } else if ended && s.task.asked && s.task.id.is_none() && !s.seen.contains(&t.task_id.to_string()) {
                     // The answer to our request, over before it was ever
                     // active (an instant command): it ends here, and no
-                    // more frames are sent for it.
+                    // more frames are sent for it. An earlier task's report
+                    // repeated is no answer.
                     s.task.asked = false;
                     s.task.id = Some(t.task_id.to_string());
                 }
+                s.seen.insert(t.task_id.to_string());
                 let ours = s.task.id == Some(t.task_id.to_string());
                 let failed = t.state == "stopped";
                 emit(AssistantEvent::Task(Box::new(t)));
