@@ -212,6 +212,16 @@ Item {
             compare(engineCancel.count, 1);
             compare(engineCancel.signalArguments[0][0], "dexter");
 
+            // Timing the first step ends on its own: no Cancel that does nothing.
+            view.engines.dexter.job = {
+                running: true,
+                step: "Timing one step on this PC",
+                fraction: -1,
+                cancellable: false
+            };
+            show(view);
+            verify(!findChild(child("dexterJob"), "cancel").visible);
+
             // Too slow: said plainly, removal offered.
             view = root.sample();
             view.engines.dexter.installed = true;
