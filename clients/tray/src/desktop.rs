@@ -197,6 +197,7 @@ impl Default for DesktopRust {
 
 impl cxx_qt::Initialize for qobject::Desktop {
     fn initialize(self: Pin<&mut Self>) {
+        crate::bench::register_desktop(self.qt_thread());
         self.refresh_motion();
     }
 }
@@ -303,7 +304,7 @@ impl qobject::Desktop {
         self.on_key(Key::TalkUp);
     }
 
-    fn on_key(mut self: Pin<&mut Self>, key: Key) {
+    pub(crate) fn on_key(mut self: Pin<&mut Self>, key: Key) {
         let now = self.now();
         match key {
             Key::TalkDown { activation_token } => {

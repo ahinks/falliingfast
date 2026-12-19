@@ -58,15 +58,33 @@ Window {
         else
             // The consent sheet does not wait for the popover's next opening.
             popover.consentAsked = false;
+        if (benchOn) {
+            backend.benchNote(visible ? "popover-shown" : "popover-hidden");
+            benchFirstFrame = visible;
+        }
     }
     onHeightChanged: applyBlur()
     onActingChanged: desktop.watchEscape(acting)
+
+    // The benchmark (freefall-tray --fake --bench) times a tap to the
+    // popover's first frame on screen. Off otherwise: no handler runs.
+    property bool benchFirstFrame: false
+    readonly property bool benchOn: backend.benchOn()
+    Connections {
+        target: popoverWindow
+        enabled: popoverWindow.benchFirstFrame
+        function onFrameSwapped() {
+            popoverWindow.benchFirstFrame = false;
+            backend.benchNote("popover-frame");
+        }
+    }
 
     AssistantsModel {
         id: backend
         // A missing key: Settings opens with the plain message.
         onSettingsNeeded: settingsWindow.open()
         onAppsListed: json => targetMenu.offer(json)
+        onBenchQuit: Qt.quit()
     }
 
     OverlayHost {

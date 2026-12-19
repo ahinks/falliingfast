@@ -3,7 +3,9 @@
 //! With no arguments it runs the app until Quit: the brain (reused or
 //! started), the assistants with the desktop's own capture, accessibility
 //! and input, and the global keys. `--fake` runs it with core's fake
-//! backends instead (a fixture frame, no input).
+//! backends instead (a fixture frame, no input); `--fake --bench` also
+//! takes commands on stdin and writes what happens on stdout, for
+//! `scripts/bench.py` (bench.rs).
 //!
 //! `--self-test` loads the UI offscreen (no brain, no global keys), checks
 //! the desktop's answers, prints `ok` and exits; `--version`
@@ -14,7 +16,7 @@
 //! asked (for `scripts/contrast.py`).
 
 use freefall_tray::launch::{self, Backends};
-use freefall_tray::{app, platform, ui};
+use freefall_tray::{app, bench, platform, ui};
 
 use std::env;
 use std::path::Path;
@@ -56,9 +58,22 @@ fn main() -> ExitCode {
             }
         },
         Some("--fake") => {
+            match &args[1..] {
+                [] => {}
+                [flag] if flag == "--bench" => bench::start(),
+                _ => {
+                    eprintln!("freefall-tray: usage: --fake [--bench]");
+                    return ExitCode::FAILURE;
+                }
+            }
             ui::install(launch::launch(Backends::Fake));
             platform::go_live();
             (false, None)
+        }
+        // The benchmark never acts on the real desktop.
+        Some("--bench") => {
+            eprintln!("freefall-tray: --bench runs only with --fake (freefall-tray --fake --bench)");
+            return ExitCode::FAILURE;
         }
         // No arguments, or Qt's own (such as -platform or --platform):
         // QApplication takes those it knows.
@@ -118,6 +133,7 @@ fn main() -> ExitCode {
         eprintln!("freefall-tray: the UI did not load ({url})");
         return ExitCode::FAILURE;
     }
+    bench::emit("ui-loaded", serde_json::Value::Null);
     if self_test {
         // The desktop's answers, as the app would get them here.
         let facts = platform::facts();

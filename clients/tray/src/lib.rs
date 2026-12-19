@@ -7,6 +7,7 @@
 pub mod activity;
 pub mod app;
 pub mod assistant;
+pub mod bench;
 pub mod brain;
 pub mod capture;
 pub mod coordinator;

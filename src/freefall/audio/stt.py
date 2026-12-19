@@ -8,7 +8,8 @@
   openai-compatible:<model> a local or self-hosted server; the key is optional
   deepseek:asr            DeepSeek /v1/tools/asr (one model, up to 120 s per request;
                           only when DeepSeek is the model, see cli.serve_notes)
-  fake:<text>             returns fixed text (tests)
+  fake:<text>             returns fixed text (tests); with FREEFALL_FAKE_STT_FILE set,
+                          the words are that file's text, read at each call (benchmarks)
 
 `stt_language` (config, `--stt-language`) is an ISO 639-1 code such as "es"
 sent as the transcription `language` (Gemini: named in its prompt); empty
@@ -21,9 +22,11 @@ import base64
 import io
 import ipaddress
 import math
+import os
 import re
 import time
 import wave
+from pathlib import Path
 from typing import Protocol
 
 import httpx
@@ -355,16 +358,26 @@ class DeepSeekTranscription:
 
 
 class FakeSTT:
-    def __init__(self, text: str = ""):
+    """Fixed words (`text`), or a file's at each call (`path`): a benchmark
+    writes the next request there before it holds push to talk."""
+
+    def __init__(self, text: str = "", path: str | None = None):
         self.text = text
+        self.path = path
         self.name = "fake"
         self.calls = 0
 
     async def transcribe(self, pcm: bytes, rate: int, usage: UsageSink | None = None) -> str:
         self.calls += 1
         _count(usage, pcm, rate, None)
+        text = self.text
+        if self.path:
+            try:
+                text = Path(self.path).read_text(encoding="utf-8").strip()
+            except (OSError, UnicodeDecodeError):
+                text = ""
         # Partial transcripts grow with audio length, like a real recognizer.
-        words = self.text.split()
+        words = text.split()
         secs = len(pcm) / 2 / rate
         n = max(1, min(len(words), int(secs * 3)))
         return " ".join(words[:n])
@@ -380,7 +393,7 @@ def make_stt(spec: str, config: Config) -> STT:
     vendor, model = split_spec(spec)
     language = getattr(config, "stt_language", "")
     if vendor == "fake":
-        return FakeSTT(model)
+        return FakeSTT(model, os.environ.get("FREEFALL_FAKE_STT_FILE") or None)
     if vendor == LOCAL_VENDOR:
         return LocalWhisper(model, config.base_url_unchecked(LOCAL_VENDOR), language)
     if vendor in {"openai", "groq", "openai-compatible"}:

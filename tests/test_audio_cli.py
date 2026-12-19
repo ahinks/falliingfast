@@ -131,6 +131,27 @@ def test_voice_pipeline_ignores_speech_when_the_decider_fails(tmp_path):
     assert finals == ["open mail"]
 
 
+def test_fake_stt_reads_its_words_from_a_file_at_each_call(tmp_path, monkeypatch):
+    from freefall.audio.stt import make_stt
+    from freefall.config import Config
+
+    words = tmp_path / "next.txt"
+    monkeypatch.setenv("FREEFALL_FAKE_STT_FILE", str(words))
+    stt = make_stt("fake:", Config())
+    pcm = b"\x01\x00" * 24000 * 3  # 3 s: up to nine words
+    words.write_text("scroll down\n", encoding="utf-8")
+    assert asyncio.run(stt.transcribe(pcm, 24000)) == "scroll down"
+    words.write_text("open calculator and add 2 and 2", encoding="utf-8")
+    assert asyncio.run(stt.transcribe(pcm, 24000)) == "open calculator and add 2 and 2"
+    words.write_text("", encoding="utf-8")
+    assert asyncio.run(stt.transcribe(pcm, 24000)) == "", "nothing left of it: an empty transcript"
+    words.unlink()
+    assert asyncio.run(stt.transcribe(pcm, 24000)) == "", "no file: no words"
+    assert stt.calls == 4
+    monkeypatch.delenv("FREEFALL_FAKE_STT_FILE")
+    assert asyncio.run(make_stt("fake:open mail", Config()).transcribe(pcm, 24000)) == "open mail"
+
+
 def test_cli_parser_and_replay(tmp_path, capsys):
     args = build_parser().parse_args(["run", "--text", "x", "--provider", "fake:s"])
     assert args.live is False and args.text == "x"

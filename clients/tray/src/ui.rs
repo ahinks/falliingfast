@@ -526,6 +526,7 @@ impl Assistants {
     /// voice): nothing a person asked for is dropped silently.
     /// `forced`: even with replies off (the refusal is of the person's own speech).
     fn refuse_aloud(&mut self, copy: &str, forced: bool) {
+        crate::bench::emit("refusal", serde_json::json!({ "text": copy }));
         self.refusal = Some(copy.into());
         let selected = self.coordinator.selected();
         let speaker = self.voice.speaker();
@@ -741,6 +742,7 @@ impl Assistants {
                     aid: id.0,
                     session: slot.session,
                 };
+                bench_event(id, source, &event.event);
                 match &event.event {
                     AssistantEvent::Task(task) => self.activity.push(source, task),
                     AssistantEvent::Say(text) => {
@@ -842,6 +844,7 @@ impl Assistants {
 
     /// Show `why` where refusals show (until the next request).
     pub fn refuse(&mut self, why: &str) {
+        crate::bench::emit("refusal", serde_json::json!({ "text": why }));
         self.refusal = Some(why.into());
     }
 
@@ -1123,6 +1126,30 @@ impl Assistants {
                 slot.capture.forget();
             }
         }
+    }
+}
+
+/// What an assistant reported, for the benchmark (nothing unless it runs).
+fn bench_event(id: AssistantId, source: Source, event: &AssistantEvent) {
+    if !crate::bench::on() {
+        return;
+    }
+    let (aid, session) = (id.0, source.session);
+    match event {
+        AssistantEvent::Connected => crate::bench::emit("connected", serde_json::json!({ "aid": aid })),
+        AssistantEvent::Disconnected => crate::bench::emit("disconnected", serde_json::json!({ "aid": aid })),
+        AssistantEvent::Task(task) => crate::bench::emit(
+            "task",
+            serde_json::json!({ "aid": aid, "session": session, "task": &**task }),
+        ),
+        AssistantEvent::Transcript { text, id, usage } => crate::bench::emit(
+            "transcript",
+            serde_json::json!({ "aid": aid, "session": session, "text": text, "id": id, "usage": usage }),
+        ),
+        AssistantEvent::Finished { failed } => {
+            crate::bench::emit("finished", serde_json::json!({ "aid": aid, "failed": failed }))
+        }
+        _ => {}
     }
 }
 
@@ -1417,6 +1444,18 @@ pub mod qobject {
         #[qinvokable]
         fn listen_cancel(self: Pin<&mut AssistantsModel>);
 
+        /// The app runs for the benchmark (`--fake --bench`, bench.rs).
+        #[qinvokable]
+        fn bench_on(self: &AssistantsModel) -> bool;
+
+        /// A moment the benchmark times (`popover-frame`), as a bench event.
+        #[qinvokable]
+        fn bench_note(self: &AssistantsModel, what: &QString);
+
+        /// The benchmark is done with the app: QML quits it as Quit does.
+        #[qsignal]
+        fn bench_quit(self: Pin<&mut AssistantsModel>);
+
         /// `id`'s drawings go now.
         #[qinvokable]
         fn dismiss_ink(self: Pin<&mut AssistantsModel>, id: i32);
@@ -1641,6 +1680,7 @@ fn offline_cards() -> Vec<Card> {
 
 impl cxx_qt::Initialize for qobject::AssistantsModel {
     fn initialize(self: Pin<&mut Self>) {
+        crate::bench::register_model(self.qt_thread());
         self.publish();
     }
 }
@@ -1686,7 +1726,12 @@ impl qobject::AssistantsModel {
                         displays,
                     }) => {
                         assistants.set_screens(model.screens.clone(), model.primary);
-                        assistants.set_voice(Voice::qt(model.settings.speak_replies));
+                        let speak = model.settings.speak_replies;
+                        assistants.set_voice(if crate::bench::on() {
+                            crate::bench::voice(speak)
+                        } else {
+                            Voice::qt(speak)
+                        });
                         assistants.set_drive_needs_full_screen(platform::drive_needs_full_screen());
                         let again = model.qt_thread();
                         voice::on_mic_full(move || {
@@ -1734,7 +1779,7 @@ impl qobject::AssistantsModel {
         });
     }
 
-    fn submit(mut self: Pin<&mut Self>, text: &QString) {
+    pub(crate) fn submit(mut self: Pin<&mut Self>, text: &QString) {
         let now = self.now();
         match self.as_mut().rust_mut().ui.as_mut() {
             Some(ui) => ui.submit(&text.to_string(), now),
@@ -1755,6 +1800,14 @@ impl qobject::AssistantsModel {
             ui.listen_end();
         }
         self.publish();
+    }
+
+    fn bench_on(&self) -> bool {
+        crate::bench::on()
+    }
+
+    fn bench_note(&self, what: &QString) {
+        crate::bench::emit(&what.to_string(), serde_json::Value::Null);
     }
 
     fn listen_cancel(mut self: Pin<&mut Self>) {
@@ -1805,7 +1858,7 @@ impl qobject::AssistantsModel {
         self.publish();
     }
 
-    fn hover(mut self: Pin<&mut Self>, id: i32, on: bool) {
+    pub(crate) fn hover(mut self: Pin<&mut Self>, id: i32, on: bool) {
         let now = self.now();
         if let (Some(ui), Ok(id)) = (self.as_mut().rust_mut().ui.as_mut(), u8::try_from(id)) {
             ui.hover(AssistantId(id), on, now);
@@ -1842,7 +1895,7 @@ impl qobject::AssistantsModel {
         self.publish();
     }
 
-    fn stop_all(mut self: Pin<&mut Self>) {
+    pub(crate) fn stop_all(mut self: Pin<&mut Self>) {
         let now = self.now();
         if let Some(ui) = self.as_mut().rust_mut().ui.as_mut() {
             ui.stop_all(now);
