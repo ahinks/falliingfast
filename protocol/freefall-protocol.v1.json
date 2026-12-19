@@ -181,6 +181,7 @@
       "properties": {
         "text": {"type": "string"},
         "transcript_id": {"type": "string", "description": "The id of the `live.transcript` these words came from (a transcribe_only request). The task then counts that speech's usage and is marked voice. Unknown or already used ids are ignored."},
+        "modality": {"enum": ["voice"], "description": "The client says these words were spoken, when another session transcribed them (so no transcript_id here can name them). The task is marked voice and absorbs no speech usage: that stays with the transcript. Absent: typed, unless transcript_id names a known transcript."},
         "replay": {"type": "boolean", "description": "true: a History replay. The title may be model text, so the task starts with origin model and is never remembered. Absent or false: typed by the user."}
       },
       "examples": [{"text": "show me a dry run"}, {"text": "show me a dry run", "replay": true}]

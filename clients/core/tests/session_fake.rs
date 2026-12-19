@@ -688,6 +688,12 @@ fn text_from_a_transcript_names_it_and_the_transcript_carries_its_usage() {
     // Plain typed text stays as it was: no transcript_id.
     c.send_text("open mail").unwrap();
     assert_eq!(brain.expect("input.text.append"), json!({"text": "open mail"}));
+    // Spoken words heard by another session: voice, but no transcript to absorb.
+    c.send_spoken_text("open mail").unwrap();
+    assert_eq!(
+        brain.expect("input.text.append"),
+        json!({"text": "open mail", "modality": "voice"})
+    );
 }
 
 #[test]

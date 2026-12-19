@@ -508,6 +508,37 @@ def test_transcribe_only_reports_its_usage_and_the_task_absorbs_it_once(monkeypa
         assert later["usage"]["modality"] == "text" and "stt" not in later["usage"]["scope"]
 
 
+def test_asserted_voice_without_a_transcript_marks_voice_and_absorbs_nothing(monkeypatch):
+    async def run():
+        async with session(monkeypatch) as ws:
+            # Heard by this session but run as words another session asserts were spoken.
+            heard = await transcribe(ws, 2.0)
+            await send(ws, "input.text.append", text="scroll up", modality="voice")
+            voiced = await finished(ws)
+            # The transcript is still there for a task that names it.
+            await send(ws, "input.text.append", text="scroll down", transcript_id=heard["id"], modality="voice")
+            named = await finished(ws, not_task=[voiced["task_id"]])
+            return voiced, named
+
+    voiced, named = asyncio.run(run())
+    assert voiced["usage"]["modality"] == "voice"
+    assert "stt" not in voiced["usage"]["scope"] and "stt" not in voiced["usage"].get("by_kind", {})
+    assert named["usage"]["modality"] == "voice" and named["usage"]["by_kind"]["stt"]["calls"] == 1
+
+
+def test_modality_on_text_must_be_voice(monkeypatch):
+    async def run():
+        async with session(monkeypatch) as ws:
+            await send(ws, "input.text.append", text="scroll up", modality="loud")
+            async with asyncio.timeout(5):
+                while True:
+                    event = json.loads(await ws.recv())
+                    if event["type"] == "error":
+                        return event["data"]
+
+    assert asyncio.run(run())["code"]
+
+
 def test_a_stop_utterance_reports_its_usage_on_the_transcript(monkeypatch):
     from freefall.server.session import HEADER
 

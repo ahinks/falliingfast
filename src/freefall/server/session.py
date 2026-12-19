@@ -513,11 +513,19 @@ class Session:
                 tid = d.get("transcript_id")
                 if tid is not None and not isinstance(tid, str):
                     raise ValueError("invalid transcript_id")
+                said = d.get("modality")
+                if said not in (None, "voice"):
+                    raise ValueError("invalid modality")
                 # Words that came from speech: that speech's usage joins the task, once.
                 # An unknown or already used id is ignored (the task is text).
-                spoken = self.transcripts.get(tid) if tid else None
+                known = self.transcripts.get(tid) if tid else None
+                spoken = known
+                if spoken is None and said == "voice":
+                    # Spoken, but heard by another session: voice, nothing to absorb.
+                    spoken = UsageSink()
+                    spoken.modality = "voice"
                 await self.start(d["text"], user=not replay, spoken=spoken)
-                if spoken is not None:
+                if known is not None:
                     del self.transcripts[tid]
             case "client.state":
                 held = d.get("held", [])

@@ -225,6 +225,13 @@ impl<T: Transport> Client<T> {
         )
     }
 
+    /// Spoken words whose transcript this session does not know (another
+    /// session heard them): the task is marked voice and absorbs no speech
+    /// usage (that stays with the transcript).
+    pub fn send_spoken_text(&mut self, text: &str) -> Result<(), String> {
+        self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text, "modality": "voice" }))
+    }
+
     /// Push-to-talk audio (PCM16 24 kHz mono) as AudioIn frames, chunked.
     pub fn send_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
         if pcm.len() % 2 != 0 {

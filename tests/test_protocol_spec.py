@@ -462,3 +462,5 @@ def test_transcript_id_and_usage_are_optional_and_checked():
     assert errors(envelope("live.transcript", dict(spoken, usage={"audio_s": 2.4})))  # calls is required
     assert not errors(envelope("input.text.append", {"text": "open mail", "transcript_id": "a1"}))
     assert errors(envelope("input.text.append", {"text": "open mail", "transcript_id": 7}))
+    assert not errors(envelope("input.text.append", {"text": "open mail", "modality": "voice"}))
+    assert errors(envelope("input.text.append", {"text": "open mail", "modality": "text"}))
