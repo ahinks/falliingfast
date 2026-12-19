@@ -131,7 +131,7 @@ impl McpServer {
             .stderr(Stdio::null());
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
-        let mut child = cmd.spawn().map_err(|e| {
+        let mut child = crate::tied::spawn_tied_to_parent(&mut cmd).map_err(|e| {
             McpError::Failed(if e.kind() == std::io::ErrorKind::NotFound {
                 "Freefall could not find its command line tool. Reinstall Freefall.".into()
             } else {

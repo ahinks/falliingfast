@@ -585,6 +585,11 @@ impl SettingsController {
 
     // ------------------------------------------------------------ pointer timing
 
+    /// A timing run is under way.
+    pub fn testing(&self) -> bool {
+        self.testing
+    }
+
     /// Starts a timing run; false when one is under way.
     pub fn timing_begin(&mut self) -> bool {
         !std::mem::replace(&mut self.testing, true)

@@ -31,5 +31,6 @@ pub mod secrets;
 pub mod settings;
 pub mod settings_edit;
 pub mod takeover;
+pub mod tied;
 pub mod ui;
 pub mod voice;

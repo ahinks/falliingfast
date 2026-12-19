@@ -32,7 +32,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::pointer_auto;
-use crate::settings::{LOOPBACK_DEXTER_URL, Settings};
+use crate::settings::{self, Settings};
+use crate::tied::spawn_tied_to_parent;
 
 pub const DEXTER_REPO: &str = "https://github.com/Steelman-Labs/dexter";
 pub const DEXTER_COMMIT: &str = "d0599e341ebfc1e4327d3c1020105bc5c9c7f20e";
@@ -45,7 +46,7 @@ const TORCHVISION: &str = "torchvision==0.25.0";
 /// dexter-server needs Python 3.13.
 const PYTHON: &str = "3.13";
 /// Where the server listens (Auto's loopback candidate).
-pub const DEXTER_PORT: u16 = 8770;
+pub const DEXTER_PORT: u16 = settings::LOOPBACK_DEXTER_PORT;
 /// Loading the model may take a while on a CPU.
 const START_TIMEOUT: Duration = Duration::from_secs(300);
 /// The check right after installing waits longer than Auto's: a slow PC is
@@ -478,6 +479,19 @@ pub fn install(plan: &Plan, progress: &dyn Fn(Progress), cancel: &Cancel) -> Res
     result
 }
 
+/// The last step of an install, after the download: no Cancel is offered.
+pub const TIMING_STEP: &str = "Timing one step on this PC";
+
+/// A half install (the app quit or crashed mid-way: no marker) is removed;
+/// true when there was one. Not while an install runs (`installing`).
+pub fn wipe_half_install(layout: &Layout, installing: &AtomicBool) -> bool {
+    if installing.load(Ordering::SeqCst) || !layout.root.exists() || layout.marker().exists() {
+        return false;
+    }
+    remove_dir(&layout.root);
+    true
+}
+
 fn run_plan(plan: &Plan, progress: &dyn Fn(Progress), cancel: &Cancel) -> Result<Installed, String> {
     let layout = &plan.layout;
     // A half install from before (the app quit mid-way) starts again.
@@ -522,8 +536,7 @@ fn run_step(step: &Step, layout: &Layout, progress: &dyn Fn(Progress), cancel: &
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     no_window(&mut cmd);
-    let mut child = cmd
-        .spawn()
+    let mut child = spawn_tied_to_parent(&mut cmd)
         .map_err(|e| format!("{}: could not start {}: {e}", step.label, step.program.display()))?;
     let errors = tail_reader(child.stderr.take());
     let mut last = None;
@@ -664,6 +677,8 @@ pub struct Dexter {
     /// The server command, when not the installed one (tests).
     command: Option<Vec<OsString>>,
     child: Option<Child>,
+    /// Set at quit: nothing starts after it.
+    closing: bool,
 }
 
 impl Dexter {
@@ -673,6 +688,7 @@ impl Dexter {
             port: DEXTER_PORT,
             command: None,
             child: None,
+            closing: false,
         }
     }
 
@@ -696,11 +712,20 @@ impl Dexter {
     }
 
     fn url(&self) -> String {
-        LOOPBACK_DEXTER_URL.replace("8770", &self.port.to_string())
+        settings::loopback_dexter_url(self.port)
+    }
+
+    /// The app is quitting: the server stops and none starts again.
+    pub fn close(&mut self) {
+        self.closing = true;
+        self.stop();
     }
 
     /// Starts the server unless it runs; `ready` then says when it listens.
     pub fn launch(&mut self) -> Result<(), String> {
+        if self.closing {
+            return Err("Freefall is quitting.".into());
+        }
         if self.running() {
             return Ok(());
         }
@@ -737,7 +762,7 @@ impl Dexter {
             .stdout(log.try_clone().map_err(|e| e.to_string())?)
             .stderr(log);
         no_window(&mut cmd);
-        self.child = Some(cmd.spawn().map_err(|e| format!("Dexter-1 could not start: {e}"))?);
+        self.child = Some(spawn_tied_to_parent(&mut cmd).map_err(|e| format!("Dexter-1 could not start: {e}"))?);
         Ok(())
     }
 
@@ -935,7 +960,7 @@ pub fn ollama_pull(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     no_window(&mut cmd);
-    let mut child = cmd.spawn().map_err(|e| format!("Ollama could not start: {e}"))?;
+    let mut child = spawn_tied_to_parent(&mut cmd).map_err(|e| format!("Ollama could not start: {e}"))?;
     let seen = Arc::new(std::sync::Mutex::new(PullProgress::default()));
     let readers: Vec<_> = [
         child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
@@ -1118,6 +1143,8 @@ pub struct Engines {
     installed: Option<Installed>,
     dexter_job: Job,
     dexter_cancel: Cancel,
+    /// An install runs (or its first timing): a probe must not wipe it.
+    installing: Arc<AtomicBool>,
     dexter_message: String,
     verdict: Option<Verdict>,
     small_job: Job,
@@ -1136,6 +1163,7 @@ impl Engines {
             installed,
             dexter_job: Job::Idle,
             dexter_cancel: Cancel::default(),
+            installing: Arc::default(),
             dexter_message: String::new(),
             verdict,
             small_job: Job::Idle,
@@ -1159,6 +1187,11 @@ impl Engines {
         self.torch
     }
 
+    /// Set while an install runs, for `wipe_half_install` on another thread.
+    pub fn installing(&self) -> Arc<AtomicBool> {
+        self.installing.clone()
+    }
+
     /// The plan for an install, or why there is none. Starts the job.
     pub fn dexter_begin(&mut self, layout: Layout) -> Result<(Plan, Cancel), String> {
         if self.dexter_job != Job::Idle {
@@ -1171,6 +1204,7 @@ impl Engines {
             return Err(self.dexter_message.clone());
         };
         self.dexter_cancel = Cancel::default();
+        self.installing.store(true, Ordering::SeqCst);
         self.dexter_message.clear();
         self.verdict = None;
         self.dexter_job = Job::Running(Progress {
@@ -1196,12 +1230,13 @@ impl Engines {
             Ok(done) => {
                 self.installed = Some(done);
                 self.dexter_job = Job::Running(Progress {
-                    step: "Timing one step on this PC".into(),
+                    step: TIMING_STEP.into(),
                     fraction: None,
                 });
             }
             Err(why) => {
                 self.dexter_job = Job::Idle;
+                self.installing.store(false, Ordering::SeqCst);
                 self.dexter_message = why;
             }
         }
@@ -1210,6 +1245,7 @@ impl Engines {
     /// The step timed right after the install.
     pub fn dexter_timed(&mut self, timing: Result<f64, String>) -> Verdict {
         self.dexter_job = Job::Idle;
+        self.installing.store(false, Ordering::SeqCst);
         if let (Ok(ms), Some(done)) = (&timing, self.installed.as_mut()) {
             done.step_ms = Some(*ms);
         }
@@ -1273,7 +1309,13 @@ impl Engines {
     pub fn view(&self, s: &Settings) -> Value {
         let job = |j: &Job| match j {
             Job::Idle => json!({"running": false, "step": "", "fraction": -1.0}),
-            Job::Running(p) => json!({"running": true, "step": p.step, "fraction": p.fraction.unwrap_or(-1.0)}),
+            // Timing one step cannot be cancelled: it ends within its limit.
+            Job::Running(p) => json!({
+                "running": true,
+                "step": p.step,
+                "fraction": p.fraction.unwrap_or(-1.0),
+                "cancellable": p.step != TIMING_STEP,
+            }),
         };
         let model_bytes: u64 = weights().iter().map(|w| w.size).sum();
         let total = model_bytes + self.torch.runtime_bytes();
@@ -1494,6 +1536,11 @@ mod tests {
             step_ms: None,
         }));
         assert_eq!(e.view(&s)["dexter"]["job"]["step"], "Timing one step on this PC");
+        assert_eq!(
+            e.view(&s)["dexter"]["job"]["cancellable"],
+            false,
+            "no Cancel that does nothing"
+        );
         assert_eq!(e.dexter_timed(Ok(9800.0)), Verdict::TooSlow(9800.0));
         let v = e.view(&s);
         assert!(v["dexter"]["too_slow"].as_bool().unwrap(), "removal offered");
@@ -1717,6 +1764,45 @@ mod tests {
         // Not installed: it says so.
         dexter.remove().unwrap();
         assert_eq!(dexter.start(), Err("Dexter-1 is not installed.".into()));
+    }
+
+    #[test]
+    fn a_half_install_is_wiped_when_found_but_not_while_one_runs() {
+        let root = temp("half");
+        let layout = Layout::new(root.clone());
+        std::fs::create_dir_all(layout.hf_home()).unwrap();
+        let installing = AtomicBool::new(true);
+        assert!(!wipe_half_install(&layout, &installing), "an install runs");
+        assert!(root.exists());
+        installing.store(false, Ordering::SeqCst);
+        assert!(wipe_half_install(&layout, &installing));
+        assert!(!root.exists());
+        // A finished install stays.
+        std::fs::create_dir_all(&root).unwrap();
+        write_marker(
+            &layout,
+            &Installed {
+                commit: DEXTER_COMMIT.into(),
+                revision: WEIGHTS_REVISION.into(),
+                torch: Torch::Cpu,
+                step_ms: None,
+            },
+        )
+        .unwrap();
+        assert!(!wipe_half_install(&layout, &installing));
+        assert!(installed(&layout).is_some());
+        // After quit nothing starts.
+        let mut dexter = Dexter::new(layout);
+        dexter.close();
+        assert_eq!(dexter.launch(), Err("Freefall is quitting.".into()));
+        dexter.remove().unwrap();
+        // The flag follows an install from its start to its timing.
+        let mut e = Engines::new(Torch::Cpu, Some("uv".into()), None, None);
+        let flag = e.installing();
+        e.dexter_begin(Layout::new(temp("flag"))).unwrap();
+        assert!(flag.load(Ordering::SeqCst));
+        e.dexter_installed(Err("failed".into()));
+        assert!(!flag.load(Ordering::SeqCst));
     }
 
     #[test]

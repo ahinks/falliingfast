@@ -217,6 +217,8 @@ ColumnLayout {
 
             GlassButton {
                 objectName: "cancel"
+                // Timing one step cannot be cancelled: it ends on its own.
+                visible: jobView.job.cancellable !== false
                 theme: engines.theme
                 label: "Cancel"
                 onClicked: jobView.cancelled()

@@ -137,10 +137,19 @@ fn next_generation() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// How a request reached the app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Said {
+    Typed,
+    /// Spoken, with this session's transcript id: its task counts the speech.
+    Transcript(String),
+    /// Spoken, but transcribed by another session: marked voice only.
+    Spoken,
+}
+
 enum Command {
-    /// A request (and the transcript it was spoken as); it starts a task in
-    /// this generation.
-    Text(String, Option<String>, u64),
+    /// A request (and how it was said); it starts a task in this generation.
+    Text(String, Said, u64),
     Audio(Vec<u8>),
     /// End of push to talk; with a generation it starts a task.
     EndAudio {
@@ -264,18 +273,14 @@ impl AssistantHandle {
     /// while the brain is away is dropped and answered with Disconnected.
     pub fn send_text(&self, text: &str) {
         let generation = self.new_generation();
-        self.send(Command::Text(text.to_string(), None, generation));
+        self.send(Command::Text(text.to_string(), Said::Typed, generation));
     }
 
-    /// A request made of the words of `transcript_id` (this session's
-    /// transcript): its task counts that speech and is a voice request.
-    pub fn send_text_from_transcript(&self, text: &str, transcript_id: &str) {
+    /// A request, saying how it was said: from this session's transcript
+    /// (its task counts that speech), or spoken elsewhere (marked voice).
+    pub fn send_said(&self, text: &str, said: Said) {
         let generation = self.new_generation();
-        self.send(Command::Text(
-            text.to_string(),
-            Some(transcript_id.to_owned()),
-            generation,
-        ));
+        self.send(Command::Text(text.to_string(), said, generation));
     }
 
     /// Push-to-talk audio, PCM16 24 kHz mono.
@@ -662,13 +667,15 @@ impl Worker {
     fn command(&mut self, s: &mut Session, command: Command, generation: &Cell<u64>) -> Flow {
         let lost = |_: String| End::Lost;
         match command {
-            Command::Text(text, transcript, g) => {
+            Command::Text(text, said, g) => {
                 generation.set(g);
                 self.start_task(s, generation);
-                match transcript {
-                    Some(id) => s.client.send_text_from_transcript(&text, &id).map_err(lost),
-                    None => s.client.send_text(&text).map_err(lost),
+                match said {
+                    Said::Typed => s.client.send_text(&text),
+                    Said::Transcript(id) => s.client.send_text_from_transcript(&text, &id),
+                    Said::Spoken => s.client.send_spoken_text(&text),
                 }
+                .map_err(lost)
             }
             Command::Audio(pcm) => s.client.send_audio(&pcm).map_err(lost),
             Command::EndAudio {

@@ -126,13 +126,18 @@ fn serve(
                 if title == "dropsession" {
                     return;
                 }
-                let active = json!({"task_id": task, "state": "active", "title": title});
+                // Voice when the client names a transcript or says it was spoken.
+                let data = &event["data"];
+                let voice = data.get("transcript_id").is_some() || data["modality"] == "voice";
+                let usage = json!({"model_calls": 1, "elapsed_ms": 10, "instant": false, "scope": ["planner"],
+                    "modality": if voice { "voice" } else { "text" }});
+                let active = json!({"task_id": task, "state": "active", "title": title, "usage": usage});
                 send(&mut ws, "task.updated", active).and_then(|()| match title.strip_prefix("say ") {
                     Some(words) => send(&mut ws, "say", json!({"text": words})).and_then(|()| {
                         send(
                             &mut ws,
                             "task.updated",
-                            json!({"task_id": task, "state": "done", "title": title}),
+                            json!({"task_id": task, "state": "done", "title": title, "usage": usage}),
                         )
                     }),
                     None => Ok(()),
@@ -447,6 +452,55 @@ fn spoken_requests_carry_their_transcript_and_speech_alone_keeps_its_row() {
     h.submit("hold typed");
     h.until("typed request", |_, _| brain.texts.lock().expect("texts").len() == 2);
     assert_eq!(brain.texts.lock().expect("texts")[1], json!({"text": "hold typed"}));
+}
+
+#[test]
+fn a_spoken_request_run_by_another_assistant_is_still_voice() {
+    let brain = Brain::start();
+    let mut h = Harness::new(&brain.url, 0.5, true);
+    h.submit("hold one");
+    h.until("the first one busy", |_, c| card(c, 0).busy);
+    // Heard by the first assistant's session, run by a second one.
+    brain.hear("meanwhile say hi", None);
+    h.talk();
+    h.until("a second assistant on the spoken request", |_, c| {
+        c.len() == 2 && card(c, 1).title == "say hi"
+    });
+    h.until("its request", |_, _| brain.texts.lock().expect("texts").len() == 2);
+    // No transcript id the second session could know; voice said outright.
+    assert_eq!(
+        brain.texts.lock().expect("texts")[1],
+        json!({"text": "say hi", "modality": "voice"})
+    );
+    h.until("its row says Voice", |ui, _| {
+        ui.activity()
+            .iter()
+            .any(|r| r.title == "say hi" && r.modality == "Voice")
+    });
+    // The speech itself stays on its own row (the first session counted it).
+    assert!(h.ui.activity().iter().any(|r| r.state == "Speech only, no task"));
+    // The typed one stays typed.
+    let typed = h.ui.activity().into_iter().find(|r| r.title == "hold one").unwrap();
+    assert_eq!(typed.modality, "Text");
+}
+
+#[test]
+fn a_stopped_spoken_request_leaves_no_voice_label_behind() {
+    let brain = Brain::start();
+    let mut h = Harness::new(&brain.url, 0.5, true);
+    h.submit("hold one");
+    h.until("busy", |_, c| card(c, 0).busy);
+    // Spoken while the first one works: it waits in the first one's queue.
+    brain.hear("hold two", None);
+    h.talk();
+    h.until("queued", |_, c| card(c, 0).queued == 1);
+    // Stop: the queue goes, and so does the spoken request.
+    let now = h.now();
+    h.ui.stop(AssistantId(0), now);
+    h.until("stopped", |_, c| !card(c, 0).busy);
+    h.submit("hold two");
+    h.until("typed request", |_, _| brain.texts.lock().expect("texts").len() == 2);
+    assert_eq!(brain.texts.lock().expect("texts")[1], json!({"text": "hold two"}));
 }
 
 #[test]

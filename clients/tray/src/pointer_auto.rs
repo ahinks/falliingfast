@@ -194,7 +194,11 @@ pub fn time_all(
 fn time_one(command: &[String], secrets: &Secrets, candidate: &Candidate, timeout: Duration) -> Result<f64, String> {
     // Most PCs run no Dexter: one quick look beats starting Python to find out.
     if candidate.url == LOOPBACK_DEXTER_URL
-        && std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], 8770).into(), Duration::from_millis(300)).is_err()
+        && std::net::TcpStream::connect_timeout(
+            &([127, 0, 0, 1], crate::settings::LOOPBACK_DEXTER_PORT).into(),
+            Duration::from_millis(300),
+        )
+        .is_err()
     {
         return Err("nothing is running here".into());
     }
@@ -232,9 +236,8 @@ fn run_timing(command: &[String], args: &[&str], env: &[(String, String)], timeo
         .stderr(Stdio::piped());
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("could not run the timing check: {e}"))?;
+    let mut child =
+        crate::tied::spawn_tied_to_parent(&mut cmd).map_err(|e| format!("could not run the timing check: {e}"))?;
     let end = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {

@@ -191,6 +191,19 @@ pub fn provider(name: &str) -> &'static Provider {
 /// itself needs no entry). No owner server may take this name.
 pub const THIS_PC: &str = "this PC";
 pub const LOOPBACK_DEXTER_URL: &str = "ws://127.0.0.1:8770/ws";
+/// Its port (the URL above says the same; a test checks).
+pub const LOOPBACK_DEXTER_PORT: u16 = 8770;
+
+/// A Dexter-1 server on this computer at `port`.
+pub fn loopback_dexter_url(port: u16) -> String {
+    format!("ws://127.0.0.1:{port}/ws")
+}
+
+/// Whether the brain the app starts uses a Dexter on this computer: Auto
+/// picked the loopback server. Otherwise a server the app started has no use.
+pub fn uses_local_dexter(s: &Settings) -> bool {
+    pointer_server(s).is_some_and(|d| d.url == LOOPBACK_DEXTER_URL) && s.pointer == PointerMode::Auto
+}
 
 /// Keyring account of one Dexter server's key (the brain reads `FREEFALL_DEXTER_KEY`).
 pub fn dexter_key_account(server_name: &str) -> String {
@@ -984,6 +997,35 @@ mod tests {
         assert_eq!(get(&env, "FREEFALL_DEXTER_URL"), Some("ws://127.0.0.1:8770/ws"));
         assert_eq!(get(&env, "FREEFALL_DEXTER_ALLOW_CLEARTEXT"), None);
         assert_eq!(get(&env, "FREEFALL_DEXTER_KEY"), None);
+    }
+
+    #[test]
+    fn the_local_dexter_is_in_use_only_while_auto_points_at_it() {
+        assert_eq!(loopback_dexter_url(LOOPBACK_DEXTER_PORT), LOOPBACK_DEXTER_URL);
+        let here = DexterServer {
+            name: THIS_PC.into(),
+            url: LOOPBACK_DEXTER_URL.into(),
+            allow_cleartext: false,
+        };
+        let mut s = Settings {
+            auto_pointer: Some(AutoPick::Dexter(here.clone())),
+            ..Settings::default()
+        };
+        assert!(uses_local_dexter(&s));
+        // The mode leaves Auto: the server the app started has no use.
+        s.pointer = PointerMode::Off;
+        assert!(!uses_local_dexter(&s));
+        s.pointer = PointerMode::Auto;
+        // Auto points elsewhere now.
+        s.auto_pointer = Some(AutoPick::Local("vlm:ollama:qwen3-vl:2b-instruct".into()));
+        assert!(!uses_local_dexter(&s));
+        s.auto_pointer = Some(AutoPick::Dexter(DexterServer {
+            url: "wss://home/ws".into(),
+            ..here
+        }));
+        assert!(!uses_local_dexter(&s));
+        s.auto_pointer = None;
+        assert!(!uses_local_dexter(&s));
     }
 
     #[test]

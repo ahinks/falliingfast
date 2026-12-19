@@ -36,9 +36,19 @@ toml = "=1.2.3"
 # global keys. PipeWire is Wayland's capture (needs libpipewire and clang).
 [target.'cfg(target_os = "linux")'.dependencies]
 freefall-linux = { path = "../linux", features = ["pipewire"] }
+# Children end with the tray (prctl PR_SET_PDEATHSIG); already in the lock.
+libc = "=0.2.191"
 
 [target.'cfg(windows)'.dependencies]
 freefall-windows = { path = "../windows" }
+# Children end with the tray (a kill-on-close Job Object); the platform
+# crate's version, with the job features.
+windows = { version = "=0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 # std only: no forking test runner, no timeouts, fewer crates.

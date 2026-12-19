@@ -204,7 +204,9 @@ impl BrainSupervisor {
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
-        let mut child = cmd.spawn().map_err(|e| {
+        // Its stdin pipe already ends it with the app; tied as well, so a
+        // brain stuck before it reads stdin goes too.
+        let mut child = crate::tied::spawn_tied_to_parent(&mut cmd).map_err(|e| {
             let why = if e.kind() == std::io::ErrorKind::NotFound {
                 NOT_INSTALLED.to_owned()
             } else {

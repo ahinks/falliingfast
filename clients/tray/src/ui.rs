@@ -27,7 +27,7 @@ use freefall_client_core::protocol::{ConfirmRequest, DisplayInfo, Mode, Target a
 use serde::Serialize;
 
 use crate::activity::{self, Activity, Source};
-use crate::assistant::{AssistantEvent, AssistantHandle, Notify, Outcome, on_event, stop_everything};
+use crate::assistant::{AssistantEvent, AssistantHandle, Notify, Outcome, Said, on_event, stop_everything};
 use crate::capture::{KnownDisplays, SharedCapture};
 use crate::coordinator::{AssistantId, AssistantState, Coordinator, ModeChange, Route};
 use crate::engines::{self, Dexter, Engines, Layout};
@@ -176,7 +176,8 @@ pub const INK_HOLD_S: f64 = 60.0;
 /// One open assistant: its session and what its card and drop show.
 struct Slot {
     handle: AssistantHandle,
-    /// Which session this is, for the Activity view (task ids count per session).
+    /// Which brain session this is, for the Activity view (task ids count
+    /// per brain session): a new number at each connection.
     session: u64,
     /// The last task ran without a model.
     instant: bool,
@@ -188,8 +189,8 @@ struct Slot {
     detail: String,
     /// A request waiting for the input lease.
     waiting: Option<String>,
-    /// The transcript the waiting request was spoken as (this session's).
-    waiting_transcript: Option<String>,
+    /// How the waiting request was said.
+    waiting_said: Said,
     /// Where its last command acted, in global points.
     point: Option<Spot>,
     marks: Vec<Mark>,
@@ -210,6 +211,9 @@ impl Slot {
     fn show(&mut self, event: &AssistantEvent, was_busy: bool, now: f64) {
         match event {
             AssistantEvent::Connected => {
+                // Each connection is a new brain session, which counts its
+                // task ids from 1 again (one TaskStore per brain Session).
+                self.session = next_session();
                 self.connected = Some(true);
                 self.retrying = false;
             }
@@ -263,12 +267,9 @@ impl Slot {
         }
     }
 
-    /// A request to the brain, as the words of `transcript` when it has one.
-    fn send(&self, request: &str, transcript: Option<&str>) {
-        match transcript {
-            Some(id) => self.handle.send_text_from_transcript(request, id),
-            None => self.handle.send_text(request),
-        }
+    /// A request to the brain, saying how it was said.
+    fn send(&self, request: &str, said: Said) {
+        self.handle.send_said(request, said);
     }
 
     fn clear_ink(&mut self) {
@@ -321,8 +322,10 @@ pub struct Assistants {
 /// A spoken request on its way to a task.
 struct Spoken {
     text: String,
-    transcript: String,
-    source: Source,
+    /// The brain's id for the words and the session that made them.
+    transcript: Option<(String, Source)>,
+    /// The assistant it was routed to, once known (queued).
+    runner: Option<AssistantId>,
 }
 
 impl Assistants {
@@ -357,56 +360,70 @@ impl Assistants {
         self.request(text, now, false);
     }
 
-    /// The transcript a spoken `request` came from, if it was made in the
-    /// session of `id`'s slot (an id is known only to its own session).
-    /// Either way the request is no longer on its way; a transcript that
-    /// goes with it leaves the Activity view (its task counts it).
-    fn transcript_for(&mut self, id: AssistantId, request: &str) -> Option<String> {
-        let at = self.spoken.iter().position(|p| p.text == request.trim())?;
+    /// How `request`, about to run on `id`, was said: from a transcript of
+    /// `id`'s own session (its task counts the speech, and the transcript's
+    /// row goes), spoken but heard by another session (voice only), or typed.
+    fn said(&mut self, id: AssistantId, request: &str) -> Said {
+        let text = request.trim();
+        let Some(at) = self
+            .spoken
+            .iter()
+            .position(|p| p.text == text && p.runner.is_none_or(|r| r == id))
+        else {
+            return Said::Typed;
+        };
         let spoken = self.spoken.remove(at);
-        let session = self.slots.get(&id)?.session;
-        if spoken.source.aid != id.0 || spoken.source.session != session {
-            return None;
+        let session = self.slots.get(&id).map(|s| s.session);
+        match spoken.transcript {
+            Some((tid, source)) if source.aid == id.0 && Some(source.session) == session => {
+                self.activity.transcript_used(source, &tid);
+                Said::Transcript(tid)
+            }
+            _ => Said::Spoken,
         }
-        self.activity.transcript_used(spoken.source, &spoken.transcript);
-        Some(spoken.transcript)
+    }
+
+    /// Spoken requests that will not run any more: `id`'s (a stop, a
+    /// close), or all of them.
+    fn forget_spoken(&mut self, id: Option<AssistantId>) {
+        self.spoken.retain(|p| id.is_some_and(|id| p.runner != Some(id)));
     }
 
     /// `spoken`: the person said it, so a refusal is said back to them
     /// whatever Settings say about replies.
-    /// True when a task runs or waits for it.
-    fn request(&mut self, text: &str, now: f64, aloud: bool) -> bool {
+    /// The assistant that runs it or queues it, if one does.
+    fn request(&mut self, text: &str, now: f64, aloud: bool) -> Option<AssistantId> {
         let text = text.trim();
         if text.is_empty() {
-            return false;
+            return None;
         }
         self.refusal = None;
         if self.private && self.target.is_none() {
             // Without an app, a Private session would see the whole screen.
             self.refuse_aloud(NO_APP_CHOSEN, aloud);
-            return false;
+            return None;
         }
         let taken = match self.coordinator.route(text, None, now) {
             Route::Run(id, request) => {
                 self.start(id, request, now);
-                true
+                Some(id)
             }
             Route::Open(id, request) => {
                 // A reused extra starts over: a fresh session, its history gone.
                 self.drop_slot(id);
                 self.start(id, request, now);
-                true
+                Some(id)
             }
             Route::AnswerHearing(id) => {
                 if let Some(slot) = self.slots.get_mut(&id) {
                     slot.detail = HEARD.into();
                 }
-                false
+                None
             }
-            Route::Queue(..) => true,
+            Route::Queue(id, _) => Some(id),
             Route::Refuse(copy) => {
                 self.refuse_aloud(copy, aloud);
-                false
+                None
             }
         };
         self.settle();
@@ -480,18 +497,21 @@ impl Assistants {
             self.stop(selected, now);
             return;
         }
-        if let Some((id, source)) = transcript {
-            self.spoken.push(Spoken {
-                text: words.trim().to_owned(),
-                transcript: id,
-                source,
-            });
-        }
-        if !self.request(words, now, true) {
-            // Refused or answered here: no task takes these words.
-            let text = words.trim();
-            if let Some(at) = self.spoken.iter().rposition(|p| p.text == text) {
-                self.spoken.remove(at);
+        // The words the task gets: without a "meanwhile" cue.
+        let text = crate::cue::split(words.trim()).1.trim().to_owned();
+        self.spoken.push(Spoken {
+            text: text.clone(),
+            transcript,
+            runner: None,
+        });
+        let runner = self.request(words, now, true);
+        // Still here: queued behind `runner`, or refused (no task takes it).
+        if let Some(at) = self.spoken.iter().rposition(|p| p.text == text && p.runner.is_none()) {
+            match runner {
+                Some(id) => self.spoken[at].runner = Some(id),
+                None => {
+                    self.spoken.remove(at);
+                }
             }
         }
     }
@@ -580,6 +600,7 @@ impl Assistants {
     /// Stop on a card: its task is cancelled and its queue cleared (its
     /// session answers a waiting pill No).
     pub fn stop(&mut self, id: AssistantId, now: f64) {
+        self.forget_spoken(Some(id));
         let before = self.awaiting.len();
         self.awaiting.retain(|a| *a != id);
         if self.awaiting.len() != before {
@@ -601,6 +622,7 @@ impl Assistants {
     /// every task stops, every queue clears, nobody holds input, every pill
     /// is answered No and every drawing goes.
     pub fn stop_all(&mut self, now: f64) {
+        self.forget_spoken(None);
         // Nothing is heard or said any more.
         if !self.awaiting.is_empty() {
             self.awaiting.clear();
@@ -657,6 +679,7 @@ impl Assistants {
 
     /// The × on an extra assistant's card: it closes now. Never the first.
     pub fn close(&mut self, id: AssistantId) {
+        self.forget_spoken(Some(id));
         if self.coordinator.close(id) {
             self.drop_slot(id);
             self.settle();
@@ -933,9 +956,9 @@ impl Assistants {
     fn open(&mut self, id: AssistantId, spec: SessionSpec) -> Result<(), String> {
         let (handle, capture) = (self.spawn)(id, &spec)?;
         let mut slot = Slot {
-            session: handle.generation(),
+            session: next_session(),
             instant: false,
-            waiting_transcript: None,
+            waiting_said: Said::Typed,
             handle,
             capture,
             spec,
@@ -997,7 +1020,7 @@ impl Assistants {
             self.fail(id, e, now);
             return;
         }
-        let transcript = self.transcript_for(id, &request);
+        let said = self.said(id, &request);
         let Some(slot) = self.slots.get_mut(&id) else { return };
         slot.title = request.clone();
         slot.detail.clear();
@@ -1011,11 +1034,11 @@ impl Assistants {
                 self.coordinator.set_state(id, AssistantState::WaitingForInput);
                 slot.detail = copy.to_string();
                 slot.waiting = Some(request);
-                slot.waiting_transcript = transcript;
+                slot.waiting_said = said;
             }
             LeaseDecision::Granted | LeaseDecision::NotNeeded => {
                 slot.waiting = None;
-                slot.send(&request, transcript.as_deref());
+                slot.send(&request, said);
             }
         }
     }
@@ -1063,8 +1086,8 @@ impl Assistants {
             if let Some(request) = slot.waiting.take() {
                 self.coordinator.set_state(id, AssistantState::Running);
                 slot.detail.clear();
-                let transcript = slot.waiting_transcript.take();
-                slot.send(&request, transcript.as_deref());
+                let said = std::mem::replace(&mut slot.waiting_said, Said::Typed);
+                slot.send(&request, said);
             }
         }
         for slot in self.slots.values() {
@@ -1165,6 +1188,12 @@ fn status(state: AssistantState, connected: Option<bool>) -> (&'static str, &'st
         AssistantState::Cancelled => ("Stopped", "stopped"),
         AssistantState::Failed => ("Failed", "failed"),
     }
+}
+
+/// A number for each brain session an assistant opens (see `Slot::session`).
+fn next_session() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 fn lock_dexter(dexter: &Mutex<Dexter>) -> MutexGuard<'_, Dexter> {
@@ -1868,6 +1897,7 @@ impl qobject::AssistantsModel {
             self.as_mut().brain_offer();
         }
         self.as_mut().retry_start();
+        self.stop_unused_dexter();
         self.as_mut().publish_settings();
         self.publish();
     }
@@ -1914,11 +1944,17 @@ impl qobject::AssistantsModel {
         // The keyring may be locked and ask the person: off the GUI thread.
         let secrets = self.controller.secrets().clone();
         let accounts = SettingsController::key_accounts(&self.settings);
+        let (half, installing) = (self.engines_layout.clone(), self.engines.installing());
         let qt = self.qt_thread();
         thread::spawn(move || {
             let (flags, error) = settings_edit::read_keys(&secrets, &accounts);
             // What Local engines needs to say its sizes and offer its buttons.
             let torch = engines::pick_torch(&engines::Hardware::detect());
+            // An install the app quit in the middle of goes now (it would
+            // only start over anyway).
+            if let Some(layout) = &half {
+                engines::wipe_half_install(layout, &installing);
+            }
             let (uv, ollama) = (engines::find_program("uv"), engines::find_ollama());
             let _ = qt.queue(move |mut model| {
                 model.as_mut().rust_mut().controller.keys_read(flags, error);
@@ -2078,7 +2114,20 @@ impl qobject::AssistantsModel {
         self.engines.dexter_cancel();
         self.engines.small_cancel();
         if let Some(dexter) = &self.dexter {
-            lock_dexter(dexter).stop();
+            lock_dexter(dexter).close();
+        }
+    }
+
+    /// A Dexter-1 server the app started goes when nothing uses it: the
+    /// pointer mode left Auto, or Auto points elsewhere. Not while a check
+    /// may be starting it (Auto's timing, or the one after an install).
+    fn stop_unused_dexter(&self) {
+        if settings::uses_local_dexter(&self.settings) || self.controller.testing() || self.engines.dexter_busy() {
+            return;
+        }
+        if let Some(dexter) = self.dexter.clone() {
+            // Its lock is held only for moments, but never on the GUI thread.
+            thread::spawn(move || lock_dexter(&dexter).stop());
         }
     }
 
@@ -2105,6 +2154,14 @@ impl qobject::AssistantsModel {
                 let Some(dexter) = self.dexter.clone() else { return };
                 if self.engines.dexter_busy() {
                     return;
+                }
+                // Auto's check may be starting it: wait for that.
+                if self.controller.testing() {
+                    self.as_mut()
+                        .rust_mut()
+                        .controller
+                        .say("Wait until the servers are tested, then remove Dexter-1.");
+                    return self.publish_settings();
                 }
                 let qt = self.qt_thread();
                 thread::spawn(move || {
@@ -2290,6 +2347,7 @@ impl qobject::AssistantsModel {
                 self.as_mut().brain_offer();
             }
         }
+        self.stop_unused_dexter();
         self.publish_settings();
     }
 
