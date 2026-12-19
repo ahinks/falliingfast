@@ -152,6 +152,16 @@ fn serve(
                 match next {
                     // The brain goes away before it answers.
                     Some((words, _)) if words == "<drop>" => return,
+                    // Heard and billed, but nothing was left of it: an empty
+                    // transcript, then the brain's error.
+                    Some((words, _)) if words == "<empty>" => {
+                        heard += 1;
+                        let said = json!({"role": "user", "text": "", "final": true,
+                            "id": format!("tr_{n}_{heard}"), "usage": {"calls": 1, "audio_s": 0.5}});
+                        send(&mut ws, "live.transcript", said).and_then(|()| {
+                            send(&mut ws, "error", json!({"code": "audio", "message": "No speech heard"}))
+                        })
+                    }
                     // The brain could not make words of it.
                     Some((words, _)) if words.starts_with("<error>") => send(
                         &mut ws,
@@ -674,6 +684,52 @@ fn the_brain_failing_to_hear_ends_the_wait_and_is_said() {
     h.until("the brain is away", |_, c| card(c, 0).status == BRAIN_DISCONNECTED);
     assert_ne!(h.ui.refusal(), Some(LOST_WHILE_LISTENING));
     assert!(!h.devices.said.spoke(LOST_WHILE_LISTENING));
+}
+
+#[test]
+fn an_empty_transcript_is_said_once_and_starts_nothing() {
+    let brain = Brain::start();
+    let mut h = Harness::new(&brain.url, 0.5, true);
+    brain.hear("<empty>", None);
+    h.talk();
+    h.until("nothing heard is said", |ui, _| ui.refusal() == Some(NOT_HEARD));
+    // The brain's own error comes after it: said once, not twice.
+    h.submit("hold after");
+    h.until("the next request went", |_, _| {
+        !brain.texts.lock().expect("texts").is_empty()
+    });
+    assert_eq!(
+        brain.texts.lock().expect("texts").as_slice(),
+        [json!({"text": "hold after"})],
+        "no task from the empty words"
+    );
+    let heard: Vec<String> = h.devices.said.all().into_iter().filter(|s| s != "<stop>").collect();
+    assert_eq!(heard, [NOT_HEARD], "one message, no empty one");
+    assert_eq!(card(&h.ui.cards(), 0).title, "hold after");
+    // What transcribing it used still shows, on its own row.
+    let row =
+        h.ui.activity()
+            .into_iter()
+            .find(|r| r.state == "Speech only, no task")
+            .expect("a speech-only row");
+    assert_eq!((row.title.as_str(), row.modality), ("Nothing heard", "Voice"));
+}
+
+#[test]
+fn a_spoken_stop_with_nothing_running_starts_no_task_and_keeps_its_speech_row() {
+    let brain = Brain::start();
+    let mut h = Harness::new(&brain.url, 0.5, true);
+    brain.hear("stop", None);
+    h.talk();
+    h.until("the stop's row", |ui, _| {
+        ui.activity()
+            .iter()
+            .any(|r| r.title == "stop" && r.state == "Speech only, no task")
+    });
+    h.until("settled", |_, c| !card(c, 0).busy);
+    assert!(brain.texts.lock().expect("texts").is_empty(), "no task");
+    assert_eq!(h.ui.refusal(), None, "nothing to refuse");
+    assert_eq!(card(&h.ui.cards(), 0).title, "No task yet");
 }
 
 #[test]

@@ -754,7 +754,14 @@ impl Assistants {
                         }
                         if let Some(at) = self.awaiting.iter().position(|a| *a == id) {
                             self.awaiting.remove(at);
-                            heard.push((text.clone(), tid.clone().map(|t| (t, source))));
+                            if text.trim().is_empty() {
+                                // Transcribed (and counted) but nothing was left of
+                                // it: said now, no task, no empty request. The
+                                // brain's error after it finds this utterance over.
+                                self.refuse_aloud(voice::NOT_HEARD, true);
+                            } else {
+                                heard.push((text.clone(), tid.clone().map(|t| (t, source))));
+                            }
                         }
                     }
                     AssistantEvent::AudioFailed(why) => {

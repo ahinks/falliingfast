@@ -13,6 +13,9 @@
 use freefall_client_core::protocol::{KindUsage, TaskUpdated, TaskUsage, Verdict};
 use serde::Serialize;
 
+/// The title of speech that was transcribed to no words.
+pub const NOTHING_HEARD: &str = "Nothing heard";
+
 /// Requests kept; older ones go.
 pub const MAX_ENTRIES: usize = 50;
 
@@ -117,10 +120,11 @@ impl Activity {
         let Some(usage) = usage else {
             return; // an older brain: nothing to show
         };
+        let title = if text.trim().is_empty() { NOTHING_HEARD } else { text };
         self.insert(Entry {
             source,
             what: What::Transcript(id.to_owned()),
-            title: text.to_owned(),
+            title: title.to_owned(),
             state: "transcribed".into(),
             usage: None,
             verdict: None,
