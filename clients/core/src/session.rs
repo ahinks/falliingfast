@@ -458,6 +458,10 @@ impl<T: Transport> Client<T> {
             BrainEvent::TaskUpdated(t) => {
                 if t.state == "active" {
                     self.active_task = Some(t.task_id.clone());
+                } else if self.active_task.as_ref() == Some(&t.task_id) {
+                    // It ended: re-activating it later is a new start.
+                    self.active_task = None;
+                    self.armed_for = None;
                 }
             }
             BrainEvent::Transcript(_) | BrainEvent::Other(_) => {}

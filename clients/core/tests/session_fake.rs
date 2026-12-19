@@ -778,3 +778,22 @@ fn a_new_task_draws_the_line_again() {
     assert_eq!(r[0]["ok"], json!(true), "{r:?}");
     assert_eq!(h.posted.borrow().len(), 4);
 }
+
+#[test]
+fn reactivating_a_finished_task_draws_the_line_again() {
+    let (mut c, mut brain, h) = drive_session();
+    brain.say("task.updated", json!({"task_id": 1, "state": "active", "title": "t"}));
+    c.pump(T).unwrap();
+    c.set_user_monitor(monitor(vec![]));
+    let r = command(&mut brain, &mut c, json!([cmd("c1", "press a")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    brain.say("task.updated", json!({"task_id": 1, "state": "done", "title": "t"}));
+    c.pump(T).unwrap();
+    // The click that re-opened it from the list is older than its new work.
+    brain.say("task.updated", json!({"task_id": 1, "state": "active", "title": "t"}));
+    c.pump(T).unwrap();
+    c.set_user_monitor(monitor(vec![vec![CLICK]]));
+    let r = command(&mut brain, &mut c, json!([cmd("c2", "press b")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert_eq!(h.posted.borrow().len(), 4);
+}
