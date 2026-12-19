@@ -787,7 +787,6 @@ impl Worker {
                 }
             }
             BrainEvent::TaskUpdated(t) => {
-                let ours = s.task.id == Some(t.task_id.to_string());
                 let ended = matches!(t.state.as_str(), "done" | "stopped");
                 if t.state == "active" && s.task.id.is_none() {
                     // Ours, or one the brain started itself (an outside AI over
@@ -797,7 +796,14 @@ impl Worker {
                     }
                     s.task.asked = false;
                     s.task.id = Some(t.task_id.to_string());
+                } else if ended && s.task.asked && s.task.id.is_none() {
+                    // The answer to our request, over before it was ever
+                    // active (an instant command): it ends here, and no
+                    // more frames are sent for it.
+                    s.task.asked = false;
+                    s.task.id = Some(t.task_id.to_string());
                 }
+                let ours = s.task.id == Some(t.task_id.to_string());
                 let failed = t.state == "stopped";
                 emit(AssistantEvent::Task(Box::new(t)));
                 if ours && ended {

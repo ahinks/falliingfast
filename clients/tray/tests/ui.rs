@@ -139,6 +139,15 @@ fn serve(stream: TcpStream, log: Arc<Mutex<Vec<Vec<Value>>>>) {
             Some("input.text.append") => {
                 task += 1;
                 let title = event["data"]["text"].as_str().unwrap_or("").to_string();
+                if title.starts_with("quick") {
+                    // As the brain reports an instant command: done, never active.
+                    let usage = json!({"model_calls": 0, "elapsed_ms": 0, "instant": true, "scope": []});
+                    let done = json!({"task_id": task, "state": "done", "title": title, "usage": usage});
+                    if send(&mut ws, "task.updated", done).is_err() {
+                        return;
+                    }
+                    continue;
+                }
                 let active = json!({"task_id": task, "state": "active", "title": title});
                 let done = json!({"task_id": task, "state": "done", "title": title});
                 send(&mut ws, "task.updated", active).and_then(|()| {
@@ -451,6 +460,32 @@ fn a_card_says_done_only_when_the_brain_saw_it_happen() {
     // The next task starts with no verdict of the last one.
     h.submit("hold on");
     h.until("working", |c| c[0].status == "Working");
+}
+
+#[test]
+fn a_task_reported_done_at_once_ends_and_sends_no_more_frames() {
+    let brain = Brain::start();
+    let mut h = Harness::new(&brain.url, Mode::DryRun);
+    h.until("connected", connected);
+    // An instant command: the brain's first word on it is that it is done.
+    h.submit("quick scroll");
+    h.until("done", |c| {
+        c[0].title == "quick scroll" && c[0].status == "Done" && !c[0].busy
+    });
+    let frames = brain.got("media.frame.meta").len();
+    thread::sleep(Duration::from_millis(2500));
+    let now = h.now();
+    h.ui.drain(now);
+    assert_eq!(
+        brain.got("media.frame.meta").len(),
+        frames,
+        "the ended task gets no more frames"
+    );
+    // And the next request runs at once instead of waiting behind it.
+    h.submit("finish next");
+    h.until("the next one ran", |c| {
+        c[0].title == "finish next" && c[0].status == "Done"
+    });
 }
 
 #[test]
