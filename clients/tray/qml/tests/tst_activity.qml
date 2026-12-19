@@ -18,6 +18,7 @@ Item {
             {
                 title: "Open the downloads folder",
                 state: "done",
+                outcome: "Sent",
                 time: "140 ms",
                 calls: "No model",
                 tokens: "",
@@ -101,7 +102,7 @@ Item {
             verify(instant !== null);
             compare(findChild(instant, "activityRowTitle").text, "Open the downloads folder");
             verify(findChild(instant, "activityBadge-Instant") !== null, "Instant badge");
-            compare(findChild(instant, "activityRowDetails").text, "140 ms \u00b7 No model");
+            compare(findChild(instant, "activityRowDetails").text, "Sent \u00b7 140 ms \u00b7 No model", "sent, not checked: never Done");
             verify(!findChild(instant, "activityRowScope").visible, "no totals, nothing counted");
 
             const counted = findChild(list, "activityRow-1");

@@ -306,7 +306,23 @@ fn task_update_without_usage_still_parses() {
         panic!("not a task update")
     };
     assert_eq!(t.usage, None);
-    assert!(serde_json::to_value(&t).unwrap().get("usage").is_none());
+    assert_eq!(t.verdict, None);
+    let wire = serde_json::to_value(&t).unwrap();
+    assert!(wire.get("usage").is_none() && wire.get("verdict").is_none());
+}
+
+#[test]
+fn a_task_update_carries_its_verdict() {
+    let env = json!({"type": "task.updated", "id": "e", "session": "s", "ts": 1.0, "data": {
+        "task_id": 3, "state": "done", "title": "press 7",
+        "verdict": {"kind": "happened", "basis": "delivered", "reason": ""}}});
+    let Ok(BrainEvent::TaskUpdated(t)) = BrainEvent::parse(&env.to_string()) else {
+        panic!("not a task update")
+    };
+    let v = t.verdict.clone().expect("verdict");
+    assert_eq!((v.kind.as_str(), v.basis.as_str()), ("happened", "delivered"));
+    keys_fit(&spec(), "TaskUpdated", &t);
+    keys_fit(&spec(), "Verdict", &v);
 }
 
 #[test]

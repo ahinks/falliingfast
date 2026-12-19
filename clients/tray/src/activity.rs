@@ -10,7 +10,7 @@
 //! refused request, or one run by another assistant's session) keeps its
 //! own row with what transcribing it used.
 
-use freefall_client_core::protocol::{KindUsage, TaskUpdated, TaskUsage};
+use freefall_client_core::protocol::{KindUsage, TaskUpdated, TaskUsage, Verdict};
 use serde::Serialize;
 
 /// Requests kept; older ones go.
@@ -38,6 +38,8 @@ pub struct Entry {
     pub title: String,
     pub state: String,
     pub usage: Option<TaskUsage>,
+    /// Whether its instant step did what it said.
+    pub verdict: Option<Verdict>,
     /// A transcript's own use (speech to text).
     pub stt: Option<KindUsage>,
 }
@@ -49,6 +51,9 @@ pub struct Row {
     pub state: String,
     /// "Voice", "Text", or "" from an older brain.
     pub modality: &'static str,
+    /// An instant step's verdict: "Done", "Sent", "Not checked" or why it
+    /// did not happen; "" without one.
+    pub outcome: String,
     /// "8.2 s"; for speech alone, its audio: "4.2 s of audio".
     pub time: String,
     /// "3 model calls", "No model".
@@ -90,6 +95,9 @@ impl Activity {
             if update.usage.is_some() {
                 entry.usage = update.usage.clone();
             }
+            if update.verdict.is_some() {
+                entry.verdict = update.verdict.clone();
+            }
             return;
         }
         self.insert(Entry {
@@ -98,6 +106,7 @@ impl Activity {
             title: update.title.clone(),
             state: update.state.clone(),
             usage: update.usage.clone(),
+            verdict: update.verdict.clone(),
             stt: None,
         });
     }
@@ -114,6 +123,7 @@ impl Activity {
             title: text.to_owned(),
             state: "transcribed".into(),
             usage: None,
+            verdict: None,
             stt: Some(usage.clone()),
         });
     }
@@ -143,6 +153,28 @@ impl Activity {
     }
 }
 
+/// What a card and an Activity row say about an instant step, and the
+/// card's tone: "Done" only when a reading showed it, "Sent" when it was
+/// only sent, "Not checked" when nothing could check it, else the reason it
+/// did not happen.
+pub fn verdict_words(v: &Verdict) -> (String, &'static str) {
+    match (v.kind.as_str(), v.basis.as_str()) {
+        ("happened", "observed") => ("Done".into(), "done"),
+        // Sent, and nothing read it back (or a basis this app does not know).
+        ("happened", _) => ("Sent".into(), "done"),
+        ("did_not_happen", _) => {
+            let reason = v.reason.trim().trim_end_matches('.');
+            let mut chars = reason.chars();
+            let words = match chars.next() {
+                Some(first) => first.to_uppercase().chain(chars).collect(),
+                None => "Did not happen".into(),
+            };
+            (words, "failed")
+        }
+        _ => ("Not checked".into(), "idle"),
+    }
+}
+
 /// Whether the latest task ran without a model (the card's Instant badge).
 pub fn instant(usage: Option<&TaskUsage>) -> bool {
     usage.is_some_and(|u| u.instant)
@@ -153,6 +185,7 @@ fn row(e: &Entry) -> Row {
         title: e.title.clone(),
         state: e.state.clone(),
         modality: "",
+        outcome: e.verdict.as_ref().map(|v| verdict_words(v).0).unwrap_or_default(),
         time: String::new(),
         calls: String::new(),
         tokens: String::new(),
@@ -345,6 +378,7 @@ mod tests {
             state: state.into(),
             title: format!("task {id}"),
             usage,
+            verdict: None,
         }
     }
 
@@ -426,6 +460,51 @@ mod tests {
             ("", "", "")
         );
         assert_eq!(row.time, "8.2 s");
+    }
+
+    fn verdict(kind: &str, basis: &str, reason: &str) -> Verdict {
+        Verdict {
+            kind: kind.into(),
+            basis: basis.into(),
+            reason: reason.into(),
+        }
+    }
+
+    #[test]
+    fn a_verdict_says_done_only_when_a_reading_showed_it() {
+        let cases = [
+            (verdict("happened", "observed", ""), "Done", "done"),
+            (verdict("happened", "delivered", ""), "Sent", "done"),
+            (
+                verdict("cannot_tell", "observed", "no scroll bars"),
+                "Not checked",
+                "idle",
+            ),
+            (
+                verdict("did_not_happen", "observed", "the page did not move."),
+                "The page did not move",
+                "failed",
+            ),
+            (verdict("did_not_happen", "observed", ""), "Did not happen", "failed"),
+        ];
+        for (v, words, tone) in cases {
+            assert_eq!(verdict_words(&v), (words.to_string(), tone), "{v:?}");
+        }
+        // The row says it too, once the task's last update brings it.
+        let mut a = Activity::default();
+        a.push(A, &update(1, "active", None));
+        assert_eq!(a.rows()[0].outcome, "");
+        a.push(
+            A,
+            &TaskUpdated {
+                verdict: Some(verdict("happened", "delivered", "")),
+                ..update(1, "done", None)
+            },
+        );
+        assert_eq!(a.rows()[0].outcome, "Sent");
+        // A later update without one keeps it.
+        a.push(A, &update(1, "done", None));
+        assert_eq!(a.rows()[0].outcome, "Sent");
     }
 
     #[test]

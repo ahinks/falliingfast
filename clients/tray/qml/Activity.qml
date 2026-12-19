@@ -9,7 +9,7 @@ ColumnLayout {
     id: activity
 
     property Theme theme: Theme {}
-    // [{title, state, modality, time, calls, tokens, scope, cost, badges,
+    // [{title, state, modality, outcome, time, calls, tokens, scope, cost, badges,
     // kinds: [{name, text}]}]
     property var rows: []
     // Rows start open (renders).
@@ -86,7 +86,7 @@ ColumnLayout {
             id: row
             required property var modelData
             required property int index
-            readonly property var details: [modelData.time, modelData.calls, modelData.tokens, modelData.cost].filter(t => (t || "") !== "")
+            readonly property var details: [modelData.outcome, modelData.time, modelData.calls, modelData.tokens, modelData.cost].filter(t => (t || "") !== "")
             readonly property var kinds: modelData.kinds || []
             // Open: the numbers by kind.
             property bool expanded: activity.expandAll

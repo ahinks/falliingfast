@@ -112,6 +112,22 @@ Item {
             verify(findChild(popover, "instant-1").visible, "Instant badge");
         }
 
+        function test_a_card_says_sent_or_not_checked_when_nothing_proved_it_worked() {
+            const checked = root.card(0, "Done", 0);
+            checked.tone = "done";
+            const sent = root.card(1, "Sent", 0);
+            sent.tone = "done";
+            const unknown = root.card(2, "Not checked", 0);
+            unknown.tone = "idle";
+            popover.cards = [checked, sent, unknown];
+            wait(0);
+            compare(findChild(popover, "status-0").text, "Done");
+            compare(findChild(popover, "status-1").text, "Sent");
+            compare(findChild(popover, "status-2").text, "Not checked");
+            compare(findChild(popover, "dot-1").color, looks.toneColor("done"));
+            compare(findChild(popover, "dot-2").color, looks.toneColor("idle"), "no done colour without a reading");
+        }
+
         function test_placeholder_is_ask_freefall_anything() {
             const placeholder = findChild(popover, "placeholder");
             compare(placeholder.text, "Ask Freefall anything");

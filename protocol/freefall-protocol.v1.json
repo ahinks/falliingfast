@@ -430,12 +430,23 @@
         "title": {"type": "string"},
         "notes": {"oneOf": [{"type": "array", "items": {"type": "string"}}, {"type": "string"}]},
         "origin": {"enum": ["user", "model"], "description": "user: typed, spoken or re-activated in the app; model: added by the model, delegated by the Live model or started by an MCP client; re-activation keeps the origin. Memory keeps only user tasks."},
-        "usage": {"$ref": "#/$defs/TaskUsage"}
+        "usage": {"$ref": "#/$defs/TaskUsage"},
+        "verdict": {"$ref": "#/$defs/Verdict"}
       },
       "examples": [
         {"task_id": 1, "state": "active", "title": "show me a dry run", "notes": [], "origin": "user"},
+        {"task_id": 3, "state": "done", "title": "press 7", "notes": ["verdict: Sent. Not checked."], "origin": "user", "verdict": {"kind": "happened", "basis": "delivered", "reason": ""}},
         {"task_id": 2, "state": "done", "title": "find the invoice", "notes": [], "origin": "user", "usage": {"model_calls": 3, "input_tokens": 5200, "output_tokens": 310, "cost_usd": 0.0042, "elapsed_ms": 8200, "instant": false, "scope": ["planner"], "by_kind": {"planner": {"calls": 3, "input_tokens": 5200, "output_tokens": 310, "cost_usd": 0.0042}}}}
       ]
+    },
+    "Verdict": {
+      "description": "Whether an instant step did what it said, from what the brain could read: happened (basis observed: a reading showed it; delivered: the input was sent and nothing checked it), did_not_happen (a reading showed no change, or the step failed; reason says what), or cannot_tell (nothing could check it). A client shows Sent for happened+delivered, never Done.",
+      "type": "object", "required": ["kind", "basis", "reason"], "additionalProperties": false,
+      "properties": {
+        "kind": {"enum": ["happened", "did_not_happen", "cannot_tell"]},
+        "basis": {"enum": ["observed", "delivered"]},
+        "reason": {"type": "string"}
+      }
     },
     "TaskUsage": {
       "description": "What one task has used so far, cumulative. Model use for this task from the kinds listed in scope (the kinds that actually ran: planner, decider, grounder, pointer, stt, live); calls made outside any task are not attributed to one. by_kind splits the same numbers by kind and sums to the totals. stt is measured in audio_s; its tokens and cost are present only when the provider reports them. modality: voice when the request came from speech, else text. model_calls counts every call of every kind in scope, speech to text included, so consumers should key on instant and modality rather than treat model_calls as planner turns. Cache numbers are parts of input_tokens (every provider reports total prompt tokens: Anthropic cache reads and writes are added in). Only numbers the provider reported are present: tokens and cost_usd are omitted when unknown (never estimated, no price tables). partial: true when a counted call did not report its tokens, so the token sums are a lower bound. cost_usd sums only the calls that reported a cost (a local model reports none). instant: the task ran without a model. pointer: the pointer lane that ran, when one did.",

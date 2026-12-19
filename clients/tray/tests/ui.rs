@@ -148,6 +148,15 @@ fn serve(stream: TcpStream, log: Arc<Mutex<Vec<Vec<Value>>>>) {
                         let usage = json!({"model_calls": 0, "elapsed_ms": 120, "instant": true, "scope": ["planner"]});
                         let done = json!({"task_id": task, "state": "done", "title": title, "usage": usage});
                         send(&mut ws, "task.updated", done)
+                    } else if let Some(verdict) = verdict_for(&title) {
+                        // An instant step with what the brain could read about it.
+                        let state = if verdict["kind"] == "did_not_happen" {
+                            "stopped"
+                        } else {
+                            "done"
+                        };
+                        let done = json!({"task_id": task, "state": state, "title": title, "verdict": verdict});
+                        send(&mut ws, "task.updated", done)
                     } else if title.starts_with("draw") {
                         if title.starts_with("drawclear") {
                             clears_at_next_frame = true;
@@ -195,6 +204,20 @@ fn serve(stream: TcpStream, log: Arc<Mutex<Vec<Vec<Value>>>>) {
             return;
         }
     }
+}
+
+/// The verdict the scripted brain gives a request by its first word:
+/// `opened` was seen to happen, `pressed` was only sent, `unseen` could not
+/// be checked, `unmoved` did not happen.
+fn verdict_for(title: &str) -> Option<Value> {
+    let (kind, basis, reason) = match title.split_whitespace().next()? {
+        "opened" => ("happened", "observed", ""),
+        "pressed" => ("happened", "delivered", ""),
+        "unseen" => ("cannot_tell", "observed", "no scroll bar to read"),
+        "unmoved" => ("did_not_happen", "observed", "the page did not move."),
+        _ => return None,
+    };
+    Some(json!({"kind": kind, "basis": basis, "reason": reason}))
 }
 
 // ------------------------------------------------------------------ the controller
@@ -404,6 +427,30 @@ fn activity_lists_requests_newest_first_and_marks_instant_ones() {
     assert!(!h.ui.cards()[0].instant);
     h.ui.clear_activity();
     assert!(h.ui.activity().is_empty());
+}
+
+#[test]
+fn a_card_says_done_only_when_the_brain_saw_it_happen() {
+    let brain = Brain::start();
+    let mut h = Harness::new(&brain.url, Mode::DryRun);
+    h.until("connected", connected);
+    for (request, status, tone) in [
+        ("opened files", "Done", "done"),
+        ("pressed 7", "Sent", "done"),
+        ("unseen scroll", "Not checked", "idle"),
+        ("unmoved scroll", "The page did not move", "failed"),
+        ("finish plain", "Done", "done"),
+    ] {
+        h.submit(request);
+        h.until(request, |c| c[0].title == request && c[0].status == status);
+        assert_eq!(card(&h.ui.cards(), 0).tone, tone, "{request}");
+        let row = &h.ui.activity()[0];
+        let outcome = if request == "finish plain" { "" } else { status };
+        assert_eq!((row.title.as_str(), row.outcome.as_str()), (request, outcome));
+    }
+    // The next task starts with no verdict of the last one.
+    h.submit("hold on");
+    h.until("working", |c| c[0].status == "Working");
 }
 
 #[test]

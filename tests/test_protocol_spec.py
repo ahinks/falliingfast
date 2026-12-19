@@ -455,6 +455,20 @@ def test_usage_by_kind_is_optional_and_checked():
     assert errors(update(modality="telepathy"))
 
 
+def test_task_verdict_is_optional_and_checked():
+    def update(**extra):
+        return envelope("task.updated", dict({"task_id": 1, "state": "done", "title": "t"}, **extra))
+
+    assert not errors(update())  # a model task, or an older brain
+    assert not errors(update(verdict={"kind": "happened", "basis": "delivered", "reason": ""}))
+    assert not errors(
+        update(verdict={"kind": "did_not_happen", "basis": "observed", "reason": "the page did not move"})
+    )
+    assert errors(update(verdict={"kind": "maybe", "basis": "observed", "reason": ""}))
+    assert errors(update(verdict={"kind": "happened", "basis": "guessed", "reason": ""}))
+    assert errors(update(verdict={"kind": "happened", "basis": "observed"}))  # reason is required
+
+
 def test_transcript_id_and_usage_are_optional_and_checked():
     spoken = {"role": "user", "text": "open mail", "final": True}
     assert not errors(envelope("live.transcript", spoken))  # an older brain

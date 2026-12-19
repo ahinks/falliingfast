@@ -23,7 +23,7 @@ use std::time::Instant;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
 use freefall_client_core::privacy::TargetBinding;
-use freefall_client_core::protocol::{ConfirmRequest, DisplayInfo, Mode, Target as Spot};
+use freefall_client_core::protocol::{ConfirmRequest, DisplayInfo, Mode, Target as Spot, Verdict};
 use serde::Serialize;
 
 use crate::activity::{self, Activity, Source};
@@ -181,6 +181,9 @@ struct Slot {
     session: u64,
     /// The last task ran without a model.
     instant: bool,
+    /// What the brain could read about the last task's instant step: the
+    /// card says Done only when a reading showed it.
+    verdict: Option<Verdict>,
     capture: Arc<SharedCapture>,
     spec: SessionSpec,
     /// None until its session reports in.
@@ -244,6 +247,9 @@ impl Slot {
                 }
                 if task.usage.is_some() {
                     self.instant = activity::instant(task.usage.as_ref());
+                }
+                if task.verdict.is_some() {
+                    self.verdict = task.verdict.clone();
                 }
             }
             AssistantEvent::Point(spot) => self.point = Some(*spot),
@@ -847,13 +853,22 @@ impl Assistants {
             .map(|(at, a)| {
                 let slot = self.slots.get(&a.id());
                 let connected = slot.and_then(|s| s.connected);
-                let (status, tone) = status(a.state(), connected);
+                let (status, tone) = match (a.state(), slot.and_then(|s| s.verdict.as_ref())) {
+                    // An ended instant step says what a reading showed.
+                    (AssistantState::Completed | AssistantState::Failed, Some(v)) if connected != Some(false) => {
+                        activity::verdict_words(v)
+                    }
+                    (state, _) => {
+                        let (status, tone) = status(state, connected);
+                        (status.to_string(), tone)
+                    }
+                };
                 let title = slot.map(|s| s.title.as_str()).filter(|t| !t.is_empty());
                 Card {
                     aid: a.id().0,
                     number: a.id().0 + 1,
                     title: title.unwrap_or(NO_TASK).to_string(),
-                    status: status.to_string(),
+                    status,
                     tone,
                     detail: slot.map(|s| s.detail.clone()).unwrap_or_default(),
                     queued: a.queued(),
@@ -958,6 +973,7 @@ impl Assistants {
         let mut slot = Slot {
             session: next_session(),
             instant: false,
+            verdict: None,
             waiting_said: Said::Typed,
             handle,
             capture,
@@ -1025,6 +1041,7 @@ impl Assistants {
         slot.title = request.clone();
         slot.detail.clear();
         slot.instant = false;
+        slot.verdict = None;
         // The drop flies on from where it was; what it said and drew goes.
         slot.say.clear();
         slot.end_task();

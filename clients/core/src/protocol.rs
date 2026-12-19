@@ -404,6 +404,21 @@ pub struct TaskUpdated {
     /// What the task has used so far (cumulative). Absent from older brains.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TaskUsage>,
+    /// Whether its instant step did what it said. Absent from older brains
+    /// and from tasks the model ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<Verdict>,
+}
+
+/// What a reading says about an instant step: `kind` "happened",
+/// "did_not_happen" or "cannot_tell"; `basis` "observed" (a reading showed
+/// it) or "delivered" (sent, nothing checked it); `reason` in plain words.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Verdict {
+    pub kind: String,
+    pub basis: String,
+    #[serde(default)]
+    pub reason: String,
 }
 
 /// Cumulative use of one task. `model_calls` counts every kind in `scope` (speech to
