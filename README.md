@@ -143,16 +143,16 @@ Every request shows what it used: model calls, tokens, screenshots, time, and th
 
 **Real token and dollar savings: not measured yet.** That needs a run with real, paid models. The benchmark for it is ready (`bench.py --real`), and its results will go here, for voice and for text.
 
-**Speed and weight**, measured on a 4 core cloud machine with no graphics card and stand-in models, before the latest merge with Freefall:
+**Speed and weight**, measured on a 4 core cloud machine with no graphics card, with stand-in models (21 December 2026):
 
 | What | Result |
 |---|---|
 | Processor use while idle, three assistants open | 0.02% |
 | Screenshots while idle | 0 |
-| Tap to the popover on screen | 10 ms (first tap after a start: 114 ms) |
-| Memory with three assistants busy | 305 MB drawn by software OpenGL, 96 MB without OpenGL. The brain adds 47 MB |
+| Tap to the popover on screen | 10 ms (first tap after a start: 115 ms, the very first one ever: 395 ms) |
+| Memory with three assistants busy | 305 MB drawn by software OpenGL, 95 MB without OpenGL. The brain adds 48 MB |
 
-The 305 MB is over our own 200 MB target. A computer with a real graphics card is not measured yet. The method and every number: [clients/tray/BENCH.md](clients/tray/BENCH.md).
+The 305 MB is over our own 200 MB target, and the 395 ms is over our 150 ms target. A computer with a real graphics card is not measured yet. The method and every number: [clients/tray/BENCH.md](clients/tray/BENCH.md).
 
 ## Safety
 
