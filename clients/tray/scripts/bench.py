@@ -739,7 +739,7 @@ def system_run(args, run: int, kind: str, scratch: Path) -> dict:
     comp = Compositor(kind, home)
     # The demo task streams slowly here, so busy tasks last a few seconds.
     brain = Brain(args.python, APP_PORT, home, extra_env={"FREEFALL_FAKE_CHUNK_MS": "250"})
-    out: dict = {"kind": "system", "platform": kind, "run": run, "load_before": os.getloadavg()[0]}
+    out: dict = {"kind": "system", "platform": kind, "run": run, "at": now_utc(), "load_before": os.getloadavg()[0]}
     app = None
     try:
         # The first start of a new home: its first tap also compiles the
@@ -1470,11 +1470,14 @@ def report(args, info, system, req_rows, replay_rows, notes) -> str:
     screenspot_section(w, getattr(args, "screenspot_rows", None))
     w("## How to rerun")
     w("")
-    w("In the sandbox (stand-in models), from the repository root, with the brain's Python:")
+    w(
+        "With stand-in models, from the repository root, on an otherwise idle machine. One command makes the release "
+        "build, measures it and rewrites this file and its raw rows (`FREEFALL_PYTHON` names the brain's Python when "
+        "it is not `.venv/bin/python`; `BENCH_ARGS` adds options):"
+    )
     w("")
     w("```")
-    w("make build-tray   # the release build the numbers above used")
-    w("FREEFALL_PYTHON=.venv/bin/python .venv/bin/python clients/tray/scripts/bench.py --report clients/tray/BENCH.md")
+    w("make bench-tray")
     w("```")
     w("")
     w(
@@ -1746,6 +1749,8 @@ def main(argv=None) -> int:
         rows = [json.loads(line) for line in Path(args.screenspot).read_text().splitlines() if line.strip()]
         raw += [dict(r, kind="screenspot") for r in rows]
         args.screenspot_rows = rows
+    for r in raw:  # each number carries the commit it was measured on
+        r["commit"] = info["commit"]
     Path(args.raw).write_text("\n".join(json.dumps(r, default=str) for r in raw) + "\n")
     Path(args.report).write_text(report(args, info, system, req_rows, replay_rows, notes))
     print(f"wrote {args.report} and {args.raw}", file=sys.stderr)
