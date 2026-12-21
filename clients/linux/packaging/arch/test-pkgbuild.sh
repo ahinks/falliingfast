@@ -82,7 +82,7 @@ echo "== build"
 cd "$srcdir"
 ver=$(set -e; pkgver)
 echo "pkgver $ver"
-[[ $ver =~ ^0\.1\.0\.r[0-9]+\.g[0-9a-f]+$ ]] || fail "pkgver $ver"
+[[ $ver =~ ^[0-9]+\.[0-9]+\.[0-9]+\.r[0-9]+\.g[0-9a-f]+$ ]] || fail "pkgver $ver"
 (set -e; cd "$srcdir"; prepare)
 (set -e; cd "$srcdir"; build)
 BIN="$srcdir/$_pkgname/clients/target/release/freefall-linux"

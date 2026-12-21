@@ -428,9 +428,12 @@ def test_a_run_phrase_for_an_unsaved_name_goes_to_the_model_but_a_saved_name_run
         async with client(tmp_path, flows={"ci": ["next tab", 'type "{{what}}"']}) as (fake, s):
             task = "run the deploy workflow with the latest build and email me"
             assert instant.match(task).kind == "workflow"  # the grammar alone cannot tell
-            # Not saved: the model gets it (no key here, so it fails there), no workflow error, nothing sent.
+            # Not saved: the model gets it (no key here, so it is refused before a task starts),
+            # no workflow error, nothing sent.
             await fake.say(task)
-            await fake.done()
+            async with asyncio.timeout(5):
+                while not fake.errors:
+                    await asyncio.sleep(0.005)
             assert fake.commands == [] and fake.errors and "No saved workflow" not in fake.errors[0]
             # Saved: the user named their own workflow, so even a task-like value is literal text.
             await fake.say("run the CI workflow with the latest build and email me")

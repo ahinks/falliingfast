@@ -77,9 +77,9 @@ pub fn open_capture(target: Option<TargetBinding>) -> Result<Box<dyn Capture>, S
 }
 
 /// UI Automation reads only the bound app; a full-screen session reads none.
-pub fn accessibility(target: Option<TargetBinding>) -> Result<Box<dyn Accessibility>, String> {
+pub fn accessibility(target: Option<TargetBinding>, background: bool) -> Result<Box<dyn Accessibility>, String> {
     match target {
-        Some(_) => tray::accessibility(),
+        Some(_) => tray::accessibility(background),
         None => Err("no target app".into()),
     }
 }

@@ -2,10 +2,10 @@
 //! thread through an [`AssistantHandle`].
 //!
 //! Each assistant thread owns a core `Client` over its own WebSocket. It
-//! sleeps until the brain sends something or the GUI asks for something: a
-//! second thread blocks on the socket (`peek`, which reads nothing) and wakes
-//! it, so an idle assistant runs no timers. While a task runs it sends a
-//! frame on every shared capture tick. A lost brain is reported once and
+//! sleeps until the brain sends something or the GUI asks for something: the
+//! transport's reader thread wakes it when something arrived, so an idle
+//! assistant runs no timers. While a task runs it sends a frame on every
+//! shared capture tick. A lost brain is reported once and
 //! retried with a backoff of 0.5 s doubling to 8 s; a request sent while it
 //! is away is not kept for later but ends at once, reported as Disconnected.
 //!
@@ -16,7 +16,6 @@
 //! are about the session, not a task, and always apply.
 
 use std::cell::Cell;
-use std::net::{Shutdown, TcpStream};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -29,9 +28,11 @@ use freefall_client_core::lines::{self, Line};
 use freefall_client_core::privacy::ProcessProbe;
 use freefall_client_core::protocol::{BrainEvent, ConfirmRequest, KindUsage, Target, TaskUpdated};
 use freefall_client_core::safety::{UserEvent, UserEventKind};
+use freefall_client_core::session::{ANOTHER_FREEFALL, NOT_OURS};
 use freefall_client_core::transport::WsTransport;
 use freefall_client_core::{Client, ClientConfig};
 
+use crate::brain::BrainUrl;
 use crate::capture::{SharedCapture, next_tick};
 use crate::coordinator::{AssistantId, AssistantState, Coordinator};
 use crate::lease::{Lease, LeasedInput, SharedInput};
@@ -43,7 +44,7 @@ use crate::takeover;
 pub const RECONNECT_FIRST: Duration = Duration::from_millis(500);
 pub const RECONNECT_MAX: Duration = Duration::from_secs(8);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long a read waits once the socket watcher saw data: long enough for
+/// How long a read waits once something arrived: long enough for
 /// the rest of a message already on its way, short enough not to stall.
 const READ_WAIT: Duration = Duration::from_millis(1);
 
@@ -162,7 +163,7 @@ enum Command {
 
 enum Msg {
     Command(Command),
-    /// The socket of this connection has something to read.
+    /// This connection has something to read.
     Readable(u64),
     Close,
 }
@@ -182,8 +183,15 @@ pub struct AssistantHandle {
 }
 
 impl AssistantHandle {
-    pub fn spawn(id: AssistantId, cfg: ClientConfig, url: &str, backends: MakeBackends) -> AssistantHandle {
-        Self::spawn_notifying(id, cfg, url, backends, Arc::new(|| {}), Arc::new(|| false))
+    /// A `brain` the app started brings its owner token, proven on each
+    /// connection; a plain address is used unverified.
+    pub fn spawn(
+        id: AssistantId,
+        cfg: ClientConfig,
+        brain: impl Into<BrainUrl>,
+        backends: MakeBackends,
+    ) -> AssistantHandle {
+        Self::spawn_notifying(id, cfg, brain, backends, Arc::new(|| {}), Arc::new(|| false))
     }
 
     /// As `spawn`; `notify` runs after each event is sent, and `took_over`
@@ -191,7 +199,7 @@ impl AssistantHandle {
     pub fn spawn_notifying(
         id: AssistantId,
         cfg: ClientConfig,
-        url: &str,
+        brain: impl Into<BrainUrl>,
         backends: MakeBackends,
         notify: Notify,
         took_over: TookOver,
@@ -203,7 +211,7 @@ impl AssistantHandle {
         let connected = Arc::new(AtomicBool::new(false));
         let worker = Worker {
             cfg,
-            url: url.to_string(),
+            brain: brain.into(),
             make: backends,
             rx,
             wake: tx.clone(),
@@ -415,17 +423,17 @@ fn lock(lease: &Mutex<Lease>) -> MutexGuard<'_, Lease> {
 
 struct Worker {
     cfg: ClientConfig,
-    url: String,
+    brain: BrainUrl,
     make: MakeBackends,
     rx: Receiver<Msg>,
-    /// For the socket watchers.
+    /// For the transports' reader threads.
     wake: Sender<Msg>,
     events: Sender<Event>,
     notify: Notify,
     stop: Arc<AtomicBool>,
     took_over: TookOver,
     connected: Arc<AtomicBool>,
-    /// Numbers connections, so a watcher of an old one wakes nothing.
+    /// Numbers connections, so the reader of an old one wakes nothing.
     serial: u64,
 }
 
@@ -433,21 +441,13 @@ struct Worker {
 struct Session {
     client: Client<WsTransport>,
     serial: u64,
-    /// Lets the watcher look at the socket again.
-    resume: Sender<()>,
-    socket: TcpStream,
+    /// A `Readable` is on its way: more data needs no second one.
+    woken: Arc<AtomicBool>,
     task: Task,
     next_frame: Instant,
     /// The task ids this session has heard of: the brain repeats earlier
     /// tasks' last reports, and only a new one can answer a request.
     seen: std::collections::HashSet<String>,
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        // Ends the watcher's peek; the client then lets go of its keys as it drops.
-        let _ = self.socket.shutdown(Shutdown::Both);
-    }
 }
 
 /// The task running in the session.
@@ -482,12 +482,12 @@ impl Worker {
     fn run(mut self, first_generation: u64) {
         let generation = Rc::new(Cell::new(first_generation));
         let mut backoff = RECONNECT_FIRST;
-        let mut reported = false;
+        let (mut reported, mut explained) = (false, false);
         loop {
             match self.connect(&generation) {
                 Ok(mut session) => {
                     backoff = RECONNECT_FIRST;
-                    reported = false;
+                    (reported, explained) = (false, false);
                     self.connected.store(true, Ordering::SeqCst);
                     self.emit(&generation, AssistantEvent::Connected);
                     let end = self.serve(&mut session, &generation);
@@ -502,11 +502,18 @@ impl Worker {
                         }
                     }
                 }
-                Err(_) if !reported => {
-                    self.disconnected(&generation);
-                    reported = true;
+                Err(why) => {
+                    // A brain that is not ours does not get better by
+                    // waiting: say it once, the user has to act.
+                    if !explained && (why.starts_with(NOT_OURS) || why == ANOTHER_FREEFALL) {
+                        self.emit(&generation, AssistantEvent::Error(why));
+                        explained = true;
+                    }
+                    if !reported {
+                        self.disconnected(&generation);
+                        reported = true;
+                    }
                 }
-                Err(_) => {}
             }
             if !self.wait(backoff, &generation) {
                 return;
@@ -570,10 +577,19 @@ impl Worker {
     }
 
     fn connect(&mut self, generation: &Rc<Cell<u64>>) -> Result<Session, String> {
-        let transport = WsTransport::connect(&self.url, CONNECT_TIMEOUT)?;
-        let socket = transport.socket().try_clone().map_err(|e| e.to_string())?;
-        let watched = transport.socket().try_clone().map_err(|e| e.to_string())?;
-        let mut client = Client::new(self.cfg.clone(), transport, (self.make)());
+        self.serial += 1;
+        let woken = Arc::new(AtomicBool::new(false));
+        let (wake, serial, waking) = (self.wake.clone(), self.serial, woken.clone());
+        let transport = WsTransport::connect_waking(self.brain.as_str(), CONNECT_TIMEOUT, move || {
+            if !waking.swap(true, Ordering::SeqCst) {
+                let _ = wake.send(Msg::Readable(serial));
+            }
+        })?;
+        // Read once the brain answers: a restarted one has a new token, set
+        // before it could listen.
+        let mut cfg = self.cfg.clone();
+        cfg.owner_token = self.brain.owner_token();
+        let mut client = Client::new(cfg, transport, (self.make)());
         let (events, notify, ink_generation) = (self.events.clone(), self.notify.clone(), generation.clone());
         client.set_overlay(Box::new(move |ink, _target, mapping| {
             // A clear needs no frame; a line without its frame's mapping
@@ -607,18 +623,10 @@ impl Worker {
             }
         }));
         client.start(CONNECT_TIMEOUT)?;
-        self.serial += 1;
-        let (resume, resumed) = channel();
-        let (wake, serial) = (self.wake.clone(), self.serial);
-        thread::Builder::new()
-            .name("assistant-socket".into())
-            .spawn(move || watch(watched, wake, resumed, serial))
-            .map_err(|e| e.to_string())?;
         Ok(Session {
             client,
             serial: self.serial,
-            resume,
-            socket,
+            woken,
             task: Task::default(),
             next_frame: Instant::now(),
             seen: std::collections::HashSet::new(),
@@ -626,26 +634,24 @@ impl Worker {
     }
 
     fn serve(&mut self, s: &mut Session, generation: &Cell<u64>) -> End {
-        // Messages that came with session.created, then the watcher starts.
+        // Messages that came with session.created.
         if let Err(end) = self.drain(s, generation) {
             return end;
         }
         loop {
-            let msg = if s.task.running() {
-                match self
-                    .rx
-                    .recv_timeout(s.next_frame.saturating_duration_since(Instant::now()))
-                {
+            // The next frame, or commands held back by a `wait` line.
+            let frame = s.task.running().then_some(s.next_frame);
+            let msg = match frame.into_iter().chain(s.client.due()).min() {
+                Some(at) => match self.rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
                     Ok(msg) => Some(msg),
                     Err(RecvTimeoutError::Timeout) => None,
                     Err(RecvTimeoutError::Disconnected) => return End::Closed,
-                }
-            } else {
+                },
                 // Idle: sleep until the brain or the GUI has something.
-                match self.rx.recv() {
+                None => match self.rx.recv() {
                     Ok(msg) => Some(msg),
                     Err(_) => return End::Closed,
-                }
+                },
             };
             let flow = match msg {
                 Some(Msg::Close) => {
@@ -660,6 +666,11 @@ impl Worker {
                 None => Ok(()),
             };
             if let Err(end) = flow {
+                return end;
+            }
+            if s.client.due().is_some_and(|at| Instant::now() >= at)
+                && let Err(end) = self.drain(s, generation)
+            {
                 return end;
             }
             if s.task.running() && Instant::now() >= s.next_frame {
@@ -746,12 +757,13 @@ impl Worker {
         }
     }
 
-    /// Read everything that arrived, then let the watcher look again.
+    /// Read everything that arrived, and go on with commands whose `wait` is over.
     fn drain(&self, s: &mut Session, generation: &Cell<u64>) -> Flow {
+        // Before reading: what arrives from here on wakes us again.
+        s.woken.store(false, Ordering::SeqCst);
         while let Some(event) = s.client.pump(READ_WAIT).map_err(|_| End::Lost)? {
             self.brain_event(s, event, generation);
         }
-        let _ = s.resume.send(());
         Ok(())
     }
 
@@ -842,25 +854,4 @@ fn esc_twice(t: f64) -> [UserEvent; 2] {
         tag: 0,
         t,
     })
-}
-
-/// Blocks on the socket without reading it, and wakes the assistant when
-/// something arrived (or the socket closed). Waits for the assistant to read
-/// before looking again.
-fn watch(socket: TcpStream, wake: Sender<Msg>, resumed: Receiver<()>, serial: u64) {
-    let mut byte = [0u8; 1];
-    while resumed.recv().is_ok() {
-        // The assistant's reads set a short timeout on this shared socket.
-        let _ = socket.set_read_timeout(None);
-        loop {
-            match socket.peek(&mut byte) {
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                // Data, a close or an error: the assistant's read finds out which.
-                _ => break,
-            }
-        }
-        if wake.send(Msg::Readable(serial)).is_err() {
-            return;
-        }
-    }
 }

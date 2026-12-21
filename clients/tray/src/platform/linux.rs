@@ -160,7 +160,8 @@ pub fn open_capture(target: Option<TargetBinding>, name: Option<&str>) -> Result
     }
 }
 
-pub fn accessibility(target: Option<TargetBinding>) -> Result<Box<dyn Accessibility>, String> {
+/// Core refuses the lines that take the focus in Background; AT-SPI has no more to refuse.
+pub fn accessibility(target: Option<TargetBinding>, _background: bool) -> Result<Box<dyn Accessibility>, String> {
     tray::accessibility(target)
 }
 

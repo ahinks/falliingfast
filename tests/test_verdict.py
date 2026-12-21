@@ -7,7 +7,7 @@ import pytest
 from freefall import instant, verdict
 from freefall.types import Frame
 from test_brain import _clicks, _live
-from test_instant import NoNetwork, ack, client, send, until
+from test_instant import NoNetwork, ack, client, page_moved, send, until
 
 
 def test_next_tab_goes_to_the_model_in_an_unsupported_app():
@@ -118,19 +118,21 @@ def test_spoken_arithmetic_needs_no_model():
 )
 def test_arithmetic_that_cannot_be_said_exactly_goes_to_the_model(text):
     assert instant.match(text) is None
-    assert instant.match(text, front_app="Calculator") is None
+    assert instant.match(text, app="Calculator") is None
 
 
 def test_calculator_keys_only_when_calculator_is_in_front():
     assert instant.match("press 7, 8, 9") is None
-    keys = instant.match("press 7, 8, 9", front_app="Calculator")
+    one = instant.match("press 7", app="Calculator")
+    assert instant.plan(one, 100, 100) == ["press 7"] and one.spoken == "Pressed 7."
+    keys = instant.match("press 7, 8, 9", app="Calculator")
     assert keys.kind == "calc" and instant.plan(keys, 10, 10) == ['type "789"']
     assert keys.spoken == "Pressed 7, 8, 9."
-    add = instant.match("add 2 and 2", front_app="gnome-calculator")
+    add = instant.match("add 2 and 2", app="gnome-calculator")
     assert (
         instant.plan(add, 10, 10) == ["press escape", 'type "2+2="'] and add.spoken == "2 plus 2 is 4."
     )  # cleared first
-    assert instant.match("add 2 and 2", front_app="Firefox").kind == "say"
+    assert instant.match("add 2 and 2", app="Firefox").kind == "say"
 
 
 def test_loop_guard_stops_the_fourth_repeat():
@@ -228,9 +230,8 @@ def test_the_verdict_reaches_task_updated_and_a_failed_step_ends_stopped(monkeyp
             await send(ws, "input.text.append", text="scroll down")
             c = (await until(ws, "computer.commands"))["cmds"][0]
             await ack(ws, c)
-            _unchanged(s)
-            said = await until(ws, "say")
-            assert said["text"] == "The screen did not change."
+            await page_moved(ws, s, "white")  # a later frame, the same picture
+            assert "nothing on screen moved" in (await until(ws, "error", code="instant"))["message"]
             stopped = await until(ws, "task.updated", state="stopped", title="scroll down")
             assert stopped["verdict"]["kind"] == "did_not_happen" and stopped["verdict"]["basis"] == "observed"
             await asyncio.wait_for(s.job, 1)

@@ -58,7 +58,7 @@ class BrokenSTT:
     def __init__(self, *texts):
         self.texts = list(texts)  # answers before it starts failing
 
-    async def transcribe(self, pcm, rate):
+    async def transcribe(self, pcm, rate, usage=None):
         if self.texts:
             return self.texts.pop(0)
         raise RuntimeError("STT HTTP 503: upstream unavailable at /internal")

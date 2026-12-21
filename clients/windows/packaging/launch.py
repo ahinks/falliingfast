@@ -7,6 +7,7 @@
     freefall brain [flags]    only the brain (serve, loopback)
     freefall client [flags]   only the client
     freefall mcp [flags]      the tools for other AIs (see the README)
+    freefall doctor | models | run | speech-model | update ...   the brain's other commands
 
 Client flags: freefall-windows --help. Dry-run is the default mode; full
 screen is the default capture, --private APP binds one app instead.
@@ -19,6 +20,7 @@ are for tests.
 from __future__ import annotations
 
 import os
+import secrets
 import socket
 import subprocess
 import sys
@@ -26,7 +28,14 @@ import time
 from pathlib import Path
 
 HOST = "127.0.0.1"
-START_TIMEOUT = 15.0
+# A first start is slow while Windows scans the files; the Start menu entry
+# and the client's own brain start wait as long.
+START_TIMEOUT = 60.0
+# The owner handshake (clients/core/src/owner.rs): the brain we start serves
+# only a client that holds this token, and the client checks the brain has it.
+TOKEN_ENV = "FREEFALL_OWNER_TOKEN"
+BRAIN_ENV = "FREEFALL_OWNER_BRAIN"
+CLI = ("mcp", "doctor", "models", "run", "speech-model", "update")
 
 
 def port() -> int:
@@ -51,10 +60,14 @@ def listening() -> bool:
         return s.connect_ex((HOST, port())) == 0
 
 
+def brain_url() -> str:
+    return f"ws://{HOST}:{port()}/v1/session"
+
+
 def with_brain_url(args: list[str]) -> list[str]:
     if port() == 8765 or "--brain" in args:
         return args
-    return [*args, "--brain", f"ws://{HOST}:{port()}/v1/session"]
+    return [*args, "--brain", brain_url()]
 
 
 def ask() -> str:
@@ -67,12 +80,16 @@ def ask() -> str:
 
 def start_brain() -> subprocess.Popen | None:
     """Start the brain and wait until it listens. None: it did not start."""
-    brain = subprocess.Popen(brain_cmd([]))
+    os.environ[TOKEN_ENV] = secrets.token_hex(32)  # inherited by the brain and each client run
+    os.environ[BRAIN_ENV] = brain_url()
+    # --only-named-hosted: a key in the environment alone never picks a hosted
+    # safety checker or speech-to-text (as freefall.cmd and the client do).
+    brain = subprocess.Popen(brain_cmd(["--only-named-hosted"]))
     deadline = time.monotonic() + START_TIMEOUT
     while not listening():
         if brain.poll() is not None or time.monotonic() > deadline:
             stop(brain)
-            print("the brain did not start (try: freefall-brain doctor)", file=sys.stderr)
+            print("the brain did not start (try: freefall doctor)", file=sys.stderr)
             return None
         time.sleep(0.1)
     return brain
@@ -93,7 +110,7 @@ def main(argv: list[str]) -> int:
         return subprocess.call(brain_cmd(argv[1:]))
     if argv[:1] == ["client"]:
         return subprocess.call(client_cmd(argv[1:]))
-    if argv[:1] == ["mcp"]:
+    if argv and argv[0] in CLI:
         return subprocess.call([sys.executable, "-I", "-B", "-m", "freefall.cli", *argv])
     if "--help" in argv or "-h" in argv:
         return subprocess.call(client_cmd(argv))
@@ -103,6 +120,9 @@ def main(argv: list[str]) -> int:
     interactive = "--text" not in argv and sys.stdin.isatty()
     args = with_brain_url(argv)
     brain = None
+    # Left over from elsewhere, a token would make the client refuse every brain.
+    os.environ.pop(TOKEN_ENV, None)
+    os.environ.pop(BRAIN_ENV, None)
     if not listening():
         brain = start_brain()
         if brain is None:

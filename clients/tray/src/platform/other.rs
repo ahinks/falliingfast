@@ -32,7 +32,7 @@ pub fn open_capture(_target: Option<TargetBinding>) -> Result<Box<dyn Capture>, 
     Err(NONE.into())
 }
 
-pub fn accessibility(_target: Option<TargetBinding>) -> Result<Box<dyn Accessibility>, String> {
+pub fn accessibility(_target: Option<TargetBinding>, _background: bool) -> Result<Box<dyn Accessibility>, String> {
     Err(NONE.into())
 }
 

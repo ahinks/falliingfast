@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use freefall_client_core::owner;
 use serde::{Deserialize, Serialize};
 
 use crate::secrets::Secrets;
@@ -336,7 +337,7 @@ pub fn brain_env(s: &Settings, secrets: &Secrets) -> Result<Vec<(String, String)
 
 /// Variables `brain_env` may set for settings the user controls; the brain the
 /// app starts must not inherit them from the user's shell (Pointer Off stays off).
-pub const MANAGED_ENV: [&str; 9] = [
+pub const MANAGED_ENV: [&str; 11] = [
     "FREEFALL_POINTER",
     "FREEFALL_DEXTER_URL",
     "FREEFALL_DEXTER_ALLOW_CLEARTEXT",
@@ -346,6 +347,8 @@ pub const MANAGED_ENV: [&str; 9] = [
     "FREEFALL_VLLM_BASE_URL",
     "FREEFALL_OPENAI_COMPATIBLE_BASE_URL",
     "FREEFALL_DEXTER_KEY",
+    owner::TOKEN_ENV,
+    owner::BRAIN_ENV,
 ];
 
 /// True for an address with a user name or password: refused, as the brain does.

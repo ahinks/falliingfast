@@ -59,6 +59,9 @@ pub fn client_config(spec: &SessionSpec, drive_consent: bool) -> ClientConfig {
     cfg.confirm = ConfirmPolicy::Ask;
     cfg.mode = spec.mode;
     cfg.drive_consent = drive_consent;
+    // The input lease hands input to one assistant at a time: to the rest of
+    // the computer they are one agent (for a brain this app started).
+    cfg.shared_acting = true;
     if let Some(target) = &spec.target {
         cfg.scope = CaptureScope::Private {
             display: 1,
@@ -101,9 +104,13 @@ fn open_source(backends: Backends, app: Option<TargetBinding>, name: Option<Stri
     }
 }
 
-fn own(backends: Backends, app: Option<TargetBinding>) -> (Box<dyn Accessibility>, Box<dyn ProcessProbe>) {
+fn own(
+    backends: Backends,
+    app: Option<TargetBinding>,
+    background: bool,
+) -> (Box<dyn Accessibility>, Box<dyn ProcessProbe>) {
     match backends {
-        Backends::Real => platform::own(app),
+        Backends::Real => platform::own(app, background),
         Backends::Fake => {
             let probe = FakeProbe::default();
             probe.alive.borrow_mut().insert(FAKE_TARGET.pid, FAKE_TARGET.start_time);
@@ -189,12 +196,13 @@ fn start(
         }
         let stream = captures.get_named(app, spec.target.as_ref().map(|t| t.name.as_str()))?;
         let cfg = client_config(spec, *lock(&spawn_consent));
+        let background = spec.mode == Mode::Background;
         let made = leased_backends(id, stream.clone(), input.clone(), spawn_lease.clone(), move || {
-            own(backends, app)
+            own(backends, app, background)
         });
         let (watched, holder) = (pointer.clone(), spawn_lease.clone());
         let took_over: TookOver = Arc::new(move || takeover::holder_took_over(&watched, &holder, id));
-        let handle = AssistantHandle::spawn_notifying(id, cfg, url.as_str(), made, notify.clone(), took_over);
+        let handle = AssistantHandle::spawn_notifying(id, cfg, url.clone(), made, notify.clone(), took_over);
         Ok((handle, stream))
     });
     let assistants = crate::ui::Assistants::new(Mode::DryRun, lease, spawn).map_err(|message| Offline {
@@ -236,7 +244,10 @@ mod tests {
         let owners: Vec<_> = open().expect("opens").windows().iter().map(|w| w.owner).collect();
         assert_eq!(owners, [FAKE_TARGET]);
         let mut open = open_source(Backends::Fake, None, None);
-        assert!(open().expect("opens").windows().is_empty(), "the whole screen otherwise");
+        assert!(
+            open().expect("opens").windows().is_empty(),
+            "the whole screen otherwise"
+        );
     }
 
     #[test]
@@ -265,6 +276,8 @@ mod tests {
         assert_eq!(cfg.confirm, ConfirmPolicy::Ask);
         assert_eq!(cfg.mode, Mode::Background);
         assert!(!cfg.drive_consent);
+        assert!(cfg.shared_acting, "the assistants share the input lease");
+        assert_eq!(cfg.owner_token, None, "read for each connection, never kept here");
         assert_eq!(cfg.scope.binding(), Some(TargetBinding { pid: 7, start_time: 9 }));
 
         let full = client_config(

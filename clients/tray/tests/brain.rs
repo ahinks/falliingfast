@@ -28,6 +28,7 @@ with open(out, "w") as f:
     json.dump({"pid": os.getpid(), "argv": sys.argv[2:], "env": dict(os.environ)}, f)
 # A careless brain that prints its key: the log must still never hold it.
 sys.stderr.write("starting with key=" + os.environ.get("OPENROUTER_API_KEY", "none") + "\n")
+sys.stderr.write("and token=" + os.environ.get("FREEFALL_OWNER_TOKEN", "none") + "\n")
 sys.stderr.flush()
 s = socket.socket()
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -164,6 +165,50 @@ fn starts_and_stops_its_own_brain() {
 
     r.sup.stop();
     wait_until("the brain to stop listening", || !listening(r.port));
+}
+
+#[test]
+fn each_brain_it_starts_gets_a_new_owner_token_and_a_reused_one_none() {
+    let mut r = rig("owner");
+    let demo = Settings {
+        provider: "Demo".into(),
+        ..Settings::default()
+    };
+    let url = r.sup.ensure(&demo).unwrap();
+    let first = url.owner_token().expect("our own brain is proven");
+    assert_eq!(first.len(), 64);
+    assert_eq!(r.seen()["env"]["FREEFALL_OWNER_TOKEN"], first.as_str());
+    assert!(
+        !r.seen()["argv"].to_string().contains(&first),
+        "never in arguments, which others can read"
+    );
+    assert!(!format!("{url:?}").contains(&first));
+
+    // The same brain keeps its token: a new one alone never restarts it.
+    let pid = r.pid();
+    assert_eq!(r.sup.ensure(&demo).unwrap().owner_token().as_ref(), Some(&first));
+    assert_eq!(r.pid(), pid);
+
+    // A restart makes a new one, which addresses handed out before follow.
+    r.sup.restart(&demo).unwrap();
+    let second = url.owner_token().expect("the next brain's token");
+    assert_ne!(second, first);
+    assert_eq!(r.seen()["env"]["FREEFALL_OWNER_TOKEN"], second.as_str());
+
+    // Once it is gone, whatever takes the port has to prove it: no assistant
+    // falls back to an unverified connection by itself.
+    r.sup.stop();
+    wait_until("the brain to stop listening", || !listening(r.port));
+    assert_eq!(url.owner_token(), Some(second.clone()));
+
+    // Only the app's own decision to use someone else's brain drops it.
+    let listener = TcpListener::bind(("127.0.0.1", r.port)).unwrap();
+    assert_eq!(r.sup.ensure(&demo).unwrap().owner_token(), None);
+    assert_eq!(url.owner_token(), None);
+    drop(listener);
+
+    let written = all_files_text(&r.dir, "seen.json");
+    assert!(!written.contains(&first) && !written.contains(&second), "{written}");
 }
 
 #[test]

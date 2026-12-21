@@ -18,7 +18,7 @@ class DelayedPartial:
         self.cancelled = asyncio.Event()
         self.calls = 0
 
-    async def transcribe(self, pcm, rate):
+    async def transcribe(self, pcm, rate, usage=None):
         self.calls += 1
         if self.calls != 1:
             return "the final verified transcript"

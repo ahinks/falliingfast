@@ -11,7 +11,9 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use freefall_client_core::fakes;
+use freefall_client_core::privacy::CaptureScope;
 use freefall_client_core::protocol::BrainEvent;
+use freefall_client_core::runner::FAKE_TARGET;
 use freefall_client_core::transport::WsTransport;
 use freefall_client_core::{Client, ClientConfig};
 
@@ -62,8 +64,15 @@ fn brain() -> Option<(Brain, String)> {
 #[test]
 fn the_brain_plans_ctrl_for_the_windows_client() {
     let Some((_b, url)) = brain() else { return };
-    let (backends, h) = fakes::backends(None);
-    let cfg = ClientConfig::new(freefall_windows::CLIENT_NAME);
+    let (backends, h) = fakes::backends(Some(FAKE_TARGET));
+    let mut cfg = ClientConfig::new(freefall_windows::CLIENT_NAME);
+    // "zoom in" is instant only in an app known to zoom that way. The client
+    // names no app but the one the user shares, so this session shares one.
+    cfg.scope = CaptureScope::Private {
+        display: 1,
+        binding: FAKE_TARGET,
+        name: "Microsoft Edge".into(),
+    };
     assert_eq!(cfg.platform.as_deref(), Some("windows"));
     let t = WsTransport::connect(&url, Duration::from_secs(5)).unwrap();
     let mut c = Client::new(cfg, t, backends);

@@ -111,6 +111,12 @@ class KindUsage:
         return out
 
 
+def usage_kw(sink: UsageSink | None) -> dict:
+    """The `usage=` keyword for a model call, only when something counts it: a
+    decider or speech model that does not take it still works uncounted."""
+    return {} if sink is None else {"usage": sink}
+
+
 class UsageSink:
     def __init__(self) -> None:
         self.by_kind: dict[str, KindUsage] = {}

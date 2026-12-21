@@ -2,7 +2,7 @@
 # checks as `make ci` (CONTRIBUTING.md), one job per part, so each job name is
 # a short, stable required check: lint, schema, python-*, rust-*, linux-e2e,
 # tray-linux, tray-windows, swift, install, gitleaks, audit, workflows,
-# leak-scan, dependency-review.
+# leak-scan, dependency-review, msi.
 # Read-only token, no secrets, no pull_request_target, actions pinned by commit.
 name: CI
 
@@ -118,13 +118,25 @@ jobs:
           python -m pip install --disable-pip-version-check -e ".[dev]"
           FREEFALL_PYTHON="$(python -c 'import sys; print(sys.executable)')"
           export FREEFALL_PYTHON
+          # The end to end step below needs it too.
+          echo "FREEFALL_PYTHON=$FREEFALL_PYTHON" >> "$GITHUB_ENV"
           rustup run "$RUST_TOOLCHAIN" cargo clippy --locked --manifest-path clients/Cargo.toml --workspace --all-targets -- -D warnings
           rustup run "$RUST_TOOLCHAIN" cargo test --locked --manifest-path clients/Cargo.toml
       - name: Windows end to end on the runner's desktop (fixture app, UI Automation, capture, hooks)
         if: runner.os == 'Windows'
         env:
           FREEFALL_WINDOWS_E2E: "1"
-        run: rustup run "$RUST_TOOLCHAIN" cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows --test e2e_windows -- --test-threads=1 --nocapture
+        # One process per test, as the client runs: win::init and win::backends
+        # once per process (src/lib.rs). Building them a second time in one
+        # process is not supported yet.
+        run: |
+          e2e() { rustup run "$RUST_TOOLCHAIN" cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows --test e2e_windows -- "$@"; }
+          tests=$(e2e --list --format terse | sed -n 's/: test$//p')
+          [ -n "$tests" ] || { echo "no e2e tests listed"; exit 1; }
+          for t in $tests; do
+            echo "== $t"
+            e2e --exact "$t" --test-threads=1 --nocapture
+          done
 
   # The Linux client's real backends against a virtual display, and the
   # AppImage build (never uploaded). Linux only, so no make target.
@@ -141,6 +153,9 @@ jobs:
           python-version: "3.12"
       - name: System packages (virtual display, accessibility bus, GTK, PipeWire headers)
         run: |
+          # Nothing comes from the runner's preinstalled packages.microsoft.com
+          # source; drop it so an outage there cannot fail apt-get update.
+          { grep -rls 'packages\.microsoft\.com' /etc/apt/sources.list.d || true; } | xargs -r sudo rm -f
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends xvfb at-spi2-core dbus dbus-x11 \
             python3-gi gir1.2-gtk-3.0 libpipewire-0.3-dev clang
@@ -318,3 +333,46 @@ jobs:
           fail-on-severity: high
           allow-licenses: MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, MPL-2.0, PSF-2.0, Python-2.0, Unicode-3.0, Unlicense, 0BSD, Zlib, CC0-1.0, IJG
           comment-summary-in-pr: never
+
+  # Never published: the MSI stays a download on the run's page for 14 days.
+  # The bundled Python (python.org embeddable,
+  # signed by the PSF) is pinned with its SHA-256 in build-msi.ps1; the host
+  # Python that runs pip must be the same minor version (3.13). The built MSI
+  # is then installed on the runner, checked (Apps and features, the Start
+  # menu entry, the installed brain, a dry run by name) and removed
+  # (check-msi.ps1).
+  msi:
+    name: msi
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Rust toolchain (pinned)
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Build the MSI
+        shell: pwsh
+        run: clients/windows/packaging/build-msi.ps1 -HostPython python
+      - name: Install, check and remove the MSI
+        shell: pwsh
+        run: |
+          $msi = @(Get-ChildItem clients/windows/packaging/out -Filter "Freefall-*-x64.msi")
+          if ($msi.Count -ne 1) { throw "expected one built MSI, found $($msi.Count)" }
+          # What the package ships: launchers, Start menu entry, PATH, setup pages.
+          python -I scripts/ci/check_msi.py tables $msi[0].FullName
+          if ($LASTEXITCODE -ne 0) { throw "the MSI is incomplete (see above)" }
+          clients/windows/packaging/check-msi.ps1 -Msi $msi[0].FullName
+      - name: Keep the MSI as a download
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: Freefall-windows-x64-msi
+          path: clients/windows/packaging/out/Freefall-*-x64.msi
+          if-no-files-found: error
+          retention-days: 14

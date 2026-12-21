@@ -244,6 +244,7 @@ fn parse_streams(v: &Value) -> Vec<Stream> {
                 (Value::Str(k), v) if k.as_str() == "position" => stream.position = pair(v),
                 (Value::Str(k), v) if k.as_str() == "size" => stream.size = pair(v),
                 (Value::Str(k), Value::U32(t)) if k.as_str() == "source_type" => stream.source_type = Some(*t),
+                (Value::Str(k), Value::U64(n)) if k.as_str() == "pipewire-serial" => stream.serial = Some(*n),
                 _ => {}
             }
         }
@@ -452,7 +453,7 @@ impl Capture for PortalCapture {
             (true, Some(t)) if self.session.stream.source_type == Some(portal::SOURCE_WINDOW) => Some(t),
             (true, _) => return Err("Private mode without a window stream".into()),
         };
-        let canvas = canvas.fit_width(pixels::MAX_FRAME_WIDTH);
+        let canvas = canvas.fit_width(pixels::frame_width());
         Ok(Frame {
             jpeg: canvas.jpeg(pixels::JPEG_QUALITY)?,
             width: canvas.width,
@@ -538,10 +539,34 @@ struct BoundSession {
     portal: Portal,
     session: OwnedObjectPath,
     bound: Vec<(String, String)>,
+    app_id: String,
+    registered: Result<(), String>,
 }
 
-fn bind_shortcuts(wanted: &[Wanted]) -> Result<BoundSession, String> {
+impl BoundSession {
+    /// A failure to bind any key, with why registering failed if it did.
+    fn unbound(&self, err: String) -> String {
+        monitor::bind_error(err, &self.app_id, &self.registered)
+    }
+}
+
+fn bind_shortcuts(app_id: &str, wanted: &[Wanted]) -> Result<BoundSession, String> {
     let mut portal = Portal::connect()?;
+    // An unsandboxed client must name an app id on the bus before it can bind
+    // GlobalShortcuts; GNOME refuses with "An app id is required" (public
+    // #906). Registering must be the connection's first portal call, and it
+    // is best-effort: older portals have no Registry (monitor::bind_error).
+    let registered = portal
+        .conn
+        .call_method(
+            Some(DESTINATION),
+            OBJECT,
+            Some("org.freedesktop.host.portal.Registry"),
+            "Register",
+            &(app_id, Options::new()),
+        )
+        .map(|_| ())
+        .map_err(e);
     let session = portal.create_session(GLOBAL_SHORTCUTS)?;
     let token = portal.token();
     let mut o = Options::new();
@@ -555,14 +580,22 @@ fn bind_shortcuts(wanted: &[Wanted]) -> Result<BoundSession, String> {
             (*id, props)
         })
         .collect();
-    let results = portal.request(
-        GLOBAL_SHORTCUTS,
-        "BindShortcuts",
-        &token,
-        &(ObjectPath::from(&session), shortcuts, "", o),
-    )?;
+    let results = portal
+        .request(
+            GLOBAL_SHORTCUTS,
+            "BindShortcuts",
+            &token,
+            &(ObjectPath::from(&session), shortcuts, "", o),
+        )
+        .map_err(|err| monitor::bind_error(err, app_id, &registered))?;
     let bound = results.get("shortcuts").map(|v| parse_shortcuts(v)).unwrap_or_default();
-    Ok(BoundSession { portal, session, bound })
+    Ok(BoundSession {
+        portal,
+        session,
+        bound,
+        app_id: app_id.into(),
+        registered,
+    })
 }
 
 /// Calls `on(id, options)` for each `signal` ("Activated" or "Deactivated")
@@ -608,13 +641,17 @@ fn watch_shortcuts(
 /// Bind the stop shortcut through the GlobalShortcuts portal and report its
 /// activations from a thread. Fails when the portal backend lacks it.
 pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<(), String> {
-    let s = bind_shortcuts(&[(
-        monitor::STOP_SHORTCUT_ID,
-        "Stop Freefall (everything it is doing)",
-        monitor::STOP_SHORTCUT_TRIGGER,
-    )])?;
+    let app_id = monitor::app_id(std::env::var("FREEFALL_APP_ID").ok());
+    let s = bind_shortcuts(
+        &app_id,
+        &[(
+            monitor::STOP_SHORTCUT_ID,
+            "Stop Freefall (everything it is doing)",
+            monitor::STOP_SHORTCUT_TRIGGER,
+        )],
+    )?;
     // Only a shortcut the compositor bound to real keys can stop the agent.
-    monitor::bound_trigger(&s.bound)?;
+    monitor::bound_trigger(&s.bound).map_err(|err| s.unbound(err))?;
     watch_shortcuts(&s, "Activated", move |id, _| match monitor::shortcut_activated(id) {
         Some(ev) => tx.send(ev).is_ok(),
         None => true,
@@ -626,21 +663,25 @@ pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<(), String>
 /// compositor's activation token when it sends one. Returns the keys bound;
 /// fails when the portal lacks GlobalShortcuts or the user bound neither.
 pub fn start_tray_shortcuts(tx: Sender<monitor::ShortcutEvent>) -> Result<monitor::Bound, String> {
-    let s = bind_shortcuts(&[
-        (
-            monitor::TALK_SHORTCUT_ID,
-            "Freefall: tap to open, hold to talk",
-            monitor::TALK_SHORTCUT_TRIGGER,
-        ),
-        (
-            monitor::STOP_SHORTCUT_ID,
-            "Stop Freefall (everything it is doing)",
-            monitor::STOP_SHORTCUT_TRIGGER,
-        ),
-    ])?;
+    let app_id = monitor::tray_app_id(std::env::var("FREEFALL_APP_ID").ok());
+    let s = bind_shortcuts(
+        &app_id,
+        &[
+            (
+                monitor::TALK_SHORTCUT_ID,
+                "Freefall: tap to open, hold to talk",
+                monitor::TALK_SHORTCUT_TRIGGER,
+            ),
+            (
+                monitor::STOP_SHORTCUT_ID,
+                "Stop Freefall (everything it is doing)",
+                monitor::STOP_SHORTCUT_TRIGGER,
+            ),
+        ],
+    )?;
     let bound = monitor::bound_triggers(&s.bound);
     if bound.talk.is_none() && bound.stop.is_none() {
-        return Err("the compositor bound no keys to Freefall's shortcuts".into());
+        return Err(s.unbound("the compositor bound no keys to Freefall's shortcuts".into()));
     }
     for (signal, pressed) in [("Activated", true), ("Deactivated", false)] {
         let tx = tx.clone();
@@ -687,5 +728,35 @@ mod tests {
             OwnedValue::from(zbus::zvariant::Str::from("t2")),
         );
         assert_eq!(restore_token(&results).as_deref(), Some("t2"));
+    }
+
+    fn streams(props: HashMap<&'static str, Value<'static>>) -> Vec<Stream> {
+        parse_streams(&Value::Value(Box::new(Value::from(vec![(99u32, props)]))))
+    }
+
+    #[test]
+    fn a_stream_keeps_its_pipewire_serial() {
+        let props = HashMap::from([
+            ("source_type", Value::from(portal::SOURCE_MONITOR)),
+            ("pipewire-serial", Value::from(4242u64)),
+        ]);
+        let want = Stream {
+            node: 99,
+            source_type: Some(portal::SOURCE_MONITOR),
+            serial: Some(4242),
+            ..Default::default()
+        };
+        assert_eq!(streams(props), vec![want]);
+    }
+
+    #[test]
+    fn a_stream_without_a_serial_still_parses() {
+        let props = HashMap::from([("size", Value::from((1920i32, 1080i32)))]);
+        let want = Stream {
+            node: 99,
+            size: Some([1920, 1080]),
+            ..Default::default()
+        };
+        assert_eq!(streams(props), vec![want]);
     }
 }

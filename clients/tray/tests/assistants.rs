@@ -9,7 +9,7 @@
 //! tests use a small scripted brain in this file instead, to see exactly
 //! what reaches the wire.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -29,9 +29,12 @@ use freefall_client_core::safety::ConfirmPolicy;
 use freefall_tray::assistant::{
     AssistantEvent, AssistantHandle, Event, MakeBackends, Outcome, leased_backends, on_event, stop_everything,
 };
+use freefall_tray::brain::{BrainSupervisor, BrainUrl};
 use freefall_tray::capture::{Captures, SharedCapture, next_tick};
 use freefall_tray::coordinator::{AssistantId, AssistantState, Coordinator, Route};
 use freefall_tray::lease::{Lease, LeaseDecision, SharedInput, shared_input};
+use freefall_tray::secrets::Secrets;
+use freefall_tray::settings::Settings;
 use serde_json::{Value, json};
 
 const FIRST: AssistantId = AssistantId(0);
@@ -55,12 +58,19 @@ struct Brain {
     port: u16,
     home: PathBuf,
     script: bool,
+    /// `FREEFALL_OWNER_TOKEN` of the next launch.
+    token: Option<String>,
     child: Option<Child>,
 }
 
 impl Brain {
     /// None (the test is skipped) without FREEFALL_PYTHON.
     fn start(script: Option<&str>) -> Option<Brain> {
+        Self::start_owned(script, None)
+    }
+
+    /// As `start`, for the holder of `token` alone.
+    fn start_owned(script: Option<&str>, token: Option<&str>) -> Option<Brain> {
         let Some(python) = std::env::var("FREEFALL_PYTHON").ok().filter(|p| !p.is_empty()) else {
             eprintln!("skipped: set FREEFALL_PYTHON to a Python with the brain installed");
             return None;
@@ -76,6 +86,7 @@ impl Brain {
             port,
             home,
             script: script.is_some(),
+            token: token.map(str::to_string),
             child: None,
         };
         brain.launch();
@@ -106,6 +117,10 @@ impl Brain {
             "OPENROUTER_API_KEY",
         ] {
             cmd.env_remove(key);
+        }
+        cmd.env_remove("FREEFALL_OWNER_TOKEN");
+        if let Some(token) = &self.token {
+            cmd.env("FREEFALL_OWNER_TOKEN", token);
         }
         if self.script {
             cmd.env("FREEFALL_PROVIDER", "fake:script")
@@ -268,7 +283,13 @@ impl Tray {
         }
     }
 
-    fn spawn(&self, id: AssistantId, cfg: ClientConfig, url: &str, capture: &Arc<SharedCapture>) -> AssistantHandle {
+    fn spawn(
+        &self,
+        id: AssistantId,
+        cfg: ClientConfig,
+        url: impl Into<BrainUrl>,
+        capture: &Arc<SharedCapture>,
+    ) -> AssistantHandle {
         let app = cfg.scope.binding();
         let backends = leased_backends(id, capture.clone(), self.input.clone(), self.lease.clone(), own(app));
         AssistantHandle::spawn(id, cfg, url, backends)
@@ -422,16 +443,16 @@ fn three_assistants_run_dry_runs_at_once() {
     for a in &all {
         a.send_text("show me a dry run");
     }
+    let mut ids = HashSet::new();
     for a in &all {
         let (failed, seen) = tray.finish(a);
         assert!(!failed, "{seen:?}");
         assert!(said(&seen).iter().any(|s| s.contains("dry run")), "{seen:?}");
-        // Its own session: the only task it ever heard of is its own first one.
-        assert_eq!(
-            tasks(&seen),
-            [("1".to_string(), "show me a dry run".to_string())],
-            "{seen:?}"
-        );
+        // Its own session: the only task it ever heard of is its own.
+        let heard = tasks(&seen);
+        assert_eq!(heard.len(), 1, "{seen:?}");
+        assert_eq!(heard[0].1, "show me a dry run");
+        assert!(ids.insert(heard[0].0.clone()), "ids are one brain's, never shared");
         assert_eq!(tray.state(a.id()), AssistantState::Completed);
     }
     assert!(tray.recorder.posted().is_empty(), "a dry run posts nothing");
@@ -696,6 +717,139 @@ fn brain_restart_reconnects_and_clears_pills_and_lease() {
     );
 }
 
+const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+#[test]
+fn every_assistant_proves_the_owner_token_and_follows_a_new_one() {
+    let Some(mut brain) = Brain::start_owned(None, Some(TOKEN)) else {
+        return;
+    };
+    let mut tray = Tray::new(Mode::DryRun);
+    let (source, _) = TestCapture::source(None);
+    let screen = SharedCapture::full_screen(source);
+    let owned = BrainUrl::owned(&brain.url(), TOKEN);
+    let all: Vec<AssistantHandle> = [FIRST, SECOND]
+        .into_iter()
+        .map(|id| tray.spawn(id, config(Mode::DryRun, None), owned.clone(), &screen))
+        .collect();
+    for a in &all {
+        tray.until(a, connected);
+    }
+    // One without the token is told why, once, and never connected.
+    let stranger = tray.spawn(THIRD, config(Mode::DryRun, None), &brain.url(), &screen);
+    tray.until(
+        &stranger,
+        |e| matches!(e, AssistantEvent::Error(why) if why.starts_with("another Freefall is running")),
+    );
+    tray.until(&stranger, |e| *e == AssistantEvent::Disconnected);
+    thread::sleep(Duration::from_millis(1200));
+    assert!(stranger.events().try_recv().is_err(), "said once, though it retries");
+
+    // The app restarts its brain: a new token, for every assistant.
+    let next: String = TOKEN.chars().rev().collect();
+    brain.kill();
+    for a in &all {
+        tray.until(a, |e| *e == AssistantEvent::Disconnected);
+    }
+    brain.token = Some(next.clone());
+    owned.set_token(Some(next));
+    brain.launch();
+    for a in &all {
+        tray.until(a, connected);
+    }
+
+    // A brain that cannot prove the token gets no session, whatever it answers.
+    brain.kill();
+    brain.token = None;
+    for a in &all {
+        tray.until(a, |e| *e == AssistantEvent::Disconnected);
+    }
+    brain.launch();
+    tray.until(
+        &all[0],
+        |e| matches!(e, AssistantEvent::Error(why) if why.starts_with("brain not verified")),
+    );
+    assert!(!all[0].connected());
+}
+
+/// The whole way: the supervisor's token reaches a real brain, the assistant
+/// proves it, and both follow a restart.
+#[cfg(unix)]
+#[test]
+fn the_supervisors_own_brain_serves_its_assistants_across_a_restart() {
+    let Some(python) = std::env::var("FREEFALL_PYTHON").ok().filter(|p| !p.is_empty()) else {
+        eprintln!("skipped: set FREEFALL_PYTHON to a Python with the brain installed");
+        return;
+    };
+    let port = free_port();
+    let home = PathBuf::from(format!("/tmp/ff-tray-own-{}-{port}", std::process::id()));
+    fs::create_dir_all(&home).expect("brain home");
+    let home_env = format!("HOME={}", home.display());
+    let command = ["env", &home_env, &python, "-m", "freefall.cli"].map(str::to_string);
+    let mut brain = BrainSupervisor::new(Secrets::in_memory())
+        .with_command(command.to_vec())
+        .with_port(port)
+        .with_log_path(home.join("brain.log"))
+        .with_start_timeout(WAIT);
+    let demo = Settings {
+        provider: "Demo".into(),
+        ..Settings::default()
+    };
+    let url = brain.ensure(&demo).expect("the brain starts");
+    let mut tray = Tray::new(Mode::DryRun);
+    let (source, _) = TestCapture::source(None);
+    let screen = SharedCapture::full_screen(source);
+    let a = tray.spawn(FIRST, config(Mode::DryRun, None), url.clone(), &screen);
+    tray.until(&a, connected);
+    let stranger = tray.spawn(SECOND, config(Mode::DryRun, None), url.as_str(), &screen);
+    tray.until(&stranger, |e| *e == AssistantEvent::Disconnected);
+
+    brain.restart(&demo).expect("the brain starts again");
+    tray.until(&a, |e| *e == AssistantEvent::Disconnected);
+    tray.until(&a, connected);
+    drop((a, stranger));
+    brain.stop();
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn proven_assistants_that_share_input_are_one_agent_for_the_acting_lock() {
+    for shared in [true, false] {
+        let Some(brain) = Brain::start_owned(Some(ASKS), Some(TOKEN)) else {
+            return;
+        };
+        let owned = BrainUrl::owned(&brain.url(), TOKEN);
+        let mut tray = Tray::new(Mode::Background);
+        let (source, _) = TestCapture::source(Some(APP));
+        let stream = SharedCapture::for_app(source, APP);
+        let mut cfg = config(Mode::Background, Some(APP));
+        cfg.shared_acting = shared;
+        let first = tray.spawn(FIRST, cfg.clone(), owned.clone(), &stream);
+        let second = tray.spawn(SECOND, cfg, owned.clone(), &stream);
+        tray.until(&first, connected);
+        tray.until(&second, connected);
+        // FIRST's task waits at its pill, so its run still holds the lock.
+        tray.coordinator.route("delete it", None, now());
+        first.send_text("delete it");
+        tray.until(&first, |e| matches!(e, AssistantEvent::Confirm(_)));
+        tray.coordinator.route("meanwhile delete that", None, now());
+        second.send_text("delete that");
+        if shared {
+            tray.until(&second, |e| matches!(e, AssistantEvent::Confirm(_)));
+        } else {
+            // Refused in the brain's own words, and the card ends as failed.
+            let (failed, seen) = tray.finish(&second);
+            assert!(failed);
+            assert!(
+                seen.iter().any(
+                    |e| matches!(e, AssistantEvent::Error(why) if why.contains("agent is acting on this computer"))
+                ),
+                "{seen:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn no_grabs_while_idle() {
     let Some(brain) = Brain::start(None) else { return };
@@ -804,12 +958,37 @@ fn serve(stream: TcpStream, log: Arc<Mutex<Vec<Vec<Value>>>>) {
             Some("session.create") => send(
                 &mut ws,
                 "session.created",
-                json!({"session": format!("s_{n}"), "brain": "wire"}),
+                // `routines` and fields to come are no reason to drop the brain.
+                json!({"session": format!("s_{n}"), "brain": "wire", "routines": true, "later": {"x": 1}}),
             ),
             Some("media.frame.meta") => {
                 frame = event["data"]["seq"].as_u64().unwrap_or(0);
                 Ok(())
             }
+            Some("input.text.append") if event["data"]["text"] == "wait, then press b" => send(
+                &mut ws,
+                "computer.commands",
+                json!({"cmds": [
+                    {"cmd_id": "c1", "line": "hold shift", "seq": frame},
+                    {"cmd_id": "c2", "line": "wait 150"},
+                    {"cmd_id": "c3", "line": "press b", "seq": frame},
+                ]}),
+            ),
+            Some("input.text.append") if event["data"]["text"] == "no home" => {
+                let task = |state| json!({"task_id": 1, "state": state, "title": "no home", "notes": []});
+                send(&mut ws, "task.updated", task("active"))
+                    .and_then(|()| {
+                        let refused =
+                            json!({"code": "acting_lock", "message": "Freefall cannot create its acting lock"});
+                        send(&mut ws, "error", refused)
+                    })
+                    .and_then(|()| send(&mut ws, "task.updated", task("stopped")))
+            }
+            Some("input.audio.end") => send(
+                &mut ws,
+                "error",
+                json!({"code": "audio", "message": "No speech key. See Settings.", "speech_fallback": true}),
+            ),
             Some("input.text.append") => send(
                 &mut ws,
                 "computer.commands",
@@ -986,6 +1165,51 @@ fn stale_events_after_a_stop_or_a_reused_id_change_nothing() {
         "ids 1 and 2 are reused after close"
     );
     tray.until(&reused, connected);
+}
+
+#[test]
+fn commands_after_a_wait_run_on_time_with_no_word_from_the_brain() {
+    let brain = WireBrain::start();
+    let mut tray = Tray::new(Mode::Background);
+    let (source, _) = TestCapture::source(Some(APP));
+    let stream = SharedCapture::for_app(source, APP);
+    let a = tray.spawn(FIRST, config(Mode::Background, Some(APP)), &brain.url, &stream);
+    tray.until(&a, connected);
+    assert_eq!(tray.grant(FIRST, Mode::Background, Some(APP)), LeaseDecision::Granted);
+    let sent = Instant::now();
+    a.send_text("wait, then press b");
+    brain.wait_for("every command answered", |b| {
+        all_of(b, "computer.command.results")
+            .iter()
+            .flat_map(|r| r["results"].as_array().cloned().unwrap_or_default())
+            .any(|r| r["cmd_id"] == "c3" && r["ok"] == true)
+    });
+    let took = sent.elapsed();
+    assert!(took >= Duration::from_millis(150) && took < WAIT / 2, "{took:?}");
+}
+
+#[test]
+fn the_brains_refusals_end_the_task_or_the_utterance_in_its_words() {
+    let brain = WireBrain::start();
+    let mut tray = Tray::new(Mode::Background);
+    let (source, _) = TestCapture::source(Some(APP));
+    let stream = SharedCapture::for_app(source, APP);
+    let a = tray.spawn(FIRST, config(Mode::Background, Some(APP)), &brain.url, &stream);
+    tray.until(&a, connected);
+    tray.coordinator.route("no home", None, now());
+    a.send_text("no home");
+    let (failed, seen) = tray.finish(&a);
+    assert!(failed);
+    let why = AssistantEvent::Error("Freefall cannot create its acting lock".into());
+    assert!(seen.contains(&why), "{seen:?}");
+
+    // `speech_fallback` offers Apple's speech, which there is none of here:
+    // the utterance ends with the brain's reason, the session goes on.
+    a.end_audio(true);
+    tray.until(&a, |e| {
+        *e == AssistantEvent::AudioFailed("No speech key. See Settings.".into())
+    });
+    assert!(a.connected());
 }
 
 // ------------------------------------------------------------------ a brain that is away

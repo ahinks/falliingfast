@@ -2,8 +2,8 @@
 
 Runs the launcher for real: the real brain with the scripted fake model on a
 free loopback port, and a stand-in client script, so it needs no display and
-no Windows. The installed MSI is tested on a Windows runner
-(.github/workflows/windows-installer.yml).
+no Windows. The installed MSI is tested on a Windows runner (the msi CI job,
+clients/windows/packaging/check-msi.ps1).
 """
 
 from __future__ import annotations
@@ -58,6 +58,8 @@ def env(tmp_path: Path):
         up = s.connect_ex(("127.0.0.1", {port})) == 0
         with open({str(tmp_path / "calls.jsonl")!r}, "a") as f:
             f.write(json.dumps({{"argv": sys.argv[1:], "brain_up": up}}) + "\\n")
+        with open({str(tmp_path / "owner.json")!r}, "w") as f:
+            json.dump([os.environ.get("FREEFALL_OWNER_TOKEN"), os.environ.get("FREEFALL_OWNER_BRAIN")], f)
         if "--sleep" in sys.argv:
             time.sleep(60)
         """)
@@ -113,9 +115,38 @@ def test_starts_the_brain_runs_the_client_then_stops_the_brain(env):
     assert not listening(env["port"])
 
 
+def owner(tmp: Path) -> list:
+    import json
+
+    return json.loads((tmp / "owner.json").read_text())
+
+
+def test_the_brain_it_starts_and_the_client_share_a_fresh_owner_token(env):
+    tokens = set()
+    for _ in range(2):
+        r = run(env, "--text", "x")
+        assert r.returncode == 0, r.stderr
+        token, url = owner(env["tmp"])
+        assert len(token) == 64 and url == f"ws://127.0.0.1:{env['port']}/v1/session"
+        assert token not in r.stdout + r.stderr
+        tokens.add(token)
+    assert len(tokens) == 2
+
+
+@pytest.mark.parametrize("command", ["doctor", "models", "speech-model"])
+def test_the_brains_other_commands_pass_through(env, command):
+    r = run(env, command, "--help")
+    assert r.returncode == 0 and command in r.stdout, r.stderr
+    assert calls(env["tmp"]) == []
+
+
 def test_reuses_a_running_brain(env):
     brain = subprocess.Popen(
-        [sys.executable, str(LAUNCH), "brain"], env=env["env"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        [sys.executable, str(LAUNCH), "brain"],
+        env=env["env"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
     )
     try:
         for _ in range(150):
@@ -123,13 +154,15 @@ def test_reuses_a_running_brain(env):
                 break
             time.sleep(0.1)
         assert listening(env["port"])
+        env["env"]["FREEFALL_OWNER_TOKEN"] = "stale" * 13
         r = run(env, "--text", "reuse")
         assert r.returncode == 0, r.stderr
         assert calls(env["tmp"])[0]["brain_up"] is True
+        assert owner(env["tmp"]) == [None, None], "no token for a brain it did not start"
         assert brain.poll() is None, "the launcher must not stop a brain it did not start"
         assert listening(env["port"])
     finally:
-        brain.terminate()
+        os.killpg(brain.pid, signal.SIGTERM)  # the launcher and the brain under it
         brain.wait(10)
 
 

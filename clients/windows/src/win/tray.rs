@@ -17,10 +17,11 @@ pub fn open_capture(target: Option<TargetBinding>) -> Result<Box<dyn Capture>, S
     Ok(Box::new(capture::WinCapture::new(target)?))
 }
 
-/// UI Automation for an assistant, on its thread.
-pub fn accessibility() -> Result<Box<dyn Accessibility>, String> {
+/// UI Automation for an assistant, on its thread. `background`: actions that
+/// would bring the app to the front are refused.
+pub fn accessibility(background: bool) -> Result<Box<dyn Accessibility>, String> {
     super::init()?;
-    Ok(Box::new(ax::WinAx::new()?))
+    Ok(Box::new(ax::WinAx::new(background)?))
 }
 
 /// The one OS input backend (SendInput in Drive, window messages and UI

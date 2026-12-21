@@ -1,5 +1,5 @@
 @echo off
-rem The Freefall brain's command line: freefall-brain serve | doctor | run | models | mcp ...
-rem Runs on Freefall's own Python, isolated from the user's PYTHON* settings.
-"%~dp0..\brain\python\python.exe" -I -B -m freefall.cli %*
-exit /b %ERRORLEVEL%
+rem Start the bundled Freefall brain on ws://127.0.0.1:8765 (loopback only).
+rem Then, in another terminal: freefall-windows --text "..." [--private APP]
+rem -I: isolated, so user site-packages, PYTHONPATH and PYTHONUSERBASE cannot load code into the brain.
+"%~dp0brain\python\python.exe" -I -B -m freefall.cli serve %*

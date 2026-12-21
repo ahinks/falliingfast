@@ -214,8 +214,8 @@ impl Slot {
     fn show(&mut self, event: &AssistantEvent, was_busy: bool, now: f64) {
         match event {
             AssistantEvent::Connected => {
-                // Each connection is a new brain session, which counts its
-                // task ids from 1 again (one TaskStore per brain Session).
+                // Each connection is a new brain session with tasks of its
+                // own (an older brain counts their ids from 1 again).
                 self.session = next_session();
                 self.connected = Some(true);
                 self.retrying = false;

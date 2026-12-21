@@ -736,3 +736,40 @@ def test_the_fake_decider_tolerates_image_numbers_in_its_reported_dict():
     sink = UsageSink()
     asyncio.run(d.decide([step_done()], images=[Frame(b"x", 2, 2, 0.0)], usage=sink))
     assert (sink.by_kind["decider"].images, sink.by_kind["decider"].image_px) == (5, 7)
+
+
+@pytest.mark.parametrize("status", [200, 500])
+def test_nemotron_and_gemini_decisions_count_their_calls(monkeypatch, status):
+    from freefall.decide.base import MalformedDecision
+    from freefall.decide.gemini_decisions import GeminiDecider
+    from freefall.decide.nemotron import NemotronDecider
+
+    body = {"usage": {"total_input_tokens": 321, "total_output_tokens": 0}}
+    http = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(status, json=body)))
+    monkeypatch.setattr("freefall.decide.gemini_decisions.client", lambda base_url="": http)
+    monkeypatch.setattr("freefall.decide.nemotron.client", lambda base_url="": http)
+    for decider, tokens in ((GeminiDecider(api_key="k"), 321), (NemotronDecider(), None)):
+        sink = UsageSink()
+        with pytest.raises(
+            (RuntimeError, MalformedDecision)
+        ):  # no answers in the body: a failed decision, still a counted call
+            asyncio.run(decider.decide([step_done()], text="done?", usage=sink))
+        k = sink.by_kind["decider"]
+        assert (k.calls, k.input_tokens) == (1, tokens)
+
+
+def test_an_early_transcription_is_counted_even_when_it_is_discarded():
+    from freefall.audio.early import EarlyTranscriber
+    from freefall.audio.stt import FakeSTT
+
+    async def run():
+        sink = UsageSink()
+        early = EarlyTranscriber(FakeSTT("open Notes"), 24000, usage=sink)
+        early._start(b"\0\0" * 24000)
+        await asyncio.sleep(0)
+        await early._task
+        early._valid = False  # they went on talking
+        assert await early.take() is None
+        assert sink.by_kind["stt"].calls == 1 and sink.by_kind["stt"].audio_s == 1.0
+
+    asyncio.run(run())

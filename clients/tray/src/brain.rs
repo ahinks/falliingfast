@@ -6,6 +6,12 @@
 //! (never arguments or files) and with its stdin held open: the brain quits
 //! when the app closes that pipe, so a crashed app leaves no brain behind.
 //! The brain's output goes to a log with key values scrubbed.
+//!
+//! Each brain the app starts gets a fresh owner token, in its environment
+//! only. The assistants prove they hold it and check that the brain does too
+//! (core's `owner`), so the brain serves this app alone and nothing is sent
+//! to another program on the port. A reused brain has no token of ours: its
+//! sessions are unproven, and the brain gives those no Drive.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -14,9 +20,11 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+use freefall_client_core::owner;
 
 use crate::secrets::Secrets;
 use crate::settings::{self, Settings};
@@ -24,13 +32,59 @@ use crate::settings::{self, Settings};
 const DEFAULT_PORT: u16 = 8765;
 const TAIL_LINES: usize = 40;
 
-/// Where the assistants connect: `ws://127.0.0.1:<port>/v1/session`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BrainUrl(String);
+/// Where the assistants connect, `ws://127.0.0.1:<port>/v1/session`, and the
+/// owner token of the brain the app started there. Clones share the token: a
+/// restart changes it for every assistant's next connection.
+#[derive(Clone)]
+pub struct BrainUrl {
+    url: String,
+    token: Arc<Mutex<Option<String>>>,
+}
 
 impl BrainUrl {
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.url
+    }
+
+    /// What a session proves, and expects the brain to prove, right now.
+    /// None: a brain someone else started, used unverified.
+    pub fn owner_token(&self) -> Option<String> {
+        self.token.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The brain at `url`, started with `token`.
+    pub fn owned(url: &str, token: &str) -> Self {
+        let brain = Self::from(url);
+        brain.set_token(Some(token.into()));
+        brain
+    }
+
+    /// The brain there restarted with another token, or (None) is someone else's.
+    pub fn set_token(&self, token: Option<String>) {
+        *self.token.lock().unwrap_or_else(PoisonError::into_inner) = token;
+    }
+}
+
+/// A brain the app did not start.
+impl From<&str> for BrainUrl {
+    fn from(url: &str) -> Self {
+        Self {
+            url: url.into(),
+            token: Arc::default(),
+        }
+    }
+}
+
+impl From<&String> for BrainUrl {
+    fn from(url: &String) -> Self {
+        url.as_str().into()
+    }
+}
+
+/// Never shows the token.
+impl fmt::Debug for BrainUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "BrainUrl({}, owned: {})", self.url, self.owner_token().is_some())
     }
 }
 
@@ -76,6 +130,10 @@ pub struct BrainSupervisor {
     log_path: Option<PathBuf>,
     start_timeout: Duration,
     own: Option<Own>,
+    /// Shared with every `BrainUrl` handed out. It outlives the brain it was
+    /// made for: until the next one starts, whatever takes the port is
+    /// refused, not trusted.
+    token: Arc<Mutex<Option<String>>>,
 }
 
 impl BrainSupervisor {
@@ -87,6 +145,7 @@ impl BrainSupervisor {
             log_path: settings::brain_log_path(),
             start_timeout: Duration::from_secs(20),
             own: None,
+            token: Arc::default(),
         }
     }
 
@@ -111,7 +170,17 @@ impl BrainSupervisor {
     }
 
     fn url(&self) -> BrainUrl {
-        BrainUrl(format!("ws://127.0.0.1:{}/v1/session", self.port))
+        BrainUrl {
+            url: format!("ws://127.0.0.1:{}/v1/session", self.port),
+            token: Arc::clone(&self.token),
+        }
+    }
+
+    /// Someone else's brain: no token of ours to prove.
+    fn reuse(&self) -> BrainUrl {
+        let url = self.url();
+        url.set_token(None);
+        url
     }
 
     fn listening(&self) -> bool {
@@ -127,7 +196,7 @@ impl BrainSupervisor {
         // A brain someone else started is used as it is: its keys are its
         // own, so the keyring is not even read (it may be locked or absent).
         if self.own.is_none() && self.listening() {
-            return Ok(self.url());
+            return Ok(self.reuse());
         }
         let provider = settings::provider(&settings.provider);
         let env = settings::brain_env(settings, &self.secrets).map_err(BrainError::DidNotStart)?;
@@ -142,7 +211,7 @@ impl BrainSupervisor {
             self.stop();
         }
         if self.listening() {
-            return Ok(self.url());
+            return Ok(self.reuse());
         }
 
         if let Some(account) = provider.key_account
@@ -189,12 +258,17 @@ impl BrainSupervisor {
     fn start(
         &mut self,
         serve: &[String],
-        env: Vec<(String, String)>,
+        mut env: Vec<(String, String)>,
         fingerprint: u64,
     ) -> Result<BrainUrl, BrainError> {
         let Some((program, leading)) = self.command.split_first() else {
             return Err(BrainError::DidNotStart(NOT_INSTALLED.into()));
         };
+        // A new token for each brain, given out before it can listen. Not in
+        // the fingerprint: it never causes a restart.
+        let token = owner::random_hex().map_err(BrainError::DidNotStart)?;
+        self.url().set_token(Some(token.clone()));
+        env.push((owner::TOKEN_ENV.into(), token));
         let redact: Vec<String> = env
             .iter()
             .filter(|(k, _)| k.ends_with("_KEY") || k.ends_with("_TOKEN"))
@@ -456,6 +530,8 @@ mod tests {
             "FREEFALL_DEXTER_URL",
             "FREEFALL_OLLAMA_BASE_URL",
             "FREEFALL_ALLOW_CLEARTEXT_BASE_URL",
+            "FREEFALL_OWNER_TOKEN",
+            "FREEFALL_OWNER_BRAIN",
         ] {
             assert_eq!(value(gone), Some(None), "{gone} must be removed from the child");
         }

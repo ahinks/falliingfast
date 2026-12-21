@@ -103,8 +103,10 @@ pub fn drive_needs_full_screen() -> bool {
 
 /// Accessibility and the process probe for one assistant's session, made on
 /// its thread. Accessibility that cannot start refuses every read with why.
-pub fn own(target: Option<TargetBinding>) -> (Box<dyn Accessibility>, Box<dyn ProcessProbe>) {
-    let ax = os::accessibility(target).unwrap_or_else(|why| Box::new(NoAccessibility(why)));
+/// `background`: a Background session, whose element actions must not bring
+/// the app to the front.
+pub fn own(target: Option<TargetBinding>, background: bool) -> (Box<dyn Accessibility>, Box<dyn ProcessProbe>) {
+    let ax = os::accessibility(target, background).unwrap_or_else(|why| Box::new(NoAccessibility(why)));
     (ax, os::process_probe())
 }
 
