@@ -299,7 +299,9 @@ def window(t0, c0, th0, t1, c1, th1) -> Window:
 
 
 class Compositor:
-    """A headless sway (Wayland, layer shell) or Qt's offscreen platform."""
+    """A headless sway (Wayland, layer shell) or Qt's offscreen platform.
+    `sway-no-gl` is sway with Qt drawing without OpenGL: it tells what of the
+    app's memory is the software graphics driver's."""
 
     def __init__(self, kind: str, scratch: Path):
         self.kind, self.proc, self.env = kind, None, {}
@@ -334,6 +336,8 @@ class Compositor:
         if sock is None:
             raise SystemExit("sway did not start (see sway.log)")
         self.env = {"QT_QPA_PLATFORM": "wayland", "WAYLAND_DISPLAY": sock, "XDG_RUNTIME_DIR": str(runtime)}
+        if kind == "sway-no-gl":
+            self.env["QT_QUICK_BACKEND"] = "software"
 
     def close(self):
         if self.proc:
@@ -716,15 +720,35 @@ def memory(pid: int) -> dict:
     return {k: round(v, 1) for k, v in out.items()}
 
 
+def tap(app: App) -> float | None:
+    """Push to talk tapped: ms until the popover's first frame; closed again."""
+    app.drain()
+    app.send("tap")
+    up = app.wait(ev_is("tap-up"), 5)
+    frame = app.wait(ev_is("popover-frame"), 5)
+    time.sleep(0.4)
+    app.send("tap")
+    app.wait(ev_is("popover-hidden"), 5)
+    time.sleep(0.4)
+    return frame["t_ms"] - up["t_ms"] if frame and up else None
+
+
 def system_run(args, run: int, kind: str, scratch: Path) -> dict:
     """One app start: ready time, idle cost, taps, frames, memory."""
     home = Path(tempfile.mkdtemp(prefix=f"sys-{kind}-{run}-", dir=scratch))
     comp = Compositor(kind, home)
     # The demo task streams slowly here, so busy tasks last a few seconds.
     brain = Brain(args.python, APP_PORT, home, extra_env={"FREEFALL_FAKE_CHUNK_MS": "250"})
-    out: dict = {"kind": "system", "platform": kind, "run": run}
+    out: dict = {"kind": "system", "platform": kind, "run": run, "load_before": os.getloadavg()[0]}
     app = None
     try:
+        # The first start of a new home: its first tap also compiles the
+        # shaders, which the drivers' and Qt's caches keep for later starts.
+        app = App(args.app, home, comp, settings=DEMO_SETTINGS)
+        if app.wait(ev_is("connected", aid=0), 30):
+            time.sleep(2)
+            out["tap_first_ever_ms"] = tap(app)
+        app.close()
         app = App(args.app, home, comp, settings=DEMO_SETTINGS)
         loaded = app.wait(ev_is("ui-loaded"), 30)
         ready = app.wait(ev_is("connected", aid=0), 30)
@@ -767,18 +791,8 @@ def system_run(args, run: int, kind: str, scratch: Path) -> dict:
             brain_rss_idle_mb=rss_mb(brain.pid),
         )
         # Push to talk tapped: the popover's first frame on screen.
-        taps = []
-        for _ in range(args.taps):
-            app.drain()
-            app.send("tap")
-            up = app.wait(ev_is("tap-up"), 5)
-            frame = app.wait(ev_is("popover-frame"), 5)
-            taps.append(frame and up and frame["t_ms"] - up["t_ms"])
-            time.sleep(0.4)
-            app.send("tap")
-            app.wait(ev_is("popover-hidden"), 5)
-            time.sleep(0.4)
-        out["tap_to_frame_ms"] = taps
+        taps = [tap(app) for _ in range(args.taps)]
+        out["tap_after_start_ms"], out["tap_to_frame_ms"] = taps[0], taps[1:]
         # One task running: the frames captured for it.
         app.drain()
         before = app.counters()
@@ -1297,6 +1311,8 @@ def report(args, info, system, req_rows, replay_rows, notes) -> str:
         line("Resident memory, 3 assistants busy, app", "under 200 MB", "app_rss_busy_mb", " MB", 0)
         line("Resident memory, 3 assistants busy, brain", "-", "brain_rss_busy_mb", " MB", 0)
         line("Push to talk tap to popover's first frame", "under 150 ms", "tap_to_frame_ms", " ms", 1, flat=True)
+        line("The same, first tap after a start", "under 150 ms", "tap_after_start_ms", " ms", 1)
+        line("The same, first tap ever (no shader cache yet)", "under 150 ms", "tap_first_ever_ms", " ms", 1)
         line("Frames captured per second, one task running", "-", "one_task_fps", "", 2)
         w("")
         for p in plats:
@@ -1309,7 +1325,32 @@ def report(args, info, system, req_rows, replay_rows, notes) -> str:
             if idle:
                 top = ", ".join(f"{k} {v / idle:.2f}/s" for k, v in sorted(woke.items(), key=lambda kv: -kv[1])[:6])
                 w(f"- Idle wakeups of the app by thread ({p}, all runs): {top or 'none'}.")
+        if any("blocking-1" in (s.get("app_wakeups_by_thread") or {}) for s in system):
+            w(
+                "- `blocking-1` is not the app's own timer: it is the worker thread of the `blocking` crate under the "
+                "D-Bus library, which wakes every 500 ms while it waits for work."
+            )
         memory_note(w, system)
+        load = [s["load_before"] for s in system]
+        w(
+            f"- Load average (1 min) before each run: median {median(load):.1f}, {min(load):.1f} to {max(load):.1f} on "
+            f"{info['cores']} cores. It includes the runs before it and anything else on the machine; high load makes "
+            "the times longer, not the memory or the counts."
+        )
+        w(
+            f"- Idle is measured from {SETTLE_S} s after the last task: the spoken text's bubble and the drop fade first. "
+            "The tap is timed inside the app, from the key's release reaching it to the frame handed to the compositor; "
+            "the desktop's own key delivery is not in it. Frames per second are the captures made for the task."
+        )
+        if any(s["platform"] == "sway" for s in system):
+            w(
+                "- sway runs here have no graphics card: Mesa draws in software (llvmpipe), so the driver's compiler and "
+                "its buffers count as the app's memory. `sway-no-gl` is the same app and compositor with Qt drawing "
+                "without OpenGL; the difference between the two columns is that driver. A desktop with a graphics card "
+                "uses another driver, whose share only a run there can tell. The first tap ever also "
+                "compiles every shader on the processor here; Qt and Mesa keep the result on disk, so later starts "
+                "do not repeat it."
+            )
         w("")
     if req_rows:
         rows = [r for r in req_rows if "error" not in r and not r.get("replay")]
@@ -1318,7 +1359,13 @@ def report(args, info, system, req_rows, replay_rows, notes) -> str:
         w(
             f"{len(REQUESTS)} requests, run once typed and once spoken per run ({args.runs} runs). "
             "Each request declares what it may cost (no model, or the planner); spoken requests go through the "
-            "app's push to talk (stand-in microphone and speech to text), carry their transcript, and must count "
+            "app's push to talk ("
+            + (
+                "stand-in microphone and speech to text"
+                if stand_in
+                else "recorded or synthetic speech, your speech to text"
+            )
+            + "), carry their transcript, and must count "
             "exactly one speech-to-text call. Per request: median model calls by kind, tokens by kind, "
             "screenshots, cost, wall time (typed: request sent to task over; spoken: key let go to task over), "
             "and success (the task ended without failing and its calls matched what it declares)."
@@ -1383,7 +1430,7 @@ def report(args, info, system, req_rows, replay_rows, notes) -> str:
                 ct = ", ".join(f"{k} {n}" for k, n in sorted(calls.items())) or "0 calls"
                 return f"{r['route']}; {ct}; {vt}"
 
-            heard = f' ("{spoken_words(req)}")'
+            heard = f' ("{v[0]["heard"]}")' if v and v[0].get("heard") else ""
             src = " [Airglide]" if req.get("from") == AIRGLIDE else ""
             w(
                 f"| `{req['text']}`{src} | {req['expect']} | {cell(t)} | {cell(v)}{heard} | "
@@ -1431,7 +1478,7 @@ def report(args, info, system, req_rows, replay_rows, notes) -> str:
     w("```")
     w("")
     w(
-        "It needs `sway` for the headless Wayland runs (`--platforms offscreen` skips it), takes about half an hour "
+        "It needs `sway` for the headless Wayland runs (`--platforms offscreen` skips it), takes about an hour "
         "with the defaults (`--runs 5 --idle-s 60`), and leaves nothing behind but the report and its raw rows. "
         "`--skip system,requests,replay` leaves parts out; `--app` names another build."
     )
@@ -1595,8 +1642,8 @@ def real_runs(args, scratch: Path) -> tuple[list, list]:
         app = App(args.app, home, comp, settings=text, extra_env={"FREEFALL_BRAIN_CMD": cmd, "HOME": str(Path.home())})
         try:
             if not app.wait(ev_is("connected", aid=0), 60):
-                rows.append({"path": "real", "run": run, "error": "never connected (see app.log)"})
-                continue
+                why = (home / "app.log").read_text().strip().splitlines()[-1:]
+                raise SystemExit("the app never connected to its brain: " + (why[0] if why else "it said nothing"))
             for setup in SETUP:
                 run_request(app, lambda _w: None, {"id": "setup", "text": setup, "expect": "none"}, "text")
             for req in REQUESTS:
@@ -1606,6 +1653,7 @@ def real_runs(args, scratch: Path) -> tuple[list, list]:
             for req in REQUESTS:
                 audio = speech(req, home, args.speech)
                 if audio is None:
+                    print(f"no recording for {req['id']}: not spoken", file=sys.stderr)
                     continue
                 app.send(f"mic {audio[0]} {audio[1]}")
                 row = run_request(app, lambda _w: None, req, "voice", hold=0.6)
@@ -1641,7 +1689,7 @@ def main(argv=None) -> int:
     p.add_argument("--runs", type=int, default=5)
     p.add_argument("--idle-s", type=float, default=60.0)
     p.add_argument("--taps", type=int, default=5)
-    p.add_argument("--platforms", default="sway,offscreen", help="compositors for the efficiency runs")
+    p.add_argument("--platforms", default="sway,sway-no-gl,offscreen", help="for the efficiency runs")
     p.add_argument("--platform", default="sway", help="compositor for the request set")
     p.add_argument("--skip", default="", help="comma list of: system, requests, replay")
     p.add_argument("--real", action="store_true", help="the owner's own providers and keys (BENCH-real.md)")
