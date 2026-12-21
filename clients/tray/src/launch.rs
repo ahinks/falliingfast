@@ -236,7 +236,10 @@ mod tests {
         let owners: Vec<_> = open().expect("opens").windows().iter().map(|w| w.owner).collect();
         assert_eq!(owners, [FAKE_TARGET]);
         let mut open = open_source(Backends::Fake, None, None);
-        assert!(open().expect("opens").windows().is_empty(), "the whole screen otherwise");
+        assert!(
+            open().expect("opens").windows().is_empty(),
+            "the whole screen otherwise"
+        );
     }
 
     #[test]
