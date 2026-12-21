@@ -503,7 +503,7 @@ impl SettingsController {
             Some(account)
                 if self.key_wanted && self.keys_known && !self.saved.get(account).copied().unwrap_or(false) =>
             {
-                format!("Add your {} key in Settings to start Freefall.", p.name)
+                format!("Add your {} key in Settings to start Falling Fast.", p.name)
             }
             _ => String::new(),
         }
@@ -1116,9 +1116,12 @@ mod tests {
             vec![("OPENROUTER_API_KEY".into(), false), ("OPENAI_API_KEY".into(), false)],
             None,
         );
-        assert_eq!(banner(&c, &s), "Add your OpenRouter key in Settings to start Freefall.");
+        assert_eq!(
+            banner(&c, &s),
+            "Add your OpenRouter key in Settings to start Falling Fast."
+        );
         c.apply(&mut s, "provider", "OpenAI").unwrap();
-        assert_eq!(banner(&c, &s), "Add your OpenAI key in Settings to start Freefall.");
+        assert_eq!(banner(&c, &s), "Add your OpenAI key in Settings to start Falling Fast.");
         for none in ["Local", "ChatGPT plan", "Demo"] {
             c.apply(&mut s, "provider", none).unwrap();
             assert_eq!(banner(&c, &s), "", "{none} needs no key");

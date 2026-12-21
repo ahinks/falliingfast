@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Build the Freefall MSI for Windows x64: the client and the bundled brain.
+  Build the Falling Fast MSI for Windows x64: the client and the bundled brain.
 
 .DESCRIPTION
   1. cargo build --locked --release of freefall-windows.
@@ -15,7 +15,7 @@
      (--require-hashes --no-deps, wheels only, PyPI only, no pip config), then
      the brain built offline from this checkout, by a host Python of the same
      minor version (the embeddable one has no pip).
-  4. WiX Toolset 5 (pinned) builds out\Freefall-<version>-x64.msi.
+  4. WiX Toolset 5 (pinned) builds out\FallingFast-<version>-x64.msi.
 
   It builds a file. It does not sign, upload or publish anything. It prints
   the shipped executables, DLLs and .pyd files that are not signed (the
@@ -295,7 +295,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $Tools "wix.exe"))) {
   if ($LASTEXITCODE -ne 0) { throw "cannot install WiX $WixVersion" }
 }
 $Wix = Join-Path $Tools "wix.exe"
-$Msi = Join-Path $Out "Freefall-$Version-x64.msi"
+$Msi = Join-Path $Out "FallingFast-$Version-x64.msi"
 # The UI extension (license, progress and last pages), pinned to the WiX
 # version, in a cache under out\ (wix reads .wix\extensions in the current
 # folder) so no extension from this machine's global cache is used.

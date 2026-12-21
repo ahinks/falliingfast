@@ -1,4 +1,4 @@
-# Freefall for Arch Linux and CachyOS: the tray app (Qt 6), the command line
+# Falling Fast for Arch Linux and CachyOS: the tray app (Qt 6), the command line
 # client (X11 and Wayland, PipeWire capture) and the brain on a pinned
 # standalone CPython.
 #
@@ -45,10 +45,10 @@ source=("$_pkgname::git+https://github.com/ahinks/falliingfast.git#branch=main"
         'freefall-tray.desktop')
 sha256sums=('SKIP'
             '6774c7f49ee21c1723f7ac91961a5bf9f3ee3ae6e4d82ff58bd358958b546461'
-            'a78342e8c924d529489c0c32c44da10e5b7286d9010d3a3b83ee108deafd60eb'
-            'db21b5034fbd3245c96a10258ac37049bf04416f9367b2fad69d334189bebe71'
-            '43dec7a2651955a4525df041e79feadefdf1b05693c134a20d50e30e2a9e6a76'
-            '09b87dea1e9c29755946912ef3eed0afea6952eeacb0d1232b2b5a2fadc1c9c7')
+            '2d4a5af15bf74f452cfdbc42ec0d003f8bb7006604800fea07c4bf65957920ec'
+            '82ee2ddcfcdaac293b5759397685a68116f3479992cf78d335918638b2807d2e'
+            '3961cf0b57b733f25e1976e3e721adcea450325ea34ec7fa8d2ff9acb76a175a'
+            'ab6590382a9c526a9634bc1eb9326ad2073cd1d3300466aaa2817480099a2ce4')
 
 pkgver() {
   cd "$_pkgname"

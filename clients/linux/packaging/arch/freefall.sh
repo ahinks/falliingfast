@@ -1,5 +1,5 @@
 #!/bin/sh
-# Freefall on Linux.
+# Falling Fast on Linux.
 #
 #   freefall [client flags]   start the brain on 127.0.0.1:8765 unless one is
 #                             running, then the client; the brain stops with it
@@ -42,8 +42,19 @@ if [ "$has_text" = 0 ] && [ -t 0 ]; then
   interactive=1
 fi
 
+# Only the token made below proves a brain; never one from the environment.
+unset FREEFALL_OWNER_TOKEN FREEFALL_OWNER_BRAIN
 if ! listening; then
-  "$BRAIN" serve --host 127.0.0.1 &
+  # As the AppImage does: a fresh owner token for the brain started here. The
+  # brain serves only who holds it, and the client sends nothing to a program
+  # that merely holds the port. A brain that already runs gets no token: the
+  # client uses it unverified, or says why that brain refuses it (the tray
+  # app's serves the tray app alone).
+  FREEFALL_OWNER_TOKEN=$("$PY" -I -c 'import secrets; print(secrets.token_hex(32))')
+  FREEFALL_OWNER_BRAIN=ws://127.0.0.1:8765/v1/session
+  export FREEFALL_OWNER_TOKEN FREEFALL_OWNER_BRAIN
+  # A hosted safety check or speech to text only when the user named it.
+  "$BRAIN" serve --host 127.0.0.1 --only-named-hosted &
   BRAIN_PID=$!
   trap 'kill "$BRAIN_PID" 2>/dev/null || true; wait "$BRAIN_PID" 2>/dev/null || true' EXIT
   trap 'exit 130' INT TERM
@@ -63,7 +74,7 @@ if [ "$interactive" = 0 ]; then
   exit $?
 fi
 while :; do
-  printf '\nWhat should Freefall do? (dry-run unless you passed --mode; empty line quits)\n> '
+  printf '\nWhat should Falling Fast do? (dry-run unless you passed --mode; empty line quits)\n> '
   IFS= read -r task || break
   [ -n "$task" ] || break
   "$CLIENT" "$@" --text "$task" --seconds 120 || true

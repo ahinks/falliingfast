@@ -734,7 +734,7 @@ impl Dexter {
     /// Starts the server unless it runs; `ready` then says when it listens.
     pub fn launch(&mut self) -> Result<(), String> {
         if self.closing {
-            return Err("Freefall is quitting.".into());
+            return Err("Falling Fast is quitting.".into());
         }
         if self.running() {
             return Ok(());
@@ -1213,7 +1213,7 @@ impl Engines {
         }
         let Some(uv) = self.uv.clone() else {
             self.dexter_message =
-                "Installing needs uv, which this Freefall did not bring. Install uv (docs.astral.sh/uv), then try again."
+                "Installing needs uv, which this Falling Fast did not bring. Install uv (docs.astral.sh/uv), then try again."
                     .into();
             return Err(self.dexter_message.clone());
         };
@@ -1817,7 +1817,7 @@ mod tests {
         // After quit nothing starts.
         let mut dexter = Dexter::new(layout);
         dexter.close();
-        assert_eq!(dexter.launch(), Err("Freefall is quitting.".into()));
+        assert_eq!(dexter.launch(), Err("Falling Fast is quitting.".into()));
         dexter.remove().unwrap();
         // The flag follows an install from its start to its timing.
         let mut e = Engines::new(Torch::Cpu, Some("uv".into()), None, None);

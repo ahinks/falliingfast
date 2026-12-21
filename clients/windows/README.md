@@ -115,7 +115,7 @@ particular apps, Windows versions and display configurations.
 
 ## Packaging
 
-`packaging/build-msi.ps1` builds `Freefall-<version>-x64.msi` (WiX 5, pinned):
+`packaging/build-msi.ps1` builds `FallingFast-<version>-x64.msi` (WiX 5, pinned):
 the release client in `bin\` (added to PATH), the python.org Windows
 embeddable Python in `brain\python\` (version and SHA-256 pinned in the
 script), the brain and its dependencies next to it, `freefall-brain.cmd`

@@ -13,7 +13,7 @@ use crate::secrets::Secrets;
 pub const CLEARTEXT_COPY: &str =
     "Screenshots would cross your network unencrypted. Use https, an SSH tunnel, or allow it below.";
 pub const CREDENTIALS_COPY: &str =
-    "Remove the user name and password from the address. Put keys in Freefall's key settings instead.";
+    "Remove the user name and password from the address. Put keys in Falling Fast's key settings instead.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Look {
@@ -632,7 +632,7 @@ fn write_autostart(home: &Path, on: bool, exe: &Path) -> Result<(), String> {
     }
     let exec = exe.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
     let entry = format!(
-        "[Desktop Entry]\nType=Application\nName=Freefall\nExec=\"{exec}\"\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+        "[Desktop Entry]\nType=Application\nName=Falling Fast\nExec=\"{exec}\"\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
     );
     std::fs::create_dir_all(file.parent().unwrap_or(home))
         .and_then(|()| std::fs::write(&file, entry))
@@ -646,10 +646,10 @@ fn windows_run_key(on: bool) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("Could not find the app: {e}"))?;
     let mut cmd = std::process::Command::new("reg");
     if on {
-        cmd.args(["add", KEY, "/v", "Freefall", "/t", "REG_SZ", "/f", "/d"])
+        cmd.args(["add", KEY, "/v", "Falling Fast", "/t", "REG_SZ", "/f", "/d"])
             .arg(format!("\"{}\"", exe.display()));
     } else {
-        cmd.args(["delete", KEY, "/v", "Freefall", "/f"]);
+        cmd.args(["delete", KEY, "/v", "Falling Fast", "/f"]);
     }
     let out = cmd
         .creation_flags(0x0800_0000)
@@ -937,7 +937,7 @@ mod tests {
     #[test]
     fn credentials_in_an_address_are_refused() {
         for url in [
-            "https://me:secret@box.lan/v1",
+            "https://me:secret@box/v1",
             "http://token@127.0.0.1:8000/v1",
             "ws://u:p@host/ws",
         ] {
@@ -949,7 +949,7 @@ mod tests {
             provider: "Local".into(),
             ..Settings::default()
         };
-        s.local.address = "https://me:secret@box.lan/v1".into();
+        s.local.address = "https://me:secret@box/v1".into();
         let env = env_of(&s, &Secrets::in_memory());
         assert!(env.iter().all(|(_, v)| !v.contains("secret")));
     }
@@ -1023,7 +1023,7 @@ mod tests {
         s.auto_pointer = Some(AutoPick::Local("vlm:ollama:qwen3-vl:2b-instruct".into()));
         assert!(!uses_local_dexter(&s));
         s.auto_pointer = Some(AutoPick::Dexter(DexterServer {
-            url: "wss://home/ws".into(),
+            url: "wss://box/ws".into(),
             ..here
         }));
         assert!(!uses_local_dexter(&s));

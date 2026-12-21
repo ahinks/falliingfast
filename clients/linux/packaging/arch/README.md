@@ -1,4 +1,4 @@
-# Freefall on Arch Linux and CachyOS
+# Falling Fast on Arch Linux and CachyOS
 
 One package, `freefall-git`: the tray app (Qt 6, made for KDE Plasma), the
 command line client (X11 and Wayland, PipeWire capture), the brain on its own
@@ -16,7 +16,7 @@ makepkg -si
 `makepkg` clones the repo again from its `main` branch, builds the tray app
 and the client with cargo, runs the client's Rust tests and loads the tray
 app's UI once offscreen, installs the brain's exactly pinned dependencies
-(wheels only) and asks pacman to install the result. About 315 MB installed,
+(wheels only) and asks pacman to install the result. About 325 MB installed,
 most of it the brain's own Python.
 
 On KDE Plasma (the CachyOS default) you also want `xdg-desktop-portal-kde`. It
@@ -25,7 +25,7 @@ makes sure. GNOME, Hyprland and sway users: see `optdepends` in the PKGBUILD.
 
 ## First run
 
-Open **Freefall** from the app menu (or run `freefall-tray`). It lives in the
+Open **Falling Fast** from the app menu (or run `freefall-tray`). It lives in the
 system tray, opens Settings when it has no key yet, and keeps keys in KWallet
 or GNOME Keyring. Tap Ctrl+Space to open it, hold it to talk; Super+Esc stops
 everything. Go through [the checklist](../../../tray/CHECKLIST.md) once: it
@@ -49,7 +49,7 @@ freefall
 
 It asks what to do and runs it as a dry run: it plans every click and key and
 posts nothing. It keeps asking until you enter an empty line, so the window
-stays open to show what happened. The app menu has it as "Freefall
+stays open to show what happened. The app menu has it as "Falling Fast
 (terminal)".
 
 | Command | What it does |
@@ -62,6 +62,10 @@ stays open to show what happened. The app menu has it as "Freefall
 | `freefall brain` / `freefall client ...` | run one half only |
 | `freefall-brain run`, `models`, `mcp`, `doctor` | the full brain command line |
 | `freefall-linux --help` | every client flag |
+
+While the tray app runs, its brain serves the tray app alone, so `freefall`
+says another one is running and sends nothing. Quit the tray app first, or
+use `freefall mcp` with "Other AIs" on in its Settings.
 
 On Wayland the first capture opens KDE's "share your screen" dialog. The stop
 shortcut is registered through the desktop's global shortcuts (default

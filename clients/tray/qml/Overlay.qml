@@ -199,7 +199,7 @@ Item {
         height: modelData.height
         color: "transparent"
         transientParent: null
-        title: "Freefall overlay"
+        title: "Falling Fast overlay"
         flags: Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus | Qt.X11BypassWindowManagerHint
         // Never shown before Main has prepared it (a layer surface on
         // Wayland must be set up before its first show).
@@ -294,7 +294,7 @@ Item {
         height: pill.height + 2 * pad
         color: "transparent"
         transientParent: null
-        title: "Freefall asks"
+        title: "Falling Fast asks"
         flags: Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus | Qt.X11BypassWindowManagerHint
         // Shown only once Main has prepared and placed it.
         property bool prepared: false

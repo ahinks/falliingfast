@@ -123,7 +123,7 @@ impl McpServer {
         }
         let (program, leading) = freefall
             .split_first()
-            .ok_or_else(|| McpError::Failed("Could not find the freefall command. Reinstall Freefall.".into()))?;
+            .ok_or_else(|| McpError::Failed("Could not find the freefall command. Reinstall Falling Fast.".into()))?;
         let mut cmd = Command::new(program);
         // The user's shell must not steer the server the app starts.
         for name in crate::settings::MANAGED_ENV {
@@ -140,7 +140,7 @@ impl McpServer {
         std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
         let mut child = crate::tied::spawn_tied_to_parent(&mut cmd).map_err(|e| {
             McpError::Failed(if e.kind() == std::io::ErrorKind::NotFound {
-                "Freefall could not find its command line tool. Reinstall Freefall.".into()
+                "Falling Fast could not find its command line tool. Reinstall Falling Fast.".into()
             } else {
                 format!("The HTTP server could not start: {e}")
             })
@@ -395,6 +395,6 @@ while True:
         let Err(error) = McpServer::start_on(&line(&["/nonexistent/freefall"]), &new_token(), free_port()) else {
             panic!("no command, no server");
         };
-        assert!(error.to_string().contains("Reinstall Freefall"), "{error}");
+        assert!(error.to_string().contains("Reinstall Falling Fast"), "{error}");
     }
 }

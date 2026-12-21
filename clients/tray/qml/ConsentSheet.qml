@@ -40,7 +40,7 @@ Item {
             id: title
             objectName: "consentTitle"
             Layout.fillWidth: true
-            text: "Let Freefall drive?"
+            text: "Let Falling Fast drive?"
             color: sheet.theme.text
             font.pixelSize: 18
             font.weight: Font.Bold

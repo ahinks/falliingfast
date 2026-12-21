@@ -24,7 +24,7 @@ pytestmark = pytest.mark.skipif(
     sys.platform == "win32", reason="POSIX shebang stand-in client; Windows: CI installs the MSI"
 )
 
-PROMPT = b"What should Freefall do?"
+PROMPT = b"What should Falling Fast do?"
 LAUNCH = Path(__file__).resolve().parents[1] / "clients" / "windows" / "packaging" / "launch.py"
 
 

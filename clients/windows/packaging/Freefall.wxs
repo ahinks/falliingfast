@@ -1,12 +1,12 @@
 <!--
-  Freefall for Windows: the client binary and the bundled brain (python.org's
+  Falling Fast for Windows: the client binary and the bundled brain (python.org's
   signed embeddable CPython with the brain and its pinned dependencies). WiX
   Toolset 5 and its UI extension, built by build-msi.ps1, which stages the
   files and passes the three variables below.
   Per-machine install into Program Files; bin\ goes on PATH. A Start menu
-  entry "Freefall" runs freefall.cmd, which starts the brain and asks for
+  entry "Falling Fast" runs freefall.cmd, which starts the brain and asks for
   tasks. The installer shows the license, progress, and a last page that says
-  where Freefall went and how to start it. Apps and features lists it.
+  where Falling Fast went and how to start it. Apps and features lists it.
   bin\freefall.cmd is the same agent for a terminal, by name (brain\launch.py).
 
   Built on the public msi job, which also installs it, checks the Start menu
@@ -15,16 +15,16 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <Package
-      Name="Freefall"
-      Manufacturer="Freefall"
+      Name="Falling Fast"
+      Manufacturer="Falling Fast"
       Version="$(var.Version)"
-      UpgradeCode="8CE23E8A-4ACA-422D-93C7-FC73103F1D20"
+      UpgradeCode="47269D22-B5F3-4DD0-941D-A0A3B4AE413E"
       Scope="perMachine"
       Compressed="yes">
     <!-- Same version too: development builds share one version number, and
          without this a second one would install next to the first. -->
     <MajorUpgrade AllowSameVersionUpgrades="yes"
-                  DowngradeErrorMessage="A newer version of Freefall is already installed." />
+                  DowngradeErrorMessage="A newer version of Falling Fast is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
     <!-- Apps and features: links. No Modify button (there is one feature):
@@ -36,7 +36,7 @@
     <Property Id="ARPPRODUCTICON" Value="FreefallIcon" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
-      <Directory Id="INSTALLFOLDER" Name="Freefall" />
+      <Directory Id="INSTALLFOLDER" Name="Falling Fast" />
     </StandardDirectory>
 
     <!-- Everything build-msi.ps1 staged: bin\, brain\, freefall.cmd, freefall-brain.cmd, freefall.ico, LICENSE.txt. -->
@@ -44,7 +44,7 @@
       <Files Include="$(var.StageDir)\**" />
     </ComponentGroup>
 
-    <Component Id="PathEntry" Directory="INSTALLFOLDER" Guid="5B0D6E43-2C55-4B7A-9E0E-4C1E8F0B9A21">
+    <Component Id="PathEntry" Directory="INSTALLFOLDER" Guid="D71D8DFD-78F8-4C4F-85F2-082FBDEB1749">
       <Environment Id="FreefallPath" Name="PATH" Value="[INSTALLFOLDER]bin" Permanent="no" Part="last" Action="set" System="yes" />
     </Component>
 
@@ -53,18 +53,18 @@
          no new program ships for it. A shortcut's component needs a registry
          key path under HKCU (ICE43), as in WiX's own Start menu example. -->
     <StandardDirectory Id="ProgramMenuFolder">
-      <Component Id="StartMenuEntry" Guid="3F6C1B7A-9D2E-4E51-A8C4-6B0F2D9E7C13">
+      <Component Id="StartMenuEntry" Guid="7AEEED27-58D6-42B0-A9C9-07311F5F4C8E">
         <Shortcut Id="FreefallStart"
-                  Name="Freefall"
-                  Description="Start the Freefall brain and give it tasks"
+                  Name="Falling Fast"
+                  Description="Start the Falling Fast brain and give it tasks"
                   Target="[INSTALLFOLDER]freefall.cmd"
                   WorkingDirectory="INSTALLFOLDER"
                   Icon="FreefallIcon" />
-        <RegistryValue Root="HKCU" Key="Software\Freefall" Name="StartMenuEntry" Type="integer" Value="1" KeyPath="yes" />
+        <RegistryValue Root="HKCU" Key="Software\FallingFast" Name="StartMenuEntry" Type="integer" Value="1" KeyPath="yes" />
       </Component>
     </StandardDirectory>
 
-    <Feature Id="Main" Title="Freefall" Level="1">
+    <Feature Id="Main" Title="Falling Fast" Level="1">
       <ComponentGroupRef Id="Staged" />
       <ComponentRef Id="PathEntry" />
       <ComponentRef Id="StartMenuEntry" />
@@ -75,7 +75,7 @@
     <ui:WixUI Id="WixUI_Minimal" />
     <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
     <SetProperty Id="WIXUI_EXITDIALOGOPTIONALTEXT"
-                 Value="Freefall is installed in [INSTALLFOLDER]. Start it from the Start menu: Freefall."
+                 Value="Falling Fast is installed in [INSTALLFOLDER]. Start it from the Start menu: Falling Fast."
                  After="CostFinalize"
                  Sequence="ui" />
   </Package>

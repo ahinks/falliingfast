@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=Freefall
+Name=Falling Fast
 GenericName=Computer-use agent
 Comment=Tell it what to do on screen, by voice or text; dry-run by default
 Exec=freefall-tray

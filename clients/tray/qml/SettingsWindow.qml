@@ -214,7 +214,7 @@ Item {
                 visible: settings.view.openai_key_extra || false
                 theme: settings.theme
                 label: "OpenAI key for voice and safety checks"
-                hint: "Optional. Speaking to Freefall and checking risky steps use it."
+                hint: "Optional. Speaking to Falling Fast and checking risky steps use it."
                 saved: settings.view.openai_key_saved || false
                 onKeySaved: key => settings.keySaved("openai", key)
                 onKeyRemoved: settings.keyRemoved("openai")
@@ -478,7 +478,7 @@ Item {
                 objectName: "startAtLogin"
                 Layout.fillWidth: true
                 theme: settings.theme
-                label: "Start Freefall when I sign in"
+                label: "Start Falling Fast when I sign in"
                 checked: settings.view.start_at_login || false
                 onToggled: on => settings.changed("start_at_login", on ? "true" : "false")
             }
@@ -489,7 +489,7 @@ Item {
             }
 
             Note {
-                text: "Keys and the token for other apps live in your system's secret store. They are never written to Freefall's files or logs."
+                text: "Keys and the token for other apps live in your system's secret store. They are never written to Falling Fast's files or logs."
             }
 
             RowLayout {

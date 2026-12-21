@@ -258,7 +258,7 @@ Item {
                 Text {
                     objectName: "title"
                     Layout.fillWidth: true
-                    text: "Freefall"
+                    text: "Falling Fast"
                     color: popover.theme.text
                     font.pixelSize: 18
                     font.weight: Font.Bold
@@ -393,7 +393,7 @@ Item {
                             clip: true
                             focus: true
                             Accessible.role: Accessible.EditableText
-                            Accessible.name: "Ask Freefall"
+                            Accessible.name: "Ask Falling Fast"
                             onAccepted: {
                                 const request = text.trim();
                                 if (request === "")
@@ -409,7 +409,7 @@ Item {
                             anchors.right: parent.right
                             anchors.verticalCenter: parent.verticalCenter
                             visible: field.text === "" && !field.inputMethodComposing
-                            text: popover.listening ? "Listening" : "Ask Freefall anything"
+                            text: popover.listening ? "Listening" : "Ask Falling Fast anything"
                             color: popover.theme.placeholder
                             font.pixelSize: 15
                             elide: Text.ElideRight

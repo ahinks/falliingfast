@@ -256,7 +256,7 @@ mod tests {
         assert!(missing.missing_key && missing.opens_settings);
         // Words that look the same are not a missing key.
         let other = offline(BrainError::DidNotStart(
-            "Add your OpenRouter key in Settings to start Freefall.".into(),
+            "Add your OpenRouter key in Settings to start Falling Fast.".into(),
         ));
         assert!(!other.missing_key);
     }

@@ -1,6 +1,6 @@
 # freefall-tray
 
-The Freefall tray app for KDE Plasma and Windows: a tray icon, a glass
+The Falling Fast tray app for KDE Plasma and Windows: a tray icon, a glass
 popover and a companion overlay (drops, confirm pill, bubbles, ink) in QML
 (Qt 6), with the Rust side bridged through
 [cxx-qt](https://github.com/KDAB/cxx-qt). It is its own Cargo workspace,

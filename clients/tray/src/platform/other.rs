@@ -6,7 +6,7 @@ use freefall_client_core::privacy::{ProcessProbe, TargetBinding};
 use super::{App, OnKey};
 use crate::desktop::qobject;
 
-const NONE: &str = "Freefall's tray app runs on Linux and Windows";
+const NONE: &str = "Falling Fast's tray app runs on Linux and Windows";
 
 pub struct Hotkeys;
 

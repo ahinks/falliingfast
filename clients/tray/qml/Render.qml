@@ -254,7 +254,7 @@ Window {
                 start_at_login: false,
                 drive_consent: true,
                 drive_platform: true,
-                banner: "Add your OpenRouter key in Settings to start Freefall.",
+                banner: "Add your OpenRouter key in Settings to start Falling Fast.",
                 message: "",
                 keyring_error: ""
             })

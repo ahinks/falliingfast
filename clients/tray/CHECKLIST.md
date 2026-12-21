@@ -15,7 +15,7 @@ screen, so nothing below counts as working until someone has ticked it.
 
 ## 1. Start and look (10 minutes)
 
-- [ ] Open **Freefall** from the app menu. Expect: a tray icon, no terminal or console window.
+- [ ] Open **Falling Fast** from the app menu. Expect: a tray icon, no terminal or console window.
 - [ ] Click the tray icon, then click it again. Expect: the popover opens, then closes and stays closed.
 - [ ] Right click the tray icon. Expect: the menu, with Quit. Quit also ends the brain (`ss -ltn | grep 8765` shows nothing).
 - [ ] Put a busy photo behind the popover. Expect: every word is easy to read. Plasma blurs behind the glass; Windows 11 shows Acrylic cut to the glass; Windows 10 has a tint only.
@@ -25,7 +25,7 @@ screen, so nothing below counts as working until someone has ticked it.
 
 ## 2. Keys and voice (10 minutes)
 
-- [ ] First start on Plasma. Expect: one dialog that lists both "Freefall: tap to open, hold to talk" and "Stop Freefall".
+- [ ] First start on Plasma. Expect: one dialog that lists both "Falling Fast: tap to open, hold to talk" and "Stop Falling Fast".
 - [ ] Tap **Ctrl+Space**. Expect: the popover opens and you can type at once.
 - [ ] Hold **Ctrl+Space**, speak, let go. Expect: "Listening", then your words as a request.
 - [ ] Hold it, switch windows, then let go. Expect: listening still ends.

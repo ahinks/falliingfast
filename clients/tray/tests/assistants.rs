@@ -739,7 +739,7 @@ fn every_assistant_proves_the_owner_token_and_follows_a_new_one() {
     let stranger = tray.spawn(THIRD, config(Mode::DryRun, None), &brain.url(), &screen);
     tray.until(
         &stranger,
-        |e| matches!(e, AssistantEvent::Error(why) if why.starts_with("another Freefall is running")),
+        |e| matches!(e, AssistantEvent::Error(why) if why.starts_with("another Falling Fast is running")),
     );
     tray.until(&stranger, |e| *e == AssistantEvent::Disconnected);
     thread::sleep(Duration::from_millis(1200));
@@ -1200,7 +1200,7 @@ fn the_brains_refusals_end_the_task_or_the_utterance_in_its_words() {
     a.send_text("no home");
     let (failed, seen) = tray.finish(&a);
     assert!(failed);
-    let why = AssistantEvent::Error("Freefall cannot create its acting lock".into());
+    let why = AssistantEvent::Error("Falling Fast cannot create its acting lock".into());
     assert!(seen.contains(&why), "{seen:?}");
 
     // `speech_fallback` offers Apple's speech, which there is none of here:

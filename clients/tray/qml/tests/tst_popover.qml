@@ -130,7 +130,7 @@ Item {
 
         function test_placeholder_is_ask_freefall_anything() {
             const placeholder = findChild(popover, "placeholder");
-            compare(placeholder.text, "Ask Freefall anything");
+            compare(placeholder.text, "Ask Falling Fast anything");
             verify(placeholder.visible);
             const field = findChild(popover, "field");
             field.forceActiveFocus();

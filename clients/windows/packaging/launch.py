@@ -73,7 +73,7 @@ def with_brain_url(args: list[str]) -> list[str]:
 def ask() -> str:
     """One task from the terminal; empty means quit."""
     try:
-        return input("\nWhat should Freefall do? (dry-run unless you passed --mode; empty line quits)\n> ").strip()
+        return input("\nWhat should Falling Fast do? (dry-run unless you passed --mode; empty line quits)\n> ").strip()
     except EOFError:
         return ""
 

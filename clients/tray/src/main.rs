@@ -99,7 +99,7 @@ fn main() -> ExitCode {
         eprintln!("freefall-tray: Qt did not start");
         return ExitCode::FAILURE;
     };
-    app_ref.as_mut().set_application_name(&QString::from("Freefall"));
+    app_ref.as_mut().set_application_name(&QString::from("Falling Fast"));
     app_ref
         .as_mut()
         .set_application_version(&QString::from(env!("CARGO_PKG_VERSION")));

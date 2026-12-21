@@ -10,7 +10,7 @@ import org.freefall.tray
 
 Window {
     id: popoverWindow
-    title: "Freefall"
+    title: "Falling Fast"
     // The glass plus the room its shadow takes around it.
     width: popover.width + popoverTheme.shadowMargins[0] + popoverTheme.shadowMargins[2]
     height: popover.implicitHeight + popoverTheme.shadowMargins[1] + popoverTheme.shadowMargins[3]
@@ -231,7 +231,7 @@ Window {
     // exists only while it is open, so a key typed in it is gone with it.
     Window {
         id: settingsWindow
-        title: "Freefall Settings"
+        title: "Falling Fast Settings"
         visible: false
         color: "transparent"
         flags: Qt.Window | Qt.FramelessWindowHint
@@ -337,7 +337,7 @@ Window {
     Platform.SystemTrayIcon {
         visible: available
         icon.source: backend.listening ? "icons/tray-listening.svg" : "icons/tray.svg"
-        tooltip: "Freefall"
+        tooltip: "Falling Fast"
         onActivated: reason => {
             if (reason === Platform.SystemTrayIcon.Trigger)
                 popoverWindow.toggle("");
@@ -345,11 +345,11 @@ Window {
 
         menu: Platform.Menu {
             Platform.MenuItem {
-                text: "Open Freefall"
+                text: "Open Falling Fast"
                 onTriggered: popoverWindow.toggle("")
             }
             Platform.MenuItem {
-                text: "Quit Freefall"
+                text: "Quit Falling Fast"
                 onTriggered: Qt.quit()
             }
         }

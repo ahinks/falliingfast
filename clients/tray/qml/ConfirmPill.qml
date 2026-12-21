@@ -64,7 +64,7 @@ Glass {
     height: implicitHeight
 
     Accessible.role: Accessible.AlertMessage
-    Accessible.name: (numbered ? "Assistant " + number + " asks: " : "Freefall asks: ") + summary
+    Accessible.name: (numbered ? "Assistant " + number + " asks: " : "Falling Fast asks: ") + summary
     Accessible.description: assistiveTech ? "Waiting for your answer. Approve or Cancel." : "Approve or Cancel. No answer in " + Math.ceil(seconds) + " seconds means Cancel."
 
     // The keyboard is the pill's now: Approve has the focus.
@@ -176,7 +176,7 @@ Glass {
 
             Text {
                 objectName: "asks"
-                text: (pill.numbered ? "Assistant " + pill.number + " asks" : "Freefall asks") + (pill.assistiveTech ? ". Waiting for your answer" : "")
+                text: (pill.numbered ? "Assistant " + pill.number + " asks" : "Falling Fast asks") + (pill.assistiveTech ? ". Waiting for your answer" : "")
                 color: pill.theme.textSecondary
                 font.pixelSize: 11
                 font.weight: Font.DemiBold

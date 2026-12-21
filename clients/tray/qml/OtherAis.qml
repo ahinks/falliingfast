@@ -20,7 +20,7 @@ ColumnLayout {
 
     Text {
         Layout.fillWidth: true
-        text: "Other AIs can watch your screen and start tasks through Freefall, behind the same safety checks. With Freefall open they use its first assistant, and show up here like any task."
+        text: "Other AIs can watch your screen and start tasks through Falling Fast, behind the same safety checks. With Falling Fast open they use its first assistant, and show up here like any task."
         color: other.theme.textSecondary
         font.pixelSize: 13
         wrapMode: Text.WordWrap

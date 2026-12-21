@@ -221,7 +221,7 @@ pub fn time_local(command: &[String], spec: &str, env: &[(String, String)], time
 
 /// `pointer-time <args>` with `env` on top of a clean environment.
 fn run_timing(command: &[String], args: &[&str], env: &[(String, String)], timeout: Duration) -> Result<f64, String> {
-    let (program, leading) = command.split_first().ok_or("Freefall could not find its brain.")?;
+    let (program, leading) = command.split_first().ok_or("Falling Fast could not find its brain.")?;
     let mut cmd = Command::new(program);
     // The user's shell must not steer the check.
     for name in MANAGED_ENV {

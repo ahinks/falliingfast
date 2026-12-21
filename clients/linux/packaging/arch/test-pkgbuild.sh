@@ -169,6 +169,7 @@ if [ "$SMOKE" = 1 ]; then
   pass "freefall mcp is the brain's MCP server"
 
   out=$("$P/usr/bin/freefall" --fake --text "show me a dry run" --seconds 5 2>&1) || { echo "$out"; fail "freefall --fake"; }
+  grep -q "brain verified" <<<"$out" || { echo "$out"; fail "the brain freefall starts is not proven to the client"; }
   sleep 0.5
   port_open && fail "brain still running after the client exited"
   pass "freefall starts the brain, runs the client, stops the brain"

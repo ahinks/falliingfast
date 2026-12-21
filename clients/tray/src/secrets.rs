@@ -90,7 +90,7 @@ impl Secrets {
 }
 
 const UNAVAILABLE: &str =
-    "The system keyring is not available (locked or not running). Freefall cannot save or read keys without it.";
+    "The system keyring is not available (locked or not running). Falling Fast cannot save or read keys without it.";
 
 fn lock(map: &Mutex<HashMap<String, String>>) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
     map.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -102,7 +102,7 @@ fn entry(account: &str) -> Result<keyring::Entry, String> {
 
 /// Plain words; the keyring's own errors never carry the secret.
 fn describe(e: &keyring::Error) -> String {
-    format!("The system keyring is not available ({e}). Freefall cannot save or read keys without it.")
+    format!("The system keyring is not available ({e}). Falling Fast cannot save or read keys without it.")
 }
 
 #[cfg(test)]
