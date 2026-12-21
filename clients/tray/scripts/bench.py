@@ -57,8 +57,10 @@ import sys
 import tempfile
 import threading
 import time
+import wave
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -104,7 +106,12 @@ REQUESTS: list[dict] = [
     {"id": "ff-again", "text": "again", "expect": "none", "note": "repeats the scroll before it"},
     {"id": "ff-open", "text": "open files", "expect": "none"},
     {"id": "ff-type", "text": "type hello world", "expect": "none"},
-    {"id": "ff-click", "text": "click", "expect": "none"},
+    {
+        "id": "ff-click",
+        "text": "click",
+        "expect": "declined",
+        "note": "the fake desktop has no pointer over the screen, so the right answer is to say so: no task, no model",
+    },
     {
         "id": "ff-workflow",
         "text": "run workflow bench-scroll",
@@ -126,6 +133,11 @@ def spoken_words(req: dict) -> str:
 
 
 # ------------------------------------------------------------------ small helpers
+
+
+def shown(path: Path) -> str:
+    """A path for the report: from the repository root when inside it."""
+    return str(path.relative_to(ROOT)) if path.is_relative_to(ROOT) else path.name
 
 
 def now_utc() -> str:
@@ -287,7 +299,9 @@ def window(t0, c0, th0, t1, c1, th1) -> Window:
 
 
 class Compositor:
-    """A headless sway (Wayland, layer shell) or Qt's offscreen platform."""
+    """A headless sway (Wayland, layer shell) or Qt's offscreen platform.
+    `sway-no-gl` is sway with Qt drawing without OpenGL: it tells what of the
+    app's memory is the software graphics driver's."""
 
     def __init__(self, kind: str, scratch: Path):
         self.kind, self.proc, self.env = kind, None, {}
@@ -322,6 +336,8 @@ class Compositor:
         if sock is None:
             raise SystemExit("sway did not start (see sway.log)")
         self.env = {"QT_QPA_PLATFORM": "wayland", "WAYLAND_DISPLAY": sock, "XDG_RUNTIME_DIR": str(runtime)}
+        if kind == "sway-no-gl":
+            self.env["QT_QUICK_BACKEND"] = "software"
 
     def close(self):
         if self.proc:
@@ -402,8 +418,12 @@ class Recorder:
         self.loop.run_until_complete(self._serve())
 
     async def _serve(self):
+        import logging
+
         from websockets.asyncio.server import serve
 
+        # wait_port and the app probe the port without a handshake.
+        logging.getLogger("websockets.server").setLevel(logging.CRITICAL)
         self.stop = asyncio.Event()
         n = 0
 
@@ -421,6 +441,7 @@ class Recorder:
 
     async def _relay(self, app, n):
         from websockets.asyncio.client import connect
+        from websockets.exceptions import ConnectionClosed
 
         try:
             async with connect(
@@ -428,9 +449,10 @@ class Recorder:
             ) as brain:
 
                 async def pump(src, dst, way):
-                    async for msg in src:
-                        self.note(n, way, msg)
-                        await dst.send(msg)
+                    with contextlib.suppress(ConnectionClosed):
+                        async for msg in src:
+                            self.note(n, way, msg)
+                            await dst.send(msg)
 
                 tasks = [asyncio.create_task(pump(app, brain, "app")), asyncio.create_task(pump(brain, app, "brain"))]
                 _, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -520,6 +542,63 @@ class Stub:
             await ws.send(json.dumps(item["msg"]))
 
 
+# ------------------------------------------------------------------ a stub model server
+
+
+class StubModel:
+    """An OpenAI-compatible endpoint on loopback that is no model: a planner
+    request (streamed) gets a scripted reply, a pointer request one fixed
+    coordinate. It reports no tokens, but it sees what the brain really
+    sends: the prompt's characters and the screenshots' bytes, per call."""
+
+    def __init__(self, script: str):
+        self.calls: list[dict] = []
+        calls = self.calls
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                chars = images = image_bytes = 0
+                for m in body["messages"]:
+                    content = m["content"]
+                    parts = [{"type": "text", "text": content}] if isinstance(content, str) else content
+                    for part in parts:
+                        if part["type"] == "text":
+                            chars += len(part["text"])
+                        else:
+                            images += 1
+                            image_bytes += len(part["image_url"]["url"].split(",", 1)[1]) * 3 // 4
+                stream = bool(body.get("stream"))
+                calls.append(
+                    {
+                        "kind": "planner" if stream else "pointer",
+                        "prompt_chars": chars,
+                        "images": images,
+                        "image_bytes": image_bytes,
+                    }
+                )
+                self.send_response(200)
+                self.send_header("content-type", "text/event-stream" if stream else "application/json")
+                self.end_headers()
+                if stream:
+                    chunk = {"choices": [{"delta": {"content": script}}]}
+                    self.wfile.write(f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode())
+                else:
+                    reply = {"choices": [{"message": {"content": '{"x": 640, "y": 360}'}}]}
+                    self.wfile.write(json.dumps(reply).encode())
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}/v1"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
 # ------------------------------------------------------------------ the app
 
 
@@ -542,7 +621,9 @@ class App:
         env.update(extra_env or {})
         self.events: queue.Queue = queue.Queue()
         self.seen: list[dict] = []
+        self.last_task = 0  # the newest task id a request of the set started
         self.err = (home / "app.log").open("a")
+        self.log = (home / "events.jsonl").open("a", buffering=1)
         self.t0 = time.monotonic()
         self.proc = subprocess.Popen(
             [str(exe), "--fake", "--bench"],
@@ -559,6 +640,7 @@ class App:
 
     def _read(self):
         for line in self.proc.stdout:
+            self.log.write(line)
             with contextlib.suppress(ValueError):
                 ev = json.loads(line)
                 ev["_at"] = time.monotonic()
@@ -604,6 +686,7 @@ class App:
         if self.proc.poll() is None:
             self.proc.kill()
         self.err.close()
+        self.log.close()
 
 
 def ev_is(kind, **fields):
@@ -615,15 +698,57 @@ def ev_is(kind, **fields):
 DEMO_SETTINGS = 'provider = "Demo"\n'
 
 
+SETTLE_S = 12
+
+
+def memory(pid: int) -> dict:
+    """Resident memory (MB) split by what is mapped: the graphics driver's
+    libraries and shared buffers, other files, and the process's own."""
+    out = {"graphics": 0.0, "other_files": 0.0, "private": 0.0}
+    kind = "private"
+    with contextlib.suppress(OSError):
+        for line in Path(f"/proc/{pid}/smaps").read_text().splitlines():
+            head = line.split()
+            if head and "-" in head[0] and not head[0].endswith(":"):
+                name = " ".join(head[5:]).lower()
+                if any(k in name for k in ("llvm", "gallium", "mesa", "dri", "libvulkan", "memfd", "/dev/shm", "zink")):
+                    kind = "graphics"
+                else:
+                    kind = "other_files" if name.startswith("/") else "private"
+            elif line.startswith("Rss:"):
+                out[kind] += int(head[1]) / 1024
+    return {k: round(v, 1) for k, v in out.items()}
+
+
+def tap(app: App) -> float | None:
+    """Push to talk tapped: ms until the popover's first frame; closed again."""
+    app.drain()
+    app.send("tap")
+    up = app.wait(ev_is("tap-up"), 5)
+    frame = app.wait(ev_is("popover-frame"), 5)
+    time.sleep(0.4)
+    app.send("tap")
+    app.wait(ev_is("popover-hidden"), 5)
+    time.sleep(0.4)
+    return frame["t_ms"] - up["t_ms"] if frame and up else None
+
+
 def system_run(args, run: int, kind: str, scratch: Path) -> dict:
     """One app start: ready time, idle cost, taps, frames, memory."""
     home = Path(tempfile.mkdtemp(prefix=f"sys-{kind}-{run}-", dir=scratch))
     comp = Compositor(kind, home)
     # The demo task streams slowly here, so busy tasks last a few seconds.
     brain = Brain(args.python, APP_PORT, home, extra_env={"FREEFALL_FAKE_CHUNK_MS": "250"})
-    out: dict = {"kind": "system", "platform": kind, "run": run}
+    out: dict = {"kind": "system", "platform": kind, "run": run, "at": now_utc(), "load_before": os.getloadavg()[0]}
     app = None
     try:
+        # The first start of a new home: its first tap also compiles the
+        # shaders, which the drivers' and Qt's caches keep for later starts.
+        app = App(args.app, home, comp, settings=DEMO_SETTINGS)
+        if app.wait(ev_is("connected", aid=0), 30):
+            time.sleep(2)
+            out["tap_first_ever_ms"] = tap(app)
+        app.close()
         app = App(args.app, home, comp, settings=DEMO_SETTINGS)
         loaded = app.wait(ev_is("ui-loaded"), 30)
         ready = app.wait(ev_is("connected", aid=0), 30)
@@ -640,7 +765,9 @@ def system_run(args, run: int, kind: str, scratch: Path) -> dict:
         for aid in (1, 2):
             app.wait(ev_is("finished", aid=aid), 30)
             app.send(f"hover {aid} 1")
-        time.sleep(2)
+        # What the last task said and its drop fade within 9 s (SayBubble,
+        # Drop): that is the end of a task, not idling.
+        time.sleep(SETTLE_S)
         c0 = app.counters()
         a0, b0 = (cpu_ticks(app.pid), threads(app.pid)), (cpu_ticks(brain.pid), threads(brain.pid))
         t0 = time.monotonic()
@@ -660,41 +787,38 @@ def system_run(args, run: int, kind: str, scratch: Path) -> dict:
             idle_grabs=c1.get("grabs", 0) - c0.get("grabs", 0),
             idle_capture_opens=c1.get("capture_opens", 0) - c0.get("capture_opens", 0),
             app_rss_idle_mb=rss_mb(app.pid),
+            app_memory_idle=memory(app.pid),
             brain_rss_idle_mb=rss_mb(brain.pid),
         )
         # Push to talk tapped: the popover's first frame on screen.
-        taps = []
-        for _ in range(args.taps):
-            app.drain()
-            app.send("tap")
-            up = app.wait(ev_is("tap-up"), 5)
-            frame = app.wait(ev_is("popover-frame"), 5)
-            taps.append(frame and up and frame["t_ms"] - up["t_ms"])
-            time.sleep(0.4)
-            app.send("tap")
-            app.wait(ev_is("popover-hidden"), 5)
-            time.sleep(0.4)
-        out["tap_to_frame_ms"] = taps
+        taps = [tap(app) for _ in range(args.taps)]
+        out["tap_after_start_ms"], out["tap_to_frame_ms"] = taps[0], taps[1:]
         # One task running: the frames captured for it.
         app.drain()
         before = app.counters()
         app.send("say show me a dry run")
-        start = app.wait(lambda e: e["ev"] == "task" and e["aid"] == 0 and e["task"]["state"] == "active", 20)
-        done = app.wait(ev_is("finished", aid=0), 60)
+        start = app.wait(lambda e: e["ev"] == "task" and e["task"]["state"] == "active", 20)
+        done = start and app.wait(ev_is("finished", aid=start["aid"]), 60)
         after = app.counters()
         if start and done:
             secs = (done["t_ms"] - start["t_ms"]) / 1000
             out["one_task_s"] = secs
             out["one_task_frames"] = after.get("grabs", 0) - before.get("grabs", 0)
             out["one_task_fps"] = out["one_task_frames"] / secs if secs > 0 else None
-        # Three assistants busy at once: the most memory used.
+        # Three assistants busy at once: the most memory used. The extras
+        # close first (an extra under the pointer is not reused).
+        for aid in (1, 2):
+            app.send(f"hover {aid} 0")
+        time.sleep(7)
         app.drain()
         for words in ("show me a dry run", "meanwhile show me a dry run two", "meanwhile show me a dry run three"):
             app.send(f"say {words}")
         peak_app, peak_brain, ended = 0.0, 0.0, set()
         end = time.monotonic() + 60
         while len(ended) < 3 and time.monotonic() < end:
-            peak_app = max(peak_app, rss_mb(app.pid) or 0)
+            now = rss_mb(app.pid) or 0
+            if now > peak_app:
+                peak_app, out["app_memory_busy"] = now, memory(app.pid)
             peak_brain = max(peak_brain, rss_mb(brain.pid) or 0)
             ev = app.wait(lambda e: e["ev"] == "finished", 0.2)
             if ev:
@@ -712,7 +836,7 @@ def system_run(args, run: int, kind: str, scratch: Path) -> dict:
 # ------------------------------------------------------------------ the request set, typed and spoken
 
 
-def run_request(app: App, brain_hear, req: dict, modality: str, aid=0) -> dict:
+def run_request(app: App, brain_hear, req: dict, modality: str, aid=0, hold=None) -> dict:
     """One request through the app; its task's last report."""
     app.drain()
     row = {"id": req["id"], "text": req["text"], "modality": modality, "expect": req["expect"]}
@@ -720,7 +844,7 @@ def run_request(app: App, brain_hear, req: dict, modality: str, aid=0) -> dict:
         words = spoken_words(req)
         row["heard"] = words
         brain_hear(words)
-        hold = max(0.6, len(words.split()) / 3 + 0.5)  # the fake recognizer: three words a second
+        hold = hold or max(0.6, len(words.split()) / 3 + 0.5)  # the fake recognizer: three words a second
         app.send("hold")
         app.wait(ev_is("hold-down"), 5)
         time.sleep(hold)
@@ -737,7 +861,9 @@ def run_request(app: App, brain_hear, req: dict, modality: str, aid=0) -> dict:
         if ev is None:
             break
         if ev["ev"] == "task" and ev["aid"] == aid:
-            tasks.append(ev)
+            # The brain repeats earlier tasks' reports: only a new task is this request's.
+            if ev["task"]["task_id"] > app.last_task:
+                tasks.append(ev)
         elif ev["ev"] == "transcript":
             transcript = ev
         elif ev["ev"] == "refusal":
@@ -746,6 +872,7 @@ def run_request(app: App, brain_hear, req: dict, modality: str, aid=0) -> dict:
                 break
         elif ev["ev"] == "finished" and ev["aid"] == aid:
             finished = ev
+    app.last_task = max([app.last_task, *(t["task"]["task_id"] for t in tasks)])
     last = next((t["task"] for t in reversed(tasks) if t["task"].get("usage")), tasks[-1]["task"] if tasks else None)
     usage = (last or {}).get("usage") or {}
     row.update(
@@ -758,9 +885,11 @@ def run_request(app: App, brain_hear, req: dict, modality: str, aid=0) -> dict:
         failed=None if finished is None else finished.get("failed"),
         wall_ms=(finished["t_ms"] - began["t_ms"]) if finished and began else None,
     )
-    row["route"] = "no model" if usage.get("instant") else ("model" if usage else "none")
+    declined = req["expect"] == "declined" and finished is not None and not usage
+    row["route"] = "declined" if declined else "no model" if usage.get("instant") else "model" if usage else "none"
     row["meets_expectation"] = meets(row)
-    row["success"] = bool(finished) and not row["failed"] and row["meets_expectation"]
+    ended_well = bool(finished) and (not row["failed"] or row["expect"] == "declined")
+    row["success"] = ended_well and row["meets_expectation"]
     return row
 
 
@@ -771,6 +900,9 @@ def calls_by_kind(usage: dict) -> dict:
 def meets(row: dict) -> bool:
     """The calls a request made match what it declares."""
     usage = row["usage"]
+    if row["expect"] == "declined":
+        heard = (row.get("transcript_usage") or {}).get("calls", 0)
+        return not usage and row["failed"] is True and heard == (1 if row["modality"] == "voice" else 0)
     if not usage:
         return False
     calls = calls_by_kind(usage)
@@ -791,9 +923,13 @@ def request_runs(args, scratch: Path, path: dict, runs: int, record: bool, stub_
         home = Path(tempfile.mkdtemp(prefix=f"req-{path['id']}-{run}-", dir=scratch))
         comp = Compositor(args.platform, home)
         stub = Stub(stub_rows) if stub_rows is not None else None
-        brain = None
+        brain = model = None
         if stub is None:
-            brain = Brain(args.python, BRAIN_PORT, home, provider=path["provider"], extra_env=path.get("env"))
+            env = dict(path.get("env") or {})
+            if path.get("script"):
+                model = StubModel(path["script"])
+                env["FREEFALL_OPENAI_COMPATIBLE_BASE_URL"] = model.url
+            brain = Brain(args.python, BRAIN_PORT, home, provider=path["provider"], extra_env=env)
         rec = Recorder(APP_PORT, upstream=BRAIN_PORT, stub=stub)
         app = App(args.app, home, comp, settings=DEMO_SETTINGS)
         try:
@@ -807,11 +943,17 @@ def request_runs(args, scratch: Path, path: dict, runs: int, record: bool, stub_
                 if stub:
                     stub.expect = words
 
+            if path.get("private"):
+                app.send("private 1")
+                time.sleep(1)  # the assistant reopens, bound to the fake app
             for setup in SETUP:
                 run_request(app, hear, {"id": "setup", "text": setup, "expect": "none"}, "text")
             for modality in ("text", "voice"):
                 for req in REQUESTS:
+                    seen = len(model.calls) if model else 0
                     row = run_request(app, hear, req, modality)
+                    if model:
+                        row["sent"] = model.calls[seen:]
                     row.update(path=path["id"], run=run, replay=stub is not None)
                     rows.append(row)
         finally:
@@ -819,6 +961,8 @@ def request_runs(args, scratch: Path, path: dict, runs: int, record: bool, stub_
             rec.close()
             if brain:
                 brain.close()
+            if model:
+                model.close()
             comp.close()
         if record:
             streams.extend(dict(r, run=run) for r in rec.rows)
@@ -1026,6 +1170,67 @@ def audio_text(rows) -> str:
     return f"{median(secs):.1f} s" if secs else "-"
 
 
+def savings(w, rows) -> None:
+    """What not calling a model saves, from the rows (first path only)."""
+    first = [r for r in rows if r["path"] == PATHS[0]["id"]]
+    w("### What the no-model route saves")
+    w("")
+    for modality, name in (("text", "Typed"), ("voice", "Spoken")):
+        sel = [r for r in first if r["modality"] == modality]
+        free = [r for r in sel if r["route"] == "no model"]
+        paid = [r for r in sel if r["route"] == "model"]
+        if not free or not paid:
+            continue
+        calls = median([sum(n for k, n in calls_by_kind(r["usage"]).items() if k != "stt") for r in paid])
+        shots = median([r["usage"].get("images") or 0 for r in paid])
+        w(
+            f"- {name}: {len(free)} of {len(sel)} requests ran with no planner, safety or pointer call and sent no "
+            f"screenshot; the requests that went to the planner made {calls:g} calls with {shots:g} screenshots "
+            "(median)."
+            + (" Each spoken request costs one speech-to-text call either way." if modality == "voice" else "")
+        )
+    w("")
+    w("The share depends on the set, which was chosen to cover both routes; it is not a forecast of anyone's day.")
+    w("")
+
+
+def prompts(w, rows) -> None:
+    """What the brain sent the stub server, per call."""
+    calls: dict[tuple, list[dict]] = {}
+    for r in rows:
+        for c in r.get("sent") or []:
+            calls.setdefault((r["path"], r["modality"], c["kind"]), []).append(c)
+    if not calls:
+        return
+    w("### What one model call carries")
+    w("")
+    w(
+        "Counted by the stub server from the requests the brain really sent. Characters are not tokens (the ratio is "
+        "the model's), and the screenshot is the fixture frame, so its bytes are not a real screen's."
+    )
+    w("")
+    w("| Path | Modality | Call | Calls | Prompt characters | Screenshots | Screenshot size |")
+    w("|---|---|---|---:|---|---:|---|")
+    for (path, modality, kind), cs in calls.items():
+        w(
+            f"| {path} | {'spoken' if modality == 'voice' else 'typed'} | {kind} | {len(cs)} | "
+            f"{spread([c['prompt_chars'] for c in cs], '', 0)} | {median([c['images'] for c in cs]):g} | "
+            f"{median([c['image_bytes'] for c in cs]) / 1000:.0f} kB |"
+        )
+    w("")
+
+
+def memory_note(w, system) -> None:
+    for p in sorted({s["platform"] for s in system}):
+        split = [s["app_memory_busy"] for s in system if s["platform"] == p and s.get("app_memory_busy")]
+        if split:
+            parts = {k: median([m[k] for m in split]) for k in split[0]}
+            w(
+                f"- App memory at its peak ({p}): {parts['private']:.0f} MB its own, {parts['graphics']:.0f} MB graphics "
+                f"driver and window buffers, {parts['other_files']:.0f} MB other mapped files (Qt, fonts)."
+            )
+
+
 def replay_key(row: dict) -> tuple:
     """What a replay must report the same as the recording."""
     usage = row.get("usage") or {}
@@ -1049,7 +1254,7 @@ def report(args, info, system, req_rows, replay_rows, notes) -> str:
     w(
         f"Measured {info['date']} on {info['cpu']} ({info['cores']} cores, {info['memory']}), {info['os']}, "
         f"Qt {info['qt'] or 'unknown'}, Python {info['python']}, commit {info['commit']}. "
-        f"App binary: `{args.app}` ({args.build} build). Generated by `clients/tray/scripts/bench.py`; "
+        f"App binary: `{shown(args.app)}` ({args.build} build). Generated by `clients/tray/scripts/bench.py`; "
         f"every run's rows are in `{Path(args.raw).name}` next to this file."
     )
     w("")
@@ -1106,6 +1311,8 @@ def report(args, info, system, req_rows, replay_rows, notes) -> str:
         line("Resident memory, 3 assistants busy, app", "under 200 MB", "app_rss_busy_mb", " MB", 0)
         line("Resident memory, 3 assistants busy, brain", "-", "brain_rss_busy_mb", " MB", 0)
         line("Push to talk tap to popover's first frame", "under 150 ms", "tap_to_frame_ms", " ms", 1, flat=True)
+        line("The same, first tap after a start", "under 150 ms", "tap_after_start_ms", " ms", 1)
+        line("The same, first tap ever (no shader cache yet)", "under 150 ms", "tap_first_ever_ms", " ms", 1)
         line("Frames captured per second, one task running", "-", "one_task_fps", "", 2)
         w("")
         for p in plats:
@@ -1118,6 +1325,32 @@ def report(args, info, system, req_rows, replay_rows, notes) -> str:
             if idle:
                 top = ", ".join(f"{k} {v / idle:.2f}/s" for k, v in sorted(woke.items(), key=lambda kv: -kv[1])[:6])
                 w(f"- Idle wakeups of the app by thread ({p}, all runs): {top or 'none'}.")
+        if any("blocking-1" in (s.get("app_wakeups_by_thread") or {}) for s in system):
+            w(
+                "- `blocking-1` is not the app's own timer: it is the worker thread of the `blocking` crate under the "
+                "D-Bus library, which wakes every 500 ms while it waits for work."
+            )
+        memory_note(w, system)
+        load = [s["load_before"] for s in system]
+        w(
+            f"- Load average (1 min) before each run: median {median(load):.1f}, {min(load):.1f} to {max(load):.1f} on "
+            f"{info['cores']} cores. It includes the runs before it and anything else on the machine; high load makes "
+            "the times longer, not the memory or the counts."
+        )
+        w(
+            f"- Idle is measured from {SETTLE_S} s after the last task: the spoken text's bubble and the drop fade first. "
+            "The tap is timed inside the app, from the key's release reaching it to the frame handed to the compositor; "
+            "the desktop's own key delivery is not in it. Frames per second are the captures made for the task."
+        )
+        if any(s["platform"] == "sway" for s in system):
+            w(
+                "- sway runs here have no graphics card: Mesa draws in software (llvmpipe), so the driver's compiler and "
+                "its buffers count as the app's memory. `sway-no-gl` is the same app and compositor with Qt drawing "
+                "without OpenGL; the difference between the two columns is that driver. A desktop with a graphics card "
+                "uses another driver, whose share only a run there can tell. The first tap ever also "
+                "compiles every shader on the processor here; Qt and Mesa keep the result on disk, so later starts "
+                "do not repeat it."
+            )
         w("")
     if req_rows:
         rows = [r for r in req_rows if "error" not in r and not r.get("replay")]
@@ -1126,7 +1359,13 @@ def report(args, info, system, req_rows, replay_rows, notes) -> str:
         w(
             f"{len(REQUESTS)} requests, run once typed and once spoken per run ({args.runs} runs). "
             "Each request declares what it may cost (no model, or the planner); spoken requests go through the "
-            "app's push to talk (stand-in microphone and speech to text), carry their transcript, and must count "
+            "app's push to talk ("
+            + (
+                "stand-in microphone and speech to text"
+                if stand_in
+                else "recorded or synthetic speech, your speech to text"
+            )
+            + "), carry their transcript, and must count "
             "exactly one speech-to-text call. Per request: median model calls by kind, tokens by kind, "
             "screenshots, cost, wall time (typed: request sent to task over; spoken: key let go to task over), "
             "and success (the task ended without failing and its calls matched what it declares)."
@@ -1146,27 +1385,40 @@ def report(args, info, system, req_rows, replay_rows, notes) -> str:
                     if not sel:
                         continue
                     ok = sum(r["success"] for r in sel)
-                    label = "instant or workflow (no model)" if route == "no model" else path["label"]
+                    label = (
+                        f"instant or workflow, no model ({path['id']} runs)" if route == "no model" else path["label"]
+                    )
                     w(
                         f"| {label} | {'spoken' if modality == 'voice' else 'typed'} | {len(sel)} | {kinds_text(sel)} | "
                         f"{tokens_text(sel)} | {images_text(sel)} | {cost_text(sel)} | {audio_text(sel)} | "
                         f"{spread([r['wall_ms'] for r in sel], ' ms', 0)} | {ok} of {len(sel)} |"
                     )
+            declined = [r for r in prow if r["route"] == "declined"]
+            if declined:
+                ok = sum(r["success"] for r in declined)
+                w(
+                    f"| declined, no task started ({path['id']} runs) | typed and spoken | {len(declined)} | no model "
+                    f"(spoken: stt 1) | not reported | 0 per request | not reported | | "
+                    f"{spread([r['wall_ms'] for r in declined], ' ms', 0)} | {ok} of {len(declined)} |"
+                )
             unrouted = [r for r in prow if r["route"] == "none"]
             if unrouted:
                 w(f"| {path['label']}: no task | | {len(unrouted)} | | | | | | | 0 of {len(unrouted)} |")
         for path in NOT_RUN:
             w(f"| {path['label']} | typed and spoken | not run | {path['why']} | | | | | | |")
         w("")
-        w("### Per request (all runs)")
+        savings(w, rows)
+        prompts(w, rows)
+        w(f"### Per request ({PATHS[0]['label']}, all runs)")
         w("")
         w(
             "| Request | Declared | Typed: route, calls, verdict | Spoken (as heard): route, calls, verdict | Typed ms | Spoken ms | Met (typed, spoken) |"
         )
         w("|---|---|---|---|---:|---:|---|")
         for req in REQUESTS:
-            t = [r for r in rows if r["id"] == req["id"] and r["modality"] == "text"]
-            v = [r for r in rows if r["id"] == req["id"] and r["modality"] == "voice"]
+            own = [r for r in rows if r["id"] == req["id"] and r["path"] == PATHS[0]["id"]]
+            t = [r for r in own if r["modality"] == "text"]
+            v = [r for r in own if r["modality"] == "voice"]
 
             def cell(rs):
                 if not rs:
@@ -1178,7 +1430,7 @@ def report(args, info, system, req_rows, replay_rows, notes) -> str:
                 ct = ", ".join(f"{k} {n}" for k, n in sorted(calls.items())) or "0 calls"
                 return f"{r['route']}; {ct}; {vt}"
 
-            heard = f' ("{spoken_words(req)}")'
+            heard = f' ("{v[0]["heard"]}")' if v and v[0].get("heard") else ""
             src = " [Airglide]" if req.get("from") == AIRGLIDE else ""
             w(
                 f"| `{req['text']}`{src} | {req['expect']} | {cell(t)} | {cell(v)}{heard} | "
@@ -1196,7 +1448,7 @@ def report(args, info, system, req_rows, replay_rows, notes) -> str:
         rec = {
             (r["id"], r["modality"]): r
             for r in req_rows
-            if r.get("run") == 1 and not r.get("replay") and "error" not in r
+            if r["path"] == PATHS[0]["id"] and r.get("run") == 1 and not r.get("replay") and "error" not in r
         }
         same = 0
         diffs = []
@@ -1218,15 +1470,18 @@ def report(args, info, system, req_rows, replay_rows, notes) -> str:
     screenspot_section(w, getattr(args, "screenspot_rows", None))
     w("## How to rerun")
     w("")
-    w("In the sandbox (stand-in models), from the repository root, with the brain's Python:")
+    w(
+        "With stand-in models, from the repository root, on an otherwise idle machine. One command makes the release "
+        "build, measures it and rewrites this file and its raw rows (`FREEFALL_PYTHON` names the brain's Python when "
+        "it is not `.venv/bin/python`; `BENCH_ARGS` adds options):"
+    )
     w("")
     w("```")
-    w("make build-tray   # the release build the numbers above used")
-    w("FREEFALL_PYTHON=.venv/bin/python .venv/bin/python clients/tray/scripts/bench.py --report clients/tray/BENCH.md")
+    w("make bench-tray")
     w("```")
     w("")
     w(
-        "It needs `sway` for the headless Wayland runs (`--platforms offscreen` skips it), takes about half an hour "
+        "It needs `sway` for the headless Wayland runs (`--platforms offscreen` skips it), takes about an hour "
         "with the defaults (`--runs 5 --idle-s 60`), and leaves nothing behind but the report and its raw rows. "
         "`--skip system,requests,replay` leaves parts out; `--app` names another build."
     )
@@ -1242,13 +1497,17 @@ def report(args, info, system, req_rows, replay_rows, notes) -> str:
     w("")
     w(
         "The app starts the brain itself, with the keys from the OS keyring in the brain's environment only: the "
-        "benchmark never reads, receives or prints a key. It runs the typed request set (spoken requests need the "
-        "stand-in speech to text and stay in the sandbox report), on the fake desktop in Dry run (nothing reaches "
+        "benchmark never reads, receives or prints a key. It runs the request set typed, then spoken "
+        "with real audio through your speech-to-text provider (your own recordings with `--speech FOLDER`, one "
+        "16-bit `<request id>.wav` each, else `espeak-ng` when installed; without either the spoken half is left "
+        "out), on the fake desktop in Dry run (nothing reaches "
         "your apps), offscreen (no window on your screen), and writes `BENCH-real.md` and `BENCH-real-raw.jsonl`. "
         "The raw rows hold the brain streams of each run (window titles and control labels of the fake desktop "
         "only, and the planner's replies); no request headers, no keys. Change the pointer in Settings and run it "
-        "again to measure the next path. Real calls cost money: one run of the set is about "
-        f"{sum(r['expect'] == 'model' for r in REQUESTS)} planner requests."
+        "again to measure the next path. Real calls cost money: one run is at least "
+        f"{2 * sum(r['expect'] == 'model' for r in REQUESTS)} planner requests, their safety checks and "
+        f"{len(REQUESTS)} transcriptions. Success there still means the task ended and its calls matched, not that "
+        "the right thing happened on a real desktop: that is the owner's checklist."
     )
     w("")
     w(
@@ -1295,15 +1554,28 @@ def screenspot_section(w, rows) -> None:
 
 PATHS = [
     {"id": "planner", "label": "planner alone (stand-in `fake:demo`)", "provider": "fake:demo"},
+    {
+        "id": "local",
+        "label": "local planner's adapter (stub server, no model)",
+        "provider": "openai-compatible:stub",
+        "script": 'say "Clicking OK."\nclick 640 360\ndone "clicked OK"\n',
+    },
+    {
+        "id": "pointer",
+        "label": "planner plus one-shot pointer (stub server, no model)",
+        "provider": "openai-compatible:stub",
+        "script": 'say "Clicking OK."\npoint "Click the OK button"\ndone "clicked OK"\n',
+        "env": {"FREEFALL_POINTER": "vlm:openai-compatible:stub"},
+        "private": True,
+    },
 ]
 NOT_RUN = [
-    {
-        "label": "planner plus local one-shot pointer",
-        "why": "not run here: the pointer lane runs only for a bound app (Background or Private) and needs a vision "
-        "model; this sandbox has none (no Ollama). Run `--real` with Settings' local pointer.",
-    },
     {"label": "planner plus Dexter", "why": "not run here: no Dexter server is reachable from this sandbox"},
-    {"label": "local planner", "why": "not run here: no local model server (Ollama, LM Studio) in this sandbox"},
+    {
+        "label": "local planner and local pointer with real models",
+        "why": "not run here: no local model server (Ollama, LM Studio) in this sandbox; the stub rows above count "
+        "calls and prompt sizes only",
+    },
 ]
 
 
@@ -1336,6 +1608,25 @@ def brain_proxy(argv: list[str]) -> int:
     return code
 
 
+def speech(req: dict, folder: Path, own: str | None) -> tuple[int, Path] | None:
+    """Real audio for a spoken request: `<id>.wav` from the owner's folder
+    (--speech), else espeak-ng's voice. The rate and a raw PCM16 mono file."""
+    wav = Path(own) / f"{req['id']}.wav" if own else folder / f"{req['id']}.wav"
+    if not own and shutil.which("espeak-ng"):
+        subprocess.run(["espeak-ng", "-w", str(wav), req["text"]], check=False, timeout=30)
+    if not wav.exists():
+        return None
+    with wave.open(str(wav)) as w:
+        if w.getsampwidth() != 2:
+            raise SystemExit(f"{wav}: save it as 16-bit PCM")
+        rate, channels, data = w.getframerate(), w.getnchannels(), w.readframes(w.getnframes())
+    if channels > 1:
+        data = b"".join(data[i : i + 2] for i in range(0, len(data), 2 * channels))
+    raw = folder / f"{req['id']}.pcm"
+    raw.write_bytes(data)
+    return rate, raw
+
+
 def real_runs(args, scratch: Path) -> tuple[list, list]:
     if port_open(APP_PORT):
         raise SystemExit(f"Port {APP_PORT} is in use: quit Freefall (and any brain) first.")
@@ -1354,13 +1645,22 @@ def real_runs(args, scratch: Path) -> tuple[list, list]:
         app = App(args.app, home, comp, settings=text, extra_env={"FREEFALL_BRAIN_CMD": cmd, "HOME": str(Path.home())})
         try:
             if not app.wait(ev_is("connected", aid=0), 60):
-                rows.append({"path": "real", "run": run, "error": "never connected (see app.log)"})
-                continue
+                why = (home / "app.log").read_text().strip().splitlines()[-1:]
+                raise SystemExit("the app never connected to its brain: " + (why[0] if why else "it said nothing"))
             for setup in SETUP:
                 run_request(app, lambda _w: None, {"id": "setup", "text": setup, "expect": "none"}, "text")
             for req in REQUESTS:
                 row = run_request(app, lambda _w: None, req, "text")
                 row.update(path="real", run=run)
+                rows.append(row)
+            for req in REQUESTS:
+                audio = speech(req, home, args.speech)
+                if audio is None:
+                    print(f"no recording for {req['id']}: not spoken", file=sys.stderr)
+                    continue
+                app.send(f"mic {audio[0]} {audio[1]}")
+                row = run_request(app, lambda _w: None, req, "voice", hold=0.6)
+                row.update(path="real", run=run, heard=(row.get("title") or ""))
                 rows.append(row)
         finally:
             app.close()
@@ -1392,10 +1692,11 @@ def main(argv=None) -> int:
     p.add_argument("--runs", type=int, default=5)
     p.add_argument("--idle-s", type=float, default=60.0)
     p.add_argument("--taps", type=int, default=5)
-    p.add_argument("--platforms", default="sway,offscreen", help="compositors for the efficiency runs")
+    p.add_argument("--platforms", default="sway,sway-no-gl,offscreen", help="for the efficiency runs")
     p.add_argument("--platform", default="sway", help="compositor for the request set")
     p.add_argument("--skip", default="", help="comma list of: system, requests, replay")
     p.add_argument("--real", action="store_true", help="the owner's own providers and keys (BENCH-real.md)")
+    p.add_argument("--speech", help="--real: a folder with <request id>.wav recordings (else espeak-ng speaks)")
     p.add_argument("--screenspot", help="a screenspot rows file to summarize in the report")
     p.add_argument("--keep", action="store_true", help="keep the app's and the brain's logs")
     args = p.parse_args(argv)
@@ -1416,7 +1717,7 @@ def main(argv=None) -> int:
         f"Binary size: {size / 1e6:.1f} MB ({args.build} build, `{args.app.name}`). Installed size: not "
         "measured here, the package (Task 15) is not built yet."
     )
-    raw.append({"kind": "binary", "path": str(args.app), "bytes": size, "build": args.build})
+    raw.append({"kind": "binary", "path": shown(args.app), "bytes": size, "build": args.build})
     if args.real:
         args.platform = "offscreen" if args.platform == "sway" else args.platform
         req_rows, streams = real_runs(args, scratch)
@@ -1435,12 +1736,12 @@ def main(argv=None) -> int:
         if "requests" not in skip:
             for path in PATHS:
                 print(f"requests: {path['id']}", file=sys.stderr, flush=True)
-                rows, streams = request_runs(args, scratch, path, args.runs, record=True)
+                rows, streams = request_runs(args, scratch, path, args.runs, record=path is PATHS[0])
                 req_rows += rows
                 raw += [dict(r, kind="request") for r in rows]
                 first = [s for s in streams if s.get("run") == 1]
                 raw += [dict(s, kind="stream") for s in first]
-                if "replay" not in skip and first:
+                if "replay" not in skip and first and path is PATHS[0]:
                     print("replay", file=sys.stderr, flush=True)
                     replay_rows, _ = request_runs(args, scratch, path, 1, record=False, stub_rows=first)
                     raw += [dict(r, kind="request") for r in replay_rows]
@@ -1448,6 +1749,8 @@ def main(argv=None) -> int:
         rows = [json.loads(line) for line in Path(args.screenspot).read_text().splitlines() if line.strip()]
         raw += [dict(r, kind="screenspot") for r in rows]
         args.screenspot_rows = rows
+    for r in raw:  # each number carries the commit it was measured on
+        r["commit"] = info["commit"]
     Path(args.raw).write_text("\n".join(json.dumps(r, default=str) for r in raw) + "\n")
     Path(args.report).write_text(report(args, info, system, req_rows, replay_rows, notes))
     print(f"wrote {args.report} and {args.raw}", file=sys.stderr)

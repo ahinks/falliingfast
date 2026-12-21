@@ -1836,7 +1836,7 @@ impl qobject::AssistantsModel {
         self.publish();
     }
 
-    fn set_private(mut self: Pin<&mut Self>, on: bool) {
+    pub(crate) fn set_private(mut self: Pin<&mut Self>, on: bool) {
         if let Some(ui) = self.as_mut().rust_mut().ui.as_mut() {
             ui.set_private(on);
         }
@@ -2521,7 +2521,7 @@ impl qobject::AssistantsModel {
         });
     }
 
-    fn set_target(mut self: Pin<&mut Self>, pid: i32, start: &QString, name: &QString) {
+    pub(crate) fn set_target(mut self: Pin<&mut Self>, pid: i32, start: &QString, name: &QString) {
         let (Ok(pid), Ok(start_time)) = (u32::try_from(pid), start.to_string().parse::<u64>()) else {
             return;
         };

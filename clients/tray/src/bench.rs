@@ -11,11 +11,14 @@
 //!
 //! Commands: `tap` (push to talk pressed and let go after 60 ms: a tap),
 //! `hold` and `release` (push to talk held, then let go), `say <words>` (a
-//! typed request), `hover <assistant> <0|1>`, `stop-all`, `counters`
-//! (capture opens and grabs), `quit`. The end of stdin quits too.
+//! typed request), `hover <assistant> <0|1>`, `private <0|1>` (Private mode on
+//! the fake desktop's one app, where the pointer lane runs), `mic <rate>
+//! <file>` (what the microphone hears next: raw PCM16 mono), `stop-all`,
+//! `counters` (capture opens and grabs), `quit`. The end of stdin quits too.
 //!
-//! The microphone is a stand-in that hears a quiet tone for as long as push
-//! to talk is held (the brain's fake speech to text turns it into words);
+//! The microphone is a stand-in that hears the last `mic` file, once, or a
+//! quiet tone for as long as push to talk is held (the brain's fake speech
+//! to text turns that into words);
 //! spoken replies are written as `said` events instead of being spoken.
 
 use std::io::{BufRead, Write};
@@ -142,6 +145,29 @@ fn read_commands() {
                     None => false,
                 }
             }
+            "private" => {
+                let on = rest == "1";
+                to_model(move |mut model| {
+                    if on {
+                        let app = freefall_client_core::runner::FAKE_TARGET;
+                        let start = QString::from(app.start_time.to_string().as_str());
+                        model
+                            .as_mut()
+                            .set_target(app.pid as i32, &start, &QString::from("Fake app"));
+                    }
+                    model.set_private(on);
+                })
+            }
+            "mic" => match rest
+                .split_once(' ')
+                .map(|(rate, file)| (rate.parse(), std::fs::read(file)))
+            {
+                Some((Ok(rate), Ok(pcm))) => {
+                    *HEARD.lock().unwrap_or_else(PoisonError::into_inner) = Some((rate, pcm));
+                    true
+                }
+                _ => false,
+            },
             "stop-all" => to_model(|model| model.stop_all()),
             "counters" => {
                 emit("counters", counters());
@@ -181,13 +207,26 @@ pub fn voice(speak_replies: bool) -> Voice {
     )
 }
 
-/// Hears a quiet 220 Hz tone for as long as it is open.
+/// What the microphone hears next, instead of the tone: sample rate, PCM16 mono.
+static HEARD: Mutex<Option<(u32, Vec<u8>)>> = Mutex::new(None);
+
+/// Hears the `mic` file, or a quiet 220 Hz tone for as long as it is open.
 struct Tone {
     opened: Instant,
 }
 
 impl MicDevice for Tone {
     fn close(&mut self) -> Recording {
+        if let Some((rate, data)) = HEARD.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            let seconds = data.len() as f64 / 2.0 / f64::from(rate.max(1));
+            emit("mic-closed", json!({ "seconds": seconds }));
+            return Recording {
+                data,
+                rate,
+                channels: 1,
+                kind: Kind::I16,
+            };
+        }
         let samples = (self.opened.elapsed().as_secs_f64() * f64::from(voice::SAMPLE_RATE)) as usize;
         let rate = f64::from(voice::SAMPLE_RATE);
         let data = (0..samples)

@@ -74,7 +74,7 @@ clean:
 CLIENTS := clients/Cargo.toml
 
 .PHONY: venv test-all test-brain test-protocol test-clients test-windows check-windows test-linux test-macos build-clients check-linux e2e-linux appimage-linux \
-	build-tray test-tray clippy-tray
+	build-tray test-tray bench-tray clippy-tray
 
 # The Windows backends type-check from any OS: `rustup target add
 # x86_64-pc-windows-msvc` for the pinned toolchain first (no linker needed).
@@ -159,6 +159,13 @@ test-tray:
 	$(QMLLINT) --max-warnings 0 -I "$${CARGO_TARGET_DIR:-clients/tray/target}/cxxqt/qml_modules" $(shell find clients/tray/qml -name '*.qml')
 	QT_QPA_PLATFORM=offscreen $(QMLTESTRUNNER) -input clients/tray/qml/tests
 	FREEFALL_PYTHON="$${FREEFALL_PYTHON:-$(shell test -x $(PY) && echo $(abspath $(PY)))}" cargo test --locked --manifest-path $(TRAY)
+
+# Measures the release build with stand-in models (no keys; about an hour, on an
+# otherwise idle machine) and rewrites clients/tray/BENCH.md and its raw rows.
+# BENCH_ARGS adds options: see clients/tray/scripts/bench.py --help.
+BENCH_ARGS ?=
+bench-tray: build-tray
+	"$${FREEFALL_PYTHON:-$(PY)}" clients/tray/scripts/bench.py --report clients/tray/BENCH.md $(BENCH_ARGS)
 
 clippy-tray:
 	cargo clippy --locked --manifest-path $(TRAY) --all-targets -- -D warnings
