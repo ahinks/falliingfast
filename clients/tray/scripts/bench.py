@@ -82,7 +82,7 @@ CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
 AIRGLIDE = "airglide"
 REQUESTS: list[dict] = [
     {"id": "ag-calc-add", "text": "open calculator and add 2 and 2", "expect": "model", "from": AIRGLIDE},
-    {"id": "ag-press-7", "text": "press 7", "expect": "none", "from": AIRGLIDE},
+    {"id": "ag-press-7", "text": "press 7", "expect": "check", "from": AIRGLIDE},
     {"id": "ag-two-apps", "text": "open safari and mail", "expect": "model", "from": AIRGLIDE},
     {"id": "ag-scroll", "text": "scroll down", "expect": "none", "from": AIRGLIDE},
     {"id": "ag-switch", "text": "switch to safari", "expect": "model", "from": AIRGLIDE},
@@ -104,8 +104,8 @@ REQUESTS: list[dict] = [
     {"id": "ff-percent", "text": "what is 15 percent of 80", "spoken": "What is 15 percent of 80?", "expect": "none"},
     {"id": "ff-pages", "text": "scroll up 2 pages", "expect": "none"},
     {"id": "ff-again", "text": "again", "expect": "none", "note": "repeats the scroll before it"},
-    {"id": "ff-open", "text": "open files", "expect": "none"},
-    {"id": "ff-type", "text": "type hello world", "expect": "none"},
+    {"id": "ff-open", "text": "open files", "expect": "check"},
+    {"id": "ff-type", "text": "type hello world", "expect": "check"},
     {
         "id": "ff-click",
         "text": "click",
@@ -380,6 +380,7 @@ class Brain:
             cmd, cwd=home, env=env, stdin=subprocess.DEVNULL, stdout=self.log, stderr=subprocess.STDOUT
         )
         if not wait_port(port, 30, self.proc):
+            self.close()
             raise SystemExit(f"the brain did not start: see {home / 'brain.log'}")
         self.pid = self.proc.pid
 
@@ -468,6 +469,10 @@ class Recorder:
         else:
             with contextlib.suppress(ValueError):
                 row["msg"] = json.loads(msg)
+                for data in (row["msg"], row["msg"].get("data")) if isinstance(row["msg"], dict) else ():
+                    if isinstance(data, dict):  # the owner handshake is nobody's data
+                        data.pop("owner_nonce", None)
+                        data.pop("owner_proof", None)
         self.rows.append(row)
 
     def close(self):
@@ -744,8 +749,12 @@ def system_run(args, run: int, kind: str, scratch: Path) -> dict:
     """One app start: ready time, idle cost, taps, frames, memory."""
     home = Path(tempfile.mkdtemp(prefix=f"sys-{kind}-{run}-", dir=scratch))
     comp = Compositor(kind, home)
-    # The demo task streams slowly here, so busy tasks last a few seconds.
-    brain = Brain(args.python, APP_PORT, home, extra_env={"FREEFALL_FAKE_CHUNK_MS": "250"})
+    try:
+        # The demo task streams slowly here, so busy tasks last a few seconds.
+        brain = Brain(args.python, APP_PORT, home, extra_env={"FREEFALL_FAKE_CHUNK_MS": "250"})
+    except BaseException:
+        comp.close()
+        raise
     out: dict = {"kind": "system", "platform": kind, "run": run, "at": now_utc(), "load_before": os.getloadavg()[0]}
     app = None
     try:
@@ -893,11 +902,19 @@ def run_request(app: App, brain_hear, req: dict, modality: str, aid=0, hold=None
         wall_ms=(finished["t_ms"] - began["t_ms"]) if finished and began else None,
     )
     declined = req["expect"] == "declined" and finished is not None and not usage
-    row["route"] = "declined" if declined else "no model" if usage.get("instant") else "model" if usage else "none"
+    row["route"] = (
+        "declined" if declined else instant_route(usage) if usage.get("instant") else "model" if usage else "none"
+    )
     row["meets_expectation"] = meets(row)
     ended_well = bool(finished) and (not row["failed"] or row["expect"] == "declined")
     row["success"] = ended_well and row["meets_expectation"]
     return row
+
+
+def instant_route(usage: dict) -> str:
+    """An instant command makes no planner call, but its press, typing or
+    `open` still goes through the safety check, which is a model call."""
+    return "check only" if any(n for k, n in calls_by_kind(usage).items() if k != "stt") else "no model"
 
 
 def calls_by_kind(usage: dict) -> dict:
@@ -920,6 +937,8 @@ def meets(row: dict) -> bool:
     model = {k: n for k, n in calls.items() if k != "stt"}
     if row["expect"] == "none":
         return bool(usage.get("instant")) and sum(model.values()) == 0
+    if row["expect"] == "check":  # none with the offline check, else the one safety call
+        return bool(usage.get("instant")) and set(k for k, n in model.items() if n) <= {"decider"}
     return model.get("planner", 0) >= 1
 
 
@@ -930,16 +949,16 @@ def request_runs(args, scratch: Path, path: dict, runs: int, record: bool, stub_
         home = Path(tempfile.mkdtemp(prefix=f"req-{path['id']}-{run}-", dir=scratch))
         comp = Compositor(args.platform, home)
         stub = Stub(stub_rows) if stub_rows is not None else None
-        brain = model = None
-        if stub is None:
-            env = dict(path.get("env") or {})
-            if path.get("script"):
-                model = StubModel(path["script"])
-                env["FREEFALL_OPENAI_COMPATIBLE_BASE_URL"] = model.url
-            brain = Brain(args.python, BRAIN_PORT, home, provider=path["provider"], extra_env=env)
-        rec = Recorder(APP_PORT, upstream=BRAIN_PORT, stub=stub)
-        app = App(args.app, home, comp, settings=DEMO_SETTINGS)
+        brain = model = rec = app = None
         try:
+            if stub is None:
+                env = dict(path.get("env") or {})
+                if path.get("script"):
+                    model = StubModel(path["script"])
+                    env["FREEFALL_OPENAI_COMPATIBLE_BASE_URL"] = model.url
+                brain = Brain(args.python, BRAIN_PORT, home, provider=path["provider"], extra_env=env)
+            rec = Recorder(APP_PORT, upstream=BRAIN_PORT, stub=stub)
+            app = App(args.app, home, comp, settings=DEMO_SETTINGS)
             if not app.wait(ev_is("connected", aid=0), 30):
                 rows.append({"path": path["id"], "run": run, "error": "never connected"})
                 continue
@@ -964,8 +983,10 @@ def request_runs(args, scratch: Path, path: dict, runs: int, record: bool, stub_
                     row.update(path=path["id"], run=run, replay=stub is not None)
                     rows.append(row)
         finally:
-            app.close()
-            rec.close()
+            if app:
+                app.close()
+            if rec:
+                rec.close()
             if brain:
                 brain.close()
             if model:
@@ -1142,6 +1163,19 @@ def kinds_text(rows) -> str:
     return ", ".join(f"{k} {fmt(median(v), '', 1)}" for k, v in sorted(calls.items()))
 
 
+def coverage(rows, has) -> tuple[int, str]:
+    """How many requests reported a number, and what the average must say: a
+    request that reported nothing is unknown, not zero, and one with an
+    uncounted call (`partial`) makes the average a lower bound."""
+    got = [u for r in rows if has(u := r.get("usage") or {})]
+    notes = []
+    if len(got) < len(rows):
+        notes.append(f"{len(got)} of {len(rows)} requests reported it")
+    if short := sum(bool(u.get("partial")) for u in got):
+        notes.append(f"at least: {short} had a call that reported no usage")
+    return len(got), f" ({'; '.join(notes)})" if notes else ""
+
+
 def tokens_text(rows) -> str:
     sums: dict[str, int] = {}
     reported = False
@@ -1153,7 +1187,10 @@ def tokens_text(rows) -> str:
                     sums[f"{k} {f.split('_')[0]}"] = sums.get(f"{k} {f.split('_')[0]}", 0) + v[f]
     if not reported:
         return "not reported"
-    return ", ".join(f"{k} {v / len(rows):.0f}" for k, v in sorted(sums.items()))
+    n, note = coverage(
+        rows, lambda u: any(v.get("input_tokens") is not None for v in (u.get("by_kind") or {}).values())
+    )
+    return ", ".join(f"{k} {v / n:.0f}" for k, v in sorted(sums.items())) + note
 
 
 def images_text(rows) -> str:
@@ -1169,7 +1206,10 @@ def images_text(rows) -> str:
 def cost_text(rows) -> str:
     costs = [(r.get("usage") or {}).get("cost_usd") for r in rows]
     costs = [c for c in costs if c is not None]
-    return f"${sum(costs) / len(rows):.4f} per request" if costs else "not reported"
+    if not costs:
+        return "not reported"
+    n, note = coverage(rows, lambda u: u.get("cost_usd") is not None)
+    return f"${sum(costs) / n:.4f} per request{note}"
 
 
 def audio_text(rows) -> str:
@@ -1212,6 +1252,7 @@ def savings(w, rows) -> None:
     for modality, name in (("text", "Typed"), ("voice", "Spoken")):
         sel = [r for r in first if r["modality"] == modality]
         free = [r for r in sel if r["route"] == "no model"]
+        checked = [r for r in sel if r["route"] == "check only"]
         paid = [r for r in sel if r["route"] == "model"]
         if not free or not paid:
             continue
@@ -1219,10 +1260,17 @@ def savings(w, rows) -> None:
         shots = median([r["usage"].get("images") or 0 for r in paid])
         w(
             f"- {name}: {len(free)} of {len(sel)} requests ran with no planner, safety or pointer call and sent no "
-            f"screenshot; the requests that went to the planner made {calls:g} calls with {shots:g} screenshots "
+            f"screenshot, and {len(checked)} more (a press, typing, opening an app) with the safety check alone, one call "
+            f"with one screenshot; the requests that went to the planner made {calls:g} calls with {shots:g} screenshots "
             "(median)."
             + (" Each spoken request costs one speech-to-text call either way." if modality == "voice" else "")
         )
+    w("")
+    w(
+        "The planner's number of calls comes from scripted stand-ins: the paths run different scripts, so do not compare "
+        "3 calls on one path with 4 on another, and stand-ins answer at once, so their wall time is the app's and the "
+        "brain's own, not a model's."
+    )
     w("")
     w("The share depends on the set, which was chosen to cover both routes; it is not a forecast of anyone's day.")
     w("")
@@ -1314,7 +1362,9 @@ def report(args, info, system, req_rows, replay_rows, notes) -> str:
     if system:
         w("## Efficiency budgets")
         w("")
-        w("Median of the runs (min to max, n samples); every sample is in the raw rows, failures included.")
+        w(
+            "Median of the runs (min to max, n samples); every sample is in the raw rows. A run whose step timed out has no sample for it."
+        )
         w("")
         w("| Measure | Budget | " + " | ".join(sorted({s["platform"] for s in system})) + " |")
         plats = sorted({s["platform"] for s in system})
@@ -1388,8 +1438,9 @@ def report(args, info, system, req_rows, replay_rows, notes) -> str:
             w(
                 "- sway runs here have no graphics card: Mesa draws in software (llvmpipe), so the driver's compiler and "
                 "its buffers count as the app's memory. `sway-no-gl` is the same app and compositor with Qt drawing "
-                "without OpenGL; the difference between the two columns is that driver. A desktop with a graphics card "
-                "uses another driver, whose share only a run there can tell. The first tap ever also "
+                "without OpenGL, so the difference between the two columns is the driver plus Qt's own GPU drawing (its shaders "
+                "and textures), not the driver alone. A desktop with a graphics card uses another driver, and only a run "
+                "there can tell its share. The first tap ever also "
                 "compiles every shader on the processor here; Qt and Mesa keep the result on disk, so later starts "
                 "do not repeat it."
             )
@@ -1400,7 +1451,7 @@ def report(args, info, system, req_rows, replay_rows, notes) -> str:
         w("")
         w(
             f"{len(REQUESTS)} requests, run once typed and once spoken per run ({args.runs} runs). "
-            "Each request declares what it may cost (no model, or the planner); spoken requests go through the "
+            "Each request declares what it may cost (no model, the safety check alone, or the planner); spoken requests go through the "
             "app's push to talk ("
             + (
                 "stand-in microphone and speech to text"
@@ -1423,15 +1474,16 @@ def report(args, info, system, req_rows, replay_rows, notes) -> str:
             prow = [r for r in rows if r["path"] == path["id"]]
             if not prow:
                 continue
-            for route in ("no model", "model"):
+            for route in ("no model", "check only", "model"):
                 for modality in ("text", "voice"):
                     sel = [r for r in prow if r["modality"] == modality and r["route"] == route]
                     if not sel:
                         continue
                     ok = sum(r["success"] for r in sel)
-                    label = (
-                        f"instant or workflow, no model ({path['id']} runs)" if route == "no model" else path["label"]
-                    )
+                    label = {
+                        "no model": f"instant or workflow, no model ({path['id']} runs)",
+                        "check only": f"instant, safety check only ({path['id']} runs)",
+                    }.get(route, path["label"])
                     w(
                         f"| {label} | {'spoken' if modality == 'voice' else 'typed'} | {len(sel)} | {kinds_text(sel)} | "
                         f"{tokens_text(sel)} | {images_text(sel)} | {cost_text(sel)} | {audio_text(sel)} | "
@@ -1526,14 +1578,14 @@ def report(args, info, system, req_rows, replay_rows, notes) -> str:
     w("```")
     w("")
     w(
-        "It needs `sway` for the headless Wayland runs (`--platforms offscreen` skips it), takes about an hour "
+        "It needs `sway` for the headless Wayland runs (`--platforms offscreen` skips it), takes about 35 minutes "
         "with the defaults (`--runs 5 --idle-s 60`), and leaves nothing behind but the report and its raw rows. "
         "`--skip system,requests,replay` leaves parts out; `--app` names another build."
     )
     w("")
     w("### On your machine, with your providers (`--real`)")
     w("")
-    w("1. Quit Freefall (the benchmark needs port 8765 for its own app and brain).")
+    w("1. Quit Falling Fast (the benchmark needs port 8765 for its own app and brain).")
     w(
         "2. Pick the path to measure in Settings (provider, and the pointer: Off, a Dexter server, or the local "
         "pointer), and save the provider's key there as usual. The benchmark reads your Settings as they are."
@@ -1672,12 +1724,23 @@ def speech(req: dict, folder: Path, own: str | None) -> tuple[int, Path] | None:
     return rate, raw
 
 
-def real_runs(args, scratch: Path) -> tuple[list, list]:
+def pointer_named(settings: str) -> bool:
+    """Whether the owner's Settings name something that finds the clicks."""
+    import tomllib
+
+    s = tomllib.loads(settings)
+    if str(s.get("pointer", "Auto")).lower() == "off":
+        return False
+    return bool(s.get("dexter_servers") or s.get("local_pointer"))
+
+
+def real_runs(args, scratch: Path, notes: list) -> tuple[list, list]:
     if port_open(APP_PORT):
-        raise SystemExit(f"Port {APP_PORT} is in use: quit Freefall (and any brain) first.")
+        raise SystemExit(f"Port {APP_PORT} is in use: quit Falling Fast (and any brain) first.")
     rows, streams = [], []
     settings = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "freefall" / "tray.toml"
     text = settings.read_text() if settings.exists() else ""
+    pointer = pointer_named(text)
     for run in range(1, args.runs + 1):
         home = Path(tempfile.mkdtemp(prefix=f"real-{run}-", dir=scratch))
         rec_file = home / "streams.jsonl"
@@ -1688,12 +1751,17 @@ def real_runs(args, scratch: Path) -> tuple[list, list]:
         comp = Compositor(args.platform, home)
         # The owner's Settings; the keyring is the session's own (HOME stays theirs).
         app = App(args.app, home, comp, settings=text, extra_env={"FREEFALL_BRAIN_CMD": cmd, "HOME": str(Path.home())})
+        saved = False
         try:
             if not app.wait(ev_is("connected", aid=0), 60):
                 why = (home / "app.log").read_text().strip().splitlines()[-1:]
                 raise SystemExit("the app never connected to its brain: " + (why[0] if why else "it said nothing"))
+            if pointer:  # the pointer lane needs a chosen app
+                app.send("private 1")
+                time.sleep(1)
             for setup in SETUP:
                 run_request(app, lambda _w: None, {"id": "setup", "text": setup, "expect": "none"}, "text")
+            saved = True
             for req in REQUESTS:
                 row = run_request(app, lambda _w: None, req, "text")
                 row.update(path="real", run=run)
@@ -1708,10 +1776,25 @@ def real_runs(args, scratch: Path) -> tuple[list, list]:
                 row.update(path="real", run=run, heard=(row.get("title") or ""))
                 rows.append(row)
         finally:
+            if saved:  # HOME is the owner's: leave their workflows as they were
+                run_request(
+                    app,
+                    lambda _w: None,
+                    {"id": "cleanup", "text": "delete workflow bench-scroll", "expect": "none"},
+                    "text",
+                )
             app.close()
             comp.close()
         with contextlib.suppress(OSError):
             streams.extend(json.loads(line) for line in rec_file.read_text().splitlines() if line.strip())
+    if pointer and not any(calls_by_kind(r["usage"]).get("pointer") for r in rows):
+        why = (
+            "Your Settings name a pointer, but no request called it: these numbers are the planner alone. Check that its "
+            "server answers, then run again."
+        )
+        notes.append(why)
+        print(why, file=sys.stderr)
+        args.incomplete = True
     return rows, streams
 
 
@@ -1759,13 +1842,12 @@ def main(argv=None) -> int:
     system, req_rows, replay_rows, notes = [], [], [], []
     size = args.app.stat().st_size
     notes.append(
-        f"Binary size: {size / 1e6:.1f} MB ({args.build} build, `{args.app.name}`). Installed size: not "
-        "measured here, the package (Task 15) is not built yet."
+        f"Binary size: {size / 1e6:.1f} MB ({args.build} build, `{args.app.name}`). Installed size: not measured here."
     )
     raw.append({"kind": "binary", "path": shown(args.app), "bytes": size, "build": args.build})
     if args.real:
         args.platform = "offscreen" if args.platform == "sway" else args.platform
-        req_rows, streams = real_runs(args, scratch)
+        req_rows, streams = real_runs(args, scratch, notes)
         raw += [dict(r, kind="request") for r in req_rows] + [dict(s, kind="stream") for s in streams]
         global PATHS
         PATHS = [{"id": "real", "label": "your Settings (provider and pointer)"}]
@@ -1803,7 +1885,7 @@ def main(argv=None) -> int:
         print(f"logs kept in {scratch}", file=sys.stderr)
     else:
         shutil.rmtree(scratch, ignore_errors=True)
-    return 0
+    return 1 if getattr(args, "incomplete", False) else 0
 
 
 if __name__ == "__main__":
