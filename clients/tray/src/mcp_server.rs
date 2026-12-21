@@ -70,7 +70,7 @@ pub fn installed_freefall() -> Vec<String> {
     }
 }
 
-/// The README's block for `client` ("Use it from other agents (MCP)"), with
+/// The manual's block for `client` ("Use it from other agents (MCP)"), with
 /// the installed command line in place of the bare `freefall`.
 pub fn snippet(client: McpClient, freefall: &[String]) -> String {
     let (program, leading) = freefall.split_first().map_or(("freefall", &[][..]), |(p, l)| (p, l));
@@ -205,10 +205,12 @@ mod tests {
         assert_ne!(a, b);
     }
 
-    /// The README's code block that follows `heading`, minus its fences.
-    fn readme_block(after: &str) -> String {
-        let readme = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md")).unwrap();
-        let rest = &readme[readme.find("## Use it from other agents (MCP)").unwrap()..];
+    /// The manual's code block that follows `heading`, minus its fences.
+    fn manual_block(after: &str) -> String {
+        let manual =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/freefall-manual.md"))
+                .unwrap();
+        let rest = &manual[manual.find("## Use it from other agents (MCP)").unwrap()..];
         let rest = &rest[rest.find(after).unwrap()..];
         let start = rest.find("```").unwrap();
         let rest = &rest[start..];
@@ -217,19 +219,19 @@ mod tests {
     }
 
     #[test]
-    fn snippets_match_the_readme_with_the_installed_path() {
+    fn snippets_match_the_manual_with_the_installed_path() {
         let path = &line(&["/usr/bin/freefall"]);
         assert_eq!(
             snippet(McpClient::ClaudeCode, path),
-            readme_block("Claude Code:").replace("-- freefall mcp", "-- /usr/bin/freefall mcp")
+            manual_block("Claude Code:").replace("-- freefall mcp", "-- /usr/bin/freefall mcp")
         );
         assert_eq!(
             snippet(McpClient::Codex, path),
-            readme_block("Codex (").replace("command = \"freefall\"", "command = \"/usr/bin/freefall\"")
+            manual_block("Codex (").replace("command = \"freefall\"", "command = \"/usr/bin/freefall\"")
         );
         assert_eq!(
             snippet(McpClient::Cursor, path),
-            readme_block("Cursor (").replace("\"command\": \"freefall\"", "\"command\": \"/usr/bin/freefall\"")
+            manual_block("Cursor (").replace("\"command\": \"freefall\"", "\"command\": \"/usr/bin/freefall\"")
         );
     }
 

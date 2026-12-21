@@ -189,7 +189,7 @@ def test_stopping_a_task_freezes_its_elapsed_time(monkeypatch):
                     if event["type"] == "task.updated" and event["data"]["state"] == "active":
                         break
             task_id = event["data"]["task_id"]
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.1)  # Windows' clock ticks every 16 ms: well over the 50 asserted
             await send(ws, "task.dismiss", task_id=task_id)
             stopped = await finished(ws)
             s = ws.brain_session
