@@ -699,6 +699,13 @@ DEMO_SETTINGS = 'provider = "Demo"\n'
 
 
 SETTLE_S = 12
+# What the plan allows, checked against the medians (tests/idle.rs keeps the idle ones).
+BUDGETS = [
+    ("idle CPU", "app_cpu_pct", 1, "%"),
+    ("memory with three assistants busy", "app_rss_busy_mb", 200, "MB"),
+    ("first tap after a start", "tap_after_start_ms", 150, "ms"),
+    ("first tap ever", "tap_first_ever_ms", 150, "ms"),
+]
 
 
 def memory(pid: int) -> dict:
@@ -1112,6 +1119,7 @@ def screenspot(args) -> int:
         "p50_ms": ms[len(ms) // 2] if ms else None,
         "p95_ms": ms[min(len(ms) - 1, int(len(ms) * 0.95))] if ms else None,
         "dataset": f"{SCREENSPOT_REPO}@{SCREENSPOT_REV[:7]} (Apache-2.0)",
+        "commit": machine()["commit"],
         "date": now_utc(),
     }
     print(json.dumps({"summary": summary}), flush=True)
@@ -1168,6 +1176,32 @@ def audio_text(rows) -> str:
     secs = [((r.get("usage") or {}).get("by_kind") or {}).get("stt", {}).get("audio_s") for r in rows]
     secs = [s for s in secs if s is not None]
     return f"{median(secs):.1f} s" if secs else "-"
+
+
+def misses(w, rows) -> None:
+    """Every request that did not succeed, with what the brain said."""
+    found: dict[tuple, int] = {}
+    for r in rows:
+        if not r["success"]:
+            why = (r.get("verdict") or {}).get("reason") or r.get("refusal") or f"ended {r.get('state') or 'nowhere'}"
+            if not r["meets_expectation"]:
+                why += "; its calls were not the declared ones"
+            key = (r["path"], r["text"], "spoken" if r["modality"] == "voice" else "typed", why)
+            found[key] = found.get(key, 0) + 1
+    if not found:
+        w("Every request succeeded.")
+    else:
+        w("Requests that did not succeed:")
+        w("")
+        for (path, text, how, why), n in found.items():
+            w(f"- {path} runs, `{text}` {how}, {n} times: {why}.")
+        if any(p == "pointer" for p, *_ in found):
+            w("")
+            w(
+                "The pointer runs are in Private mode (the pointer lane needs a chosen app), where opening another app is "
+                "refused on purpose; it still counts as a miss here."
+            )
+    w("")
 
 
 def savings(w, rows) -> None:
@@ -1331,6 +1365,14 @@ def report(args, info, system, req_rows, replay_rows, notes) -> str:
                 "D-Bus library, which wakes every 500 ms while it waits for work."
             )
         memory_note(w, system)
+        over = [
+            f"{label} ({p}: {median(vals):.0f} {unit}, budget {limit})"
+            for label, key, limit, unit in BUDGETS
+            for p in plats
+            for vals in [[s[key] for s in system if s["platform"] == p and s.get(key) is not None]]
+            if vals and median(vals) >= limit
+        ]
+        w(f"- **Over budget here:** {'; '.join(over) or 'nothing'}." + (" Why is below." if over else ""))
         load = [s["load_before"] for s in system]
         w(
             f"- Load average (1 min) before each run: median {median(load):.1f}, {min(load):.1f} to {max(load):.1f} on "
@@ -1368,7 +1410,9 @@ def report(args, info, system, req_rows, replay_rows, notes) -> str:
             + "), carry their transcript, and must count "
             "exactly one speech-to-text call. Per request: median model calls by kind, tokens by kind, "
             "screenshots, cost, wall time (typed: request sent to task over; spoken: key let go to task over), "
-            "and success (the task ended without failing and its calls matched what it declares)."
+            "and success (the task ended without failing and its calls matched what it declares). Six requests are "
+            "from Airglide's comparison of ten spoken ones; the other four are not published, so the results cannot be "
+            "set against its totals."
         )
         w("")
         w(
@@ -1407,6 +1451,7 @@ def report(args, info, system, req_rows, replay_rows, notes) -> str:
         for path in NOT_RUN:
             w(f"| {path['label']} | typed and spoken | not run | {path['why']} | | | | | | |")
         w("")
+        misses(w, rows)
         savings(w, rows)
         prompts(w, rows)
         w(f"### Per request ({PATHS[0]['label']}, all runs)")
@@ -1536,8 +1581,8 @@ def screenspot_section(w, rows) -> None:
         "n; frames sent as the brain sends them (JPEG q80, long edge at most 1280 px). Latency is one pointer call."
     )
     w("")
-    w("| Pointer | Split | Items | Hits | Hit rate | p50 ms | p95 ms | Dataset | Date |")
-    w("|---|---|---:|---:|---:|---:|---:|---|---|")
+    w("| Pointer | Split | Items | Hits | Hit rate | p50 ms | p95 ms | Dataset | Date | Commit |")
+    w("|---|---|---:|---:|---:|---:|---:|---|---|---|")
     for s in summaries:
         rate = f"{s['hit_rate'] * 100:.0f}%" if s.get("hit_rate") is not None else "n/a"
         label = s["pointer"]
@@ -1545,7 +1590,7 @@ def screenspot_section(w, rows) -> None:
             label = "screen centre (harness check, not a pointer)"
         w(
             f"| {label} | {s['split']} (every {s['every']} of {s['of']}) | {s['items']} | {s['hits']} | {rate} | "
-            f"{fmt(s.get('p50_ms'), '', 0)} | {fmt(s.get('p95_ms'), '', 0)} | {s['dataset']} | {s['date']} |"
+            f"{fmt(s.get('p50_ms'), '', 0)} | {fmt(s.get('p95_ms'), '', 0)} | {s['dataset']} | {s['date']} | {s.get('commit', 'not recorded')} |"
         )
     w("")
     w("Dexter-1 and the local one-shot pointer: not run here (no server and no vision model in this sandbox).")
@@ -1750,7 +1795,7 @@ def main(argv=None) -> int:
         raw += [dict(r, kind="screenspot") for r in rows]
         args.screenspot_rows = rows
     for r in raw:  # each number carries the commit it was measured on
-        r["commit"] = info["commit"]
+        r.setdefault("commit", "not recorded" if r.get("kind") == "screenspot" else info["commit"])
     Path(args.raw).write_text("\n".join(json.dumps(r, default=str) for r in raw) + "\n")
     Path(args.report).write_text(report(args, info, system, req_rows, replay_rows, notes))
     print(f"wrote {args.report} and {args.raw}", file=sys.stderr)
