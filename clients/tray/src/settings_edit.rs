@@ -76,7 +76,8 @@ enum McpState {
 /// What the window knows between edits.
 pub struct SettingsController {
     secrets: Secrets,
-    freefall: PathBuf,
+    /// The command line that `mcp` follows.
+    freefall: Vec<String>,
     mcp_port: u16,
     mcp: Option<McpServer>,
     mcp_state: McpState,
@@ -118,7 +119,7 @@ impl SettingsController {
 
     /// Another `freefall` command and port (tests).
     pub fn with_mcp(mut self, freefall: PathBuf, port: u16) -> Self {
-        self.freefall = freefall;
+        self.freefall = vec![freefall.display().to_string()];
         self.mcp_port = port;
         self
     }
@@ -608,7 +609,7 @@ impl SettingsController {
 /// What the thread that starts the HTTP server needs.
 pub struct McpJob {
     secrets: Secrets,
-    freefall: PathBuf,
+    freefall: Vec<String>,
     port: u16,
     fresh_token: bool,
 }

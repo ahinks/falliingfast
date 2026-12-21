@@ -8,7 +8,6 @@
 
 use std::fmt;
 use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -57,39 +56,43 @@ pub fn new_token() -> String {
     try_new_token().expect("the OS random source")
 }
 
-/// The installed `freefall` command: `/usr/bin/freefall`, or `bin\freefall.exe`
-/// next to the app on Windows.
-pub fn installed_freefall() -> PathBuf {
+/// The installed command line that `mcp` follows: `/usr/bin/freefall`. On
+/// Windows it is the bundled Python itself, not `bin\freefall.cmd`: many MCP
+/// clients cannot start a batch file.
+pub fn installed_freefall() -> Vec<String> {
     if cfg!(windows) {
-        std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|d| d.join("bin").join("freefall.exe")))
-            .unwrap_or_else(|| PathBuf::from("freefall.exe"))
+        let python = crate::brain::bundled_python().display().to_string();
+        [python.as_str(), "-I", "-B", "-m", "freefall.cli"]
+            .map(str::to_owned)
+            .to_vec()
     } else {
-        PathBuf::from("/usr/bin/freefall")
+        vec!["/usr/bin/freefall".into()]
     }
 }
 
 /// The README's block for `client` ("Use it from other agents (MCP)"), with
-/// the installed `freefall` path in place of the bare command.
-pub fn snippet(client: McpClient, freefall: &Path) -> String {
-    let path = freefall.display().to_string();
+/// the installed command line in place of the bare `freefall`.
+pub fn snippet(client: McpClient, freefall: &[String]) -> String {
+    let (program, leading) = freefall.split_first().map_or(("freefall", &[][..]), |(p, l)| (p, l));
+    let command = serde_json::to_string(program).unwrap_or_default();
+    let args: Vec<&str> = leading.iter().map(String::as_str).chain(["mcp"]).collect();
+    let list = args
+        .iter()
+        .map(|a| serde_json::to_string(a).unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join(", ");
     match client {
         McpClient::ClaudeCode => {
-            let command = if path.contains(char::is_whitespace) || path.contains('"') {
-                format!("\"{}\"", path.replace('"', "\\\""))
+            let program = if program.contains(char::is_whitespace) || program.contains('"') {
+                format!("\"{}\"", program.replace('"', "\\\""))
             } else {
-                path
+                program.to_owned()
             };
-            format!("claude mcp add freefall -- {command} mcp")
+            format!("claude mcp add freefall -- {program} {}", args.join(" "))
         }
-        McpClient::Codex => {
-            let command = serde_json::to_string(&path).unwrap_or_default();
-            format!("[mcp_servers.freefall]\ncommand = {command}\nargs = [\"mcp\"]")
-        }
+        McpClient::Codex => format!("[mcp_servers.freefall]\ncommand = {command}\nargs = [{list}]"),
         McpClient::Cursor => {
-            let command = serde_json::to_string(&path).unwrap_or_default();
-            format!("{{ \"mcpServers\": {{ \"freefall\": {{ \"command\": {command}, \"args\": [\"mcp\"] }} }} }}")
+            format!("{{ \"mcpServers\": {{ \"freefall\": {{ \"command\": {command}, \"args\": [{list}] }} }} }}")
         }
     }
 }
@@ -106,24 +109,28 @@ pub struct McpServer {
 impl McpServer {
     /// Starts the server on port 8766 and waits (up to 15 s) until it
     /// listens: off the GUI thread.
-    pub fn start(freefall: &Path, token: &str) -> Result<McpServer, McpError> {
+    pub fn start(freefall: &[String], token: &str) -> Result<McpServer, McpError> {
         Self::start_on(freefall, token, PORT)
     }
 
     /// As `start`, on another port (tests).
-    pub fn start_on(freefall: &Path, token: &str, port: u16) -> Result<McpServer, McpError> {
+    pub fn start_on(freefall: &[String], token: &str, port: u16) -> Result<McpServer, McpError> {
         // Loopback only: the address is fixed here, not taken from a setting.
         match TcpListener::bind(("127.0.0.1", port)) {
             Ok(free) => drop(free),
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => return Err(McpError::PortInUse(port)),
             Err(e) => return Err(McpError::Failed(format!("Could not use port {port}: {e}"))),
         }
-        let mut cmd = Command::new(freefall);
+        let (program, leading) = freefall
+            .split_first()
+            .ok_or_else(|| McpError::Failed("Could not find the freefall command. Reinstall Freefall.".into()))?;
+        let mut cmd = Command::new(program);
         // The user's shell must not steer the server the app starts.
         for name in crate::settings::MANAGED_ENV {
             cmd.env_remove(name);
         }
-        cmd.args(["mcp", "--http", &format!("127.0.0.1:{port}")])
+        cmd.args(leading)
+            .args(["mcp", "--http", &format!("127.0.0.1:{port}")])
             .env("FREEFALL_MCP_TOKEN", token)
             .env("FREEFALL_EXIT_WITH_APP", "1")
             .stdin(Stdio::piped())
@@ -186,6 +193,7 @@ impl Drop for McpServer {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn token_is_64_hex_and_differs_each_time() {
@@ -210,7 +218,7 @@ mod tests {
 
     #[test]
     fn snippets_match_the_readme_with_the_installed_path() {
-        let path = Path::new("/usr/bin/freefall");
+        let path = &line(&["/usr/bin/freefall"]);
         assert_eq!(
             snippet(McpClient::ClaudeCode, path),
             readme_block("Claude Code:").replace("-- freefall mcp", "-- /usr/bin/freefall mcp")
@@ -227,19 +235,25 @@ mod tests {
 
     #[test]
     fn a_windows_path_is_quoted_and_escaped_for_each_client() {
-        let path = Path::new(r"C:\Program Files\Freefall\bin\freefall.exe");
+        let python = r"C:\Program Files\Freefall\brain\python\python.exe";
+        let command = &line(&[python, "-I", "-B", "-m", "freefall.cli"]);
         assert_eq!(
-            snippet(McpClient::ClaudeCode, path),
-            r#"claude mcp add freefall -- "C:\Program Files\Freefall\bin\freefall.exe" mcp"#
+            snippet(McpClient::ClaudeCode, command),
+            format!(r#"claude mcp add freefall -- "{python}" -I -B -m freefall.cli mcp"#)
         );
-        assert!(
-            snippet(McpClient::Codex, path).contains(r#"command = "C:\\Program Files\\Freefall\\bin\\freefall.exe""#)
-        );
-        let cursor: serde_json::Value = serde_json::from_str(&snippet(McpClient::Cursor, path)).unwrap();
-        assert_eq!(
-            cursor["mcpServers"]["freefall"]["command"],
-            r"C:\Program Files\Freefall\bin\freefall.exe"
-        );
+        let codex: toml::Value = toml::from_str(&snippet(McpClient::Codex, command)).unwrap();
+        let cursor: serde_json::Value = serde_json::from_str(&snippet(McpClient::Cursor, command)).unwrap();
+        let args = ["-I", "-B", "-m", "freefall.cli", "mcp"];
+        let codex = &codex["mcp_servers"]["freefall"];
+        assert_eq!(codex["command"].as_str(), Some(python));
+        assert_eq!(codex["args"], toml::Value::from(args.to_vec()));
+        let cursor = &cursor["mcpServers"]["freefall"];
+        assert_eq!(cursor["command"], python);
+        assert_eq!(cursor["args"], serde_json::json!(args));
+    }
+
+    fn line(words: &[&str]) -> Vec<String> {
+        words.iter().map(|w| (*w).to_owned()).collect()
     }
 
     /// A stand-in for `freefall mcp --http HOST:PORT`: serves on that address,
@@ -278,6 +292,11 @@ while True:
         (dir, script)
     }
 
+    #[cfg(unix)]
+    fn command(script: &Path) -> Vec<String> {
+        vec![script.display().to_string()]
+    }
+
     fn free_port() -> u16 {
         TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
     }
@@ -297,7 +316,7 @@ while True:
     fn http_server_binds_loopback_only_and_needs_the_token() {
         let (dir, script) = fake("http");
         let (port, token) = (free_port(), new_token());
-        let mut server = McpServer::start_on(&script, &token, port).expect("starts");
+        let mut server = McpServer::start_on(&command(&script), &token, port).expect("starts");
 
         assert_eq!(status(port, None), "HTTP/1.1 401 Unauthorized");
         assert_eq!(status(port, Some("Bearer wrong")), "HTTP/1.1 401 Unauthorized");
@@ -323,7 +342,7 @@ while True:
         let (dir, script) = fake("busy");
         let taken = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = taken.local_addr().unwrap().port();
-        let Err(error) = McpServer::start_on(&script, &new_token(), port) else {
+        let Err(error) = McpServer::start_on(&command(&script), &new_token(), port) else {
             panic!("a busy port must not start a server");
         };
         assert_eq!(error, McpError::PortInUse(port));
@@ -340,7 +359,7 @@ while True:
     fn stops_with_the_app() {
         let (dir, script) = fake("drop");
         let port = free_port();
-        let server = McpServer::start_on(&script, &new_token(), port).expect("starts");
+        let server = McpServer::start_on(&command(&script), &new_token(), port).expect("starts");
         assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
         drop(server); // what quitting does
         let end = Instant::now() + Duration::from_secs(5);
@@ -359,7 +378,7 @@ while True:
     fn the_server_leaves_when_the_tray_goes_without_stopping_it() {
         let (dir, script) = fake("crash");
         let port = free_port();
-        let mut server = McpServer::start_on(&script, &new_token(), port).expect("starts");
+        let mut server = McpServer::start_on(&command(&script), &new_token(), port).expect("starts");
         // A crash closes every handle the tray held: the child sees its stdin end.
         drop(server.stdin.take());
         let end = Instant::now() + Duration::from_secs(5);
@@ -373,7 +392,7 @@ while True:
 
     #[test]
     fn a_missing_command_says_so() {
-        let Err(error) = McpServer::start_on(Path::new("/nonexistent/freefall"), &new_token(), free_port()) else {
+        let Err(error) = McpServer::start_on(&line(&["/nonexistent/freefall"]), &new_token(), free_port()) else {
             panic!("no command, no server");
         };
         assert!(error.to_string().contains("Reinstall Freefall"), "{error}");

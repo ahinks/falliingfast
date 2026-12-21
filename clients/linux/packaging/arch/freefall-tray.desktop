@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Freefall
+GenericName=Computer-use agent
+Comment=Tell it what to do on screen, by voice or text; dry-run by default
+Exec=freefall-tray
+Icon=freefall
+Terminal=false
+StartupNotify=false
+Categories=Qt;Utility;
+Keywords=agent;assistant;automation;voice;

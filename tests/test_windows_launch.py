@@ -156,6 +156,14 @@ def test_client_subcommand_passes_through(env):
     assert calls(env["tmp"]) == [{"argv": ["--fake"], "brain_up": False}]
 
 
+def test_mcp_goes_to_the_brains_command_line(env):
+    """`freefall mcp` is the command the README gives other AIs."""
+    r = run(env, "mcp", "--help")
+    assert r.returncode == 0, r.stderr
+    assert "--http" in r.stdout
+    assert calls(env["tmp"]) == [], "not the client"
+
+
 def test_interrupt_stops_the_brain(env):
     p = subprocess.Popen(
         [sys.executable, str(LAUNCH), "--text", "long", "--sleep"],

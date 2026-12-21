@@ -1,5 +1,6 @@
-# Freefall for Arch Linux and CachyOS: the Linux client (X11 and Wayland,
-# PipeWire capture) and the brain on a pinned standalone CPython.
+# Freefall for Arch Linux and CachyOS: the tray app (Qt 6), the command line
+# client (X11 and Wayland, PipeWire capture) and the brain on a pinned
+# standalone CPython.
 #
 #   makepkg -si
 #
@@ -12,17 +13,22 @@ pkgname=freefall-git
 _pkgname=freefall
 pkgver=0.1.0.r0.g0000000
 pkgrel=1
-pkgdesc="Open-source voice-and-screen computer-use agent: Linux client and brain"
+pkgdesc="Open-source voice-and-screen computer-use agent: tray app, Linux client and brain"
 arch=('x86_64')
 url="https://github.com/ahinks/falliingfast"
 license=('MIT')
-depends=('glibc' 'gcc-libs' 'dbus' 'libpipewire' 'pipewire' 'xdg-desktop-portal' 'at-spi2-core' 'portaudio')
-makedepends=('git' 'cargo' 'clang')
+depends=('glibc' 'gcc-libs' 'dbus' 'libpipewire' 'pipewire' 'xdg-desktop-portal' 'at-spi2-core' 'portaudio'
+  'qt6-base' 'qt6-declarative' 'qt6-multimedia' 'qt6-speech' 'qt6-svg' 'layer-shell-qt' 'kwindowsystem' 'wayland')
+# qt6-shadertools compiles the glass's shaders; cxx-qt links with lld.
+makedepends=('git' 'cargo' 'clang' 'lld' 'qt6-shadertools')
 optdepends=(
   'xdg-desktop-portal-kde: Wayland capture, input and the stop shortcut on KDE Plasma (CachyOS default)'
   'xdg-desktop-portal-gnome: the same on GNOME'
   'xdg-desktop-portal-hyprland: the same on Hyprland'
   'xdg-desktop-portal-wlr: Wayland capture on sway and other wlroots compositors'
+  'uv: installs the Dexter pointer from the tray app'
+  'speech-dispatcher: spoken replies'
+  'org.freedesktop.secrets: keeps your keys (KWallet and GNOME Keyring provide it)'
 )
 provides=('freefall')
 conflicts=('freefall')
@@ -35,12 +41,14 @@ source=("$_pkgname::git+https://github.com/ahinks/falliingfast.git#branch=main"
         "$_py::https://github.com/astral-sh/python-build-standalone/releases/download/20261124/cpython-3.12.16%2B20261124-x86_64-unknown-linux-gnu-install_only.tar.gz"
         'freefall.sh'
         'freefall-brain.sh'
-        'freefall.desktop')
+        'freefall.desktop'
+        'freefall-tray.desktop')
 sha256sums=('SKIP'
             '6774c7f49ee21c1723f7ac91961a5bf9f3ee3ae6e4d82ff58bd358958b546461'
-            'b697cfcac4ec4d4910326f9080e4dfca9047f76b92aba3d5c6b683d06e3b996a'
+            'a78342e8c924d529489c0c32c44da10e5b7286d9010d3a3b83ee108deafd60eb'
             'db21b5034fbd3245c96a10258ac37049bf04416f9367b2fad69d334189bebe71'
-            'cb0a54f7d17ac342a3a33b805f7bd81907762bd18d404b520c151ef088704b15')
+            '43dec7a2651955a4525df041e79feadefdf1b05693c134a20d50e30e2a9e6a76'
+            '09b87dea1e9c29755946912ef3eed0afea6952eeacb0d1232b2b5a2fadc1c9c7')
 
 pkgver() {
   cd "$_pkgname"
@@ -52,7 +60,10 @@ pkgver() {
 prepare() {
   cd "$_pkgname/clients"
   export RUSTUP_TOOLCHAIN=stable
-  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+  local host
+  host=$(rustc -vV | sed -n 's/host: //p')
+  cargo fetch --locked --target "$host"
+  cargo fetch --locked --target "$host" --manifest-path tray/Cargo.toml
 }
 
 # build() and check() must agree exactly, or check() rebuilds the client over
@@ -63,6 +74,8 @@ _cargo_env() {
   # No build paths in the binary (panic locations): srcdir and cargo home remapped.
   # Idempotent: makepkg may run build() and check() in one shell.
   : "${_base_rustflags=${RUSTFLAGS:-}}"
+  : "${_base_cxxflags=${CXXFLAGS:-}}"
+  export CXXFLAGS="$_base_cxxflags -ffile-prefix-map=$srcdir=/build -ffile-prefix-map=${CARGO_HOME:-$HOME/.cargo}=/cargo"
   export RUSTFLAGS="$_base_rustflags --remap-path-prefix=$srcdir=/build --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
 }
 
@@ -70,6 +83,10 @@ build() {
   cd "$srcdir/$_pkgname/clients"
   _cargo_env
   cargo build --frozen --release -p freefall-linux --features freefall-linux/pipewire
+  # Fails without LayerShellQt or KWindowSystem instead of quietly losing the
+  # floating companion and the blur.
+  FREEFALL_REQUIRE_KDE=1 CARGO_TARGET_DIR=tray/target \
+    cargo build --frozen --release --manifest-path tray/Cargo.toml
 
   # The brain and its exact pins, wheels only, with the live microphone extra.
   # -B: no bytecode written here (it would carry srcdir); package() compiles it.
@@ -83,14 +100,18 @@ check() {
   _cargo_env
   # Same features as build(), or this rebuilds the client without PipeWire over it.
   cargo test --frozen --release -p freefall-linux -p freefall-client-core --features freefall-linux/pipewire
+  # Loads the whole UI offscreen: no brain, no display, no global keys.
+  QT_QPA_PLATFORM=offscreen tray/target/release/freefall-tray --self-test
 }
 
 package() {
   cd "$srcdir/$_pkgname"
   install -Dm755 clients/target/release/freefall-linux "$pkgdir/usr/bin/freefall-linux"
+  install -Dm755 clients/tray/target/release/freefall-tray "$pkgdir/usr/bin/freefall-tray"
   install -Dm755 "$srcdir/freefall.sh" "$pkgdir/usr/bin/freefall"
   install -Dm755 "$srcdir/freefall-brain.sh" "$pkgdir/usr/bin/freefall-brain"
   install -Dm644 "$srcdir/freefall.desktop" "$pkgdir/usr/share/applications/freefall.desktop"
+  install -Dm644 "$srcdir/freefall-tray.desktop" "$pkgdir/usr/share/applications/freefall-tray.desktop"
   install -Dm644 clients/linux/packaging/freefall.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/freefall.svg"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 

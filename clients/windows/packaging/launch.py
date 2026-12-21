@@ -6,6 +6,7 @@
                               an empty line
     freefall brain [flags]    only the brain (serve, loopback)
     freefall client [flags]   only the client
+    freefall mcp [flags]      the tools for other AIs (see the README)
 
 Client flags: freefall-windows --help. Dry-run is the default mode; full
 screen is the default capture, --private APP binds one app instead.
@@ -92,6 +93,8 @@ def main(argv: list[str]) -> int:
         return subprocess.call(brain_cmd(argv[1:]))
     if argv[:1] == ["client"]:
         return subprocess.call(client_cmd(argv[1:]))
+    if argv[:1] == ["mcp"]:
+        return subprocess.call([sys.executable, "-I", "-B", "-m", "freefall.cli", *argv])
     if "--help" in argv or "-h" in argv:
         return subprocess.call(client_cmd(argv))
 

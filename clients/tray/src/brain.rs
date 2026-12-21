@@ -12,7 +12,7 @@ use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -341,15 +341,26 @@ pub fn brain_command() -> Vec<String> {
 
 const NOT_INSTALLED: &str = "Freefall could not find its brain. Reinstall Freefall.";
 
-fn bundled_command() -> Vec<String> {
-    let python = if cfg!(windows) {
+/// Freefall's own Python: `/opt/freefall/python/bin/python3`, or on Windows
+/// `brain\python\python.exe` in the install folder.
+pub fn bundled_python() -> PathBuf {
+    if cfg!(windows) {
         std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|d| d.join("brain").join("python.exe")))
-            .map_or_else(|| "brain\\python.exe".into(), |p| p.display().to_string())
+            .map(|exe| python_for(&exe))
+            .unwrap_or_else(|_| PathBuf::from("python.exe"))
     } else {
-        "/opt/freefall/python/bin/python3".into()
-    };
+        PathBuf::from("/opt/freefall/python/bin/python3")
+    }
+}
+
+/// The MSI's layout: the app in `app\`, Python in `brain\python\` beside it.
+fn python_for(exe: &Path) -> PathBuf {
+    let install = exe.parent().and_then(Path::parent).unwrap_or(Path::new(""));
+    install.join("brain").join("python").join("python.exe")
+}
+
+fn bundled_command() -> Vec<String> {
+    let python = bundled_python().display().to_string();
     // -I: ignore the user's Python setup (it implies -E, so PYTHONUNBUFFERED is ignored too);
     // -B: no bytecode files; -u: keeps the log lines coming without delay.
     [python.as_str(), "-I", "-B", "-u", "-m", "freefall.cli"]
@@ -411,6 +422,16 @@ pub fn redact_text(text: &str, secrets: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn python_is_found_in_the_msi_layout() {
+        // <install>\app\freefall-tray.exe and <install>\brain\python\python.exe (build-msi.ps1).
+        let install = Path::new("Program Files").join("Freefall");
+        assert_eq!(
+            python_for(&install.join("app").join("freefall-tray.exe")),
+            install.join("brain").join("python").join("python.exe")
+        );
+    }
 
     #[test]
     fn redact_scrubs_values_and_token_shapes() {

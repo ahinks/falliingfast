@@ -15,6 +15,9 @@
 //! the sheen at its peak everywhere and the floor for a blurred desktop when
 //! asked (for `scripts/contrast.py`).
 
+// No console window behind the installed app; output still reaches a pipe or file.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use freefall_tray::launch::{self, Backends};
 use freefall_tray::{app, bench, platform, ui};
 

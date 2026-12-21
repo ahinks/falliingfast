@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=Freefall
+Name=Freefall (terminal)
 GenericName=Computer-use agent
 Comment=Tell it what to do on screen; dry-run by default
 Exec=freefall
