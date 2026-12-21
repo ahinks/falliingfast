@@ -59,7 +59,8 @@ pub struct Row {
     pub outcome: String,
     /// "8.2 s"; for speech alone, its audio: "4.2 s of audio".
     pub time: String,
-    /// "3 model calls", "No model".
+    /// "3 model calls", "No model", "1 safety check" (an instant command whose
+    /// click, press, typing or opening the hosted safety check looked at first).
     pub calls: String,
     /// "5,200 tokens in (4,000 cached), 310 out", "at least ...".
     pub tokens: String,
@@ -179,7 +180,7 @@ pub fn verdict_words(v: &Verdict) -> (String, &'static str) {
     }
 }
 
-/// Whether the latest task ran without a model (the card's Instant badge).
+/// Whether no model planned the latest task (the card's Instant badge).
 pub fn instant(usage: Option<&TaskUsage>) -> bool {
     usage.is_some_and(|u| u.instant)
 }
@@ -241,8 +242,18 @@ fn row(e: &Entry) -> Row {
     }
     r.scope = scope_text(&u.scope);
     let at_least = if u.partial { "at least " } else { "" };
+    let checks: u64 = u
+        .by_kind
+        .iter()
+        .filter(|(k, _)| k.as_str() != "stt")
+        .map(|(_, v)| u64::from(v.calls))
+        .sum();
     r.calls = if u.instant {
-        "No model".into()
+        match checks {
+            0 => "No model".into(),
+            1 => "1 safety check".into(),
+            n => format!("{n} safety checks"),
+        }
     } else {
         calls_text(u.model_calls)
     };
@@ -595,6 +606,14 @@ mod tests {
         a.push(A, &update(2, "done", Some(instant)));
         let row = &a.rows()[0];
         assert_eq!((row.modality, row.calls.as_str()), ("Text", "No model"));
+        // The hosted safety check read the screen first: that is a model call.
+        let checked: TaskUsage = serde_json::from_value(json!({
+            "model_calls": 2, "elapsed_ms": 900, "instant": true, "modality": "voice", "scope": ["decider", "stt"],
+            "images": 1, "by_kind": {"decider": {"calls": 1, "images": 1}, "stt": {"calls": 1, "audio_s": 1.0}}
+        }))
+        .unwrap();
+        a.push(A, &update(3, "done", Some(checked)));
+        assert_eq!(a.rows()[0].calls, "1 safety check");
     }
 
     #[test]

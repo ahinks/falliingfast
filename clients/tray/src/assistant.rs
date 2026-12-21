@@ -35,7 +35,7 @@ use freefall_client_core::{Client, ClientConfig};
 use crate::brain::BrainUrl;
 use crate::capture::{SharedCapture, next_tick};
 use crate::coordinator::{AssistantId, AssistantState, Coordinator};
-use crate::lease::{Lease, LeasedInput, SharedInput};
+use crate::lease::{Lease, LeasedAccessibility, LeasedInput, SharedInput};
 use crate::overlay::{self, Mark};
 use crate::takeover;
 
@@ -112,7 +112,8 @@ pub type Notify = Arc<dyn Fn() + Send + Sync>;
 pub type TookOver = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// The usual backends: the shared capture stream, the shared OS input behind
-/// the lease, and the assistant's own accessibility and process probe.
+/// the lease, the assistant's own accessibility (acting behind the lease as
+/// well) and its process probe.
 pub fn leased_backends(
     id: AssistantId,
     capture: Arc<SharedCapture>,
@@ -124,11 +125,18 @@ pub fn leased_backends(
         let (ax, probe) = own();
         Backends {
             capture: capture.handle(),
-            ax,
+            ax: Box::new(LeasedAccessibility::new(ax, lease.clone(), id)),
             input: Box::new(LeasedInput::new(input.clone(), lease.clone(), id)),
             probe,
         }
     })
+}
+
+/// The brain and the core client are shared with Freefall, the project this
+/// app grew from, and call themselves that; what the user reads here carries
+/// this app's name.
+fn our_name(text: &str) -> String {
+    text.replace("Freefall", "Falling Fast")
 }
 
 /// Generations are unique in the process, so a handle never takes one an
@@ -523,6 +531,11 @@ impl Worker {
     }
 
     fn emit(&self, generation: &Cell<u64>, event: AssistantEvent) {
+        let event = match event {
+            AssistantEvent::Error(why) => AssistantEvent::Error(our_name(&why)),
+            AssistantEvent::AudioFailed(why) => AssistantEvent::AudioFailed(our_name(&why)),
+            other => other,
+        };
         // The handle is gone: its Close is queued and ends the thread.
         if self
             .events
@@ -589,6 +602,9 @@ impl Worker {
         // before it could listen.
         let mut cfg = self.cfg.clone();
         cfg.owner_token = self.brain.owner_token();
+        // The real mouse and keyboard only for the brain this app started: a
+        // program that merely answers on the port has proven nothing.
+        cfg.drive_consent &= cfg.owner_token.is_some();
         let mut client = Client::new(cfg, transport, (self.make)());
         let (events, notify, ink_generation) = (self.events.clone(), self.notify.clone(), generation.clone());
         client.set_overlay(Box::new(move |ink, _target, mapping| {

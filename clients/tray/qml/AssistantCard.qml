@@ -18,7 +18,7 @@ Rectangle {
     required property int queued
     required property bool busy
     required property bool closable
-    // Its last task ran without a model.
+    // No model planned its last task.
     required property bool instant
     // With more than one card, each shows its number (as its drop does).
     property bool numbered: false
@@ -152,7 +152,7 @@ Rectangle {
                 border.width: 1
                 border.color: card.theme.chipRim
                 Accessible.role: Accessible.StaticText
-                Accessible.name: "Instant, no model ran"
+                Accessible.name: "Instant, no model planned it"
 
                 Text {
                     id: instantLabel

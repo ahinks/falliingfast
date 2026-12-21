@@ -199,6 +199,7 @@ def test_only_the_owning_app_that_asks_shares_the_hold(owner, capabilities, shar
         async with client("background") as (_, s):
             assert s.shared_acting is not None  # the Hub's, the same for all its sessions
             s.owner, s.capabilities = owner, set(capabilities)
-            assert (s.brain().acting_hold is s.shared_acting) is shares
+            assert (s.brain(from_app=True).acting_hold is s.shared_acting) is shares
+            assert s.brain().acting_hold is not s.shared_acting  # MCP or Live: work the app did not start
 
     asyncio.run(run())

@@ -1371,10 +1371,13 @@ class Brain:
             self._finish_timing(timing)
             return
         if cmd.verb in MUTATING and not self._loop.before(cmd.as_written, getattr(self.ring, "changes", None)):
+            self._not_run(cmd)
             if assessment is not None:
                 assessment.cancel()
+            await self.gate.finalize(cmd, Verdict("deny", "repeated action"))  # as for a repeat above
             timing.dispatched_t = self.clock.now()
             timing.extra["verdict"] = "deny"
+            timing.extra["repeat_skipped"] = True
             self._loop_stopped = cmd.as_written
             self.confirmed.append(f"{cmd.as_written} (skipped: it already ran {self._loop.limit} times in a row)")
             self._log("loop_guard", line=cmd.raw)

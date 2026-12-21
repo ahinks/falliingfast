@@ -92,3 +92,20 @@ def test_a_second_refusal_is_raised_not_looped():
 def test_a_500_mentioning_reasoning_is_not_retried():
     with pytest.raises(ProviderError):
         run(provider(), [httpx.Response(500, json=MANDATORY)])
+
+
+def test_the_refused_request_is_counted_when_reading_stops_early():
+    p = provider()
+    replies = [httpx.Response(400, json=MANDATORY), sse("click 1 1")]
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: replies.pop(0)))
+
+    async def go():
+        stream = p.stream([Message("user", "go")])
+        await anext(stream)
+        counted = p.timing.earlier_requests  # the caller counts here, before it closes the stream
+        await stream.aclose()
+        return counted
+
+    with patch("freefall.providers._http.client", return_value=client):
+        assert asyncio.run(go()) == 1
+    assert p.timing.earlier_requests == 1

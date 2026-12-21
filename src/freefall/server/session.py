@@ -9,7 +9,7 @@ import time
 import unicodedata
 import uuid
 from collections import deque
-from contextlib import AsyncExitStack, contextmanager, suppress
+from contextlib import AsyncExitStack, contextmanager, nullcontext, suppress
 from dataclasses import asdict, replace
 from io import BytesIO
 from pathlib import Path
@@ -1069,9 +1069,10 @@ class Session:
 
         return get_pointer(self.cfg.pointer, self.cfg)
 
-    def brain(self, provider=None, decider=None, planning=False, model=None):
+    def brain(self, provider=None, decider=None, planning=False, model=None, from_app=False):
         """planning=True: the provider writes the lines (a task), not the owner (`act`).
-        model: a provider object to use instead of building one (instant commands)."""
+        model: a provider object to use instead of building one (instant commands).
+        from_app: for a request the user made in the app, not an MCP client or Live."""
         cfg = self.cfg
         if model is None:
             decision = get_decider(decider or cfg.decider, cfg)
@@ -1142,9 +1143,10 @@ class Session:
                 "Earlier in this conversation (oldest first):\n"
                 + "\n".join(f"- User asked: {q!r}; you answered: {a}" for q, a in self.guide_history[-GUIDE_HISTORY:])
             )
-        if self.shared_acting is not None and self.owner and "acting.shared" in self.capabilities:
+        if from_app and self.shared_acting is not None and self.owner and "acting.shared" in self.capabilities:
             # One app runs several assistants on this brain and hands input to
-            # one of them at a time itself: together they are one agent.
+            # one of them at a time itself: together they are one agent. It hands
+            # nothing to work it did not start, which must find nobody acting.
             b.acting_hold = self.shared_acting
         return b
 
@@ -1215,6 +1217,7 @@ class Session:
             )
             if intent is not None and intent.gate and not await self.gate_open(intent):
                 intent = None  # tab/zoom keys are not standard in this app: the model looks at the screen
+            self.idle()  # gate_open waited for the app: another request may have started meanwhile
             if intent is not None and intent.kind == "workflow" and not self.workflow_exists(intent.text):
                 intent = None  # not one of the user's workflows: "run the CI workflow and email me" is a task
             if intent is not None:
@@ -1227,7 +1230,7 @@ class Session:
         previous = self.mode
         self.mode = mode or self.mode
         try:
-            b = self.brain(provider, decider, planning=True, model=NoModel() if routine else None)
+            b = self.brain(provider, decider, planning=True, model=NoModel() if routine else None, from_app=user)
         except Exception:
             self.mode = previous
             raise
@@ -1341,7 +1344,10 @@ class Session:
                             if self.guard_tripped() or self.stopping:
                                 raise ValueError("capture stopped")
                             hint = routines.handoff(b, routine)
-                            b = self.planning = self.brain(planning=True)
+                            replayed, b = b, self.brain(planning=True)
+                            # The same task goes on: one count, the same hold.
+                            b.usage, b.acting_hold = replayed.usage, replayed.acting_hold
+                            self.planning = b
                             b.hints.append(hint)
                             b.private_hints.append(hint)
                             result = await b.run(routine.request)
@@ -1563,7 +1569,8 @@ class Session:
 
     async def run_instant(self, t, intent, decider=None):
         """The matched lines go through the same safety gate, mode checks and
-        client acknowledgements as a model's lines; no model is called.
+        client acknowledgements as a model's lines; no model plans them (the
+        gate's decider may still check a click, press, typing or `open`).
         Every step ends in a Verdict (verdict.py): what happened is said as it
         is, and "could not check" is never reported as done."""
         b = v = None
@@ -1584,7 +1591,8 @@ class Session:
                     status = "done"
                     await self.finish_instant(t)
                     return
-                b = self.brain(decider=decider, model=NoModel())
+                b = self.brain(decider=decider, model=NoModel(), from_app=t.id in self.user_tasks)
+                b.usage = self.current_usage()  # its safety checks count for this task
                 # Frames held by the app: the newest is from before the hold.
                 if (why := await b._wait_frames()) is not None:
                     raise instant.InstantError(f"Nothing was done: the app stopped sending the screen ({why}).")
@@ -1599,7 +1607,9 @@ class Session:
                 if intent.kind == "workflow":
                     steps = store.run(intent.text, dict(intent.values), self.platform)
                     await self.publish_tasks()
-                    why = await workflows.play(steps, self, b)
+                    with b.acting():  # all its steps, waits between them included
+                        b.acting_hold = nullcontext
+                        why = await workflows.play(steps, self, b)
                 else:
                     lines = instant.plan(intent, frame.width, frame.height, self.pointer_px(frame))
                     await self.publish_tasks()

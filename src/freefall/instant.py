@@ -35,7 +35,9 @@ safety gate and its mode (dry-run, background, drive) exactly like lines a
 model wrote. Anything else, including a phrase that only looks like one of
 these ("open the settings and turn on dark mode", "type a reply to Anna"),
 returns None and goes to the model as before. No model, network or key is
-needed for a match.
+needed for a match. The safety gate still checks a click, a press, typing or
+`open`: with a hosted decider that is one model call with a screenshot. Scrolling
+and sums make none.
 
 Ideas from Airglide (castor639/airglide, MIT licence), reimplemented, no code
 copied: shortcuts gated by the front app, spoken arithmetic answered exactly,
@@ -73,7 +75,7 @@ _TASKY = re.compile(
 )
 _ARTICLE = re.compile(r"^(a|an|the|my|some|this|that|new)\b", re.I)
 _OPEN_NAME = re.compile(r"^[\w .'&+~/-]+$")
-_POLITE = re.compile(r"^(?:please\s+|hey\s+freefall[,\s]+|freefall[,\s]+|can you\s+|could you\s+)+", re.I)
+_POLITE = re.compile(r"^(?:please\s+|(?:hey\s+)?(?:freefall|falling\s+fast)[,\s]+|can you\s+|could you\s+)+", re.I)
 # For trailing words (also app, folder and key below), match only the last
 # separator and strip the rest. On a miss, \s+ retries at every space in a run.
 _PLEASE_SUFFIX = re.compile(r"\splease[.!]*$", re.I)

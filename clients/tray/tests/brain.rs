@@ -168,7 +168,7 @@ fn starts_and_stops_its_own_brain() {
 }
 
 #[test]
-fn each_brain_it_starts_gets_a_new_owner_token_and_a_reused_one_none() {
+fn each_brain_it_starts_gets_a_new_owner_token_and_nobody_else_takes_its_place() {
     let mut r = rig("owner");
     let demo = Settings {
         provider: "Demo".into(),
@@ -201,11 +201,21 @@ fn each_brain_it_starts_gets_a_new_owner_token_and_a_reused_one_none() {
     wait_until("the brain to stop listening", || !listening(r.port));
     assert_eq!(url.owner_token(), Some(second.clone()));
 
-    // Only the app's own decision to use someone else's brain drops it.
+    // And the app does not hand them over to it, in either order.
     let listener = TcpListener::bind(("127.0.0.1", r.port)).unwrap();
-    assert_eq!(r.sup.ensure(&demo).unwrap().owner_token(), None);
-    assert_eq!(url.owner_token(), None);
+    let refused = r.sup.ensure(&demo).unwrap_err().to_string();
+    assert!(
+        refused.contains("Another program took Falling Fast's port"),
+        "{refused}"
+    );
+    assert!(r.sup.restart(&demo).is_err());
+    assert_eq!(url.owner_token(), Some(second.clone()));
     drop(listener);
+    assert_ne!(
+        r.sup.ensure(&demo).unwrap().owner_token(),
+        Some(second.clone()),
+        "the port is free again"
+    );
 
     let written = all_files_text(&r.dir, "seen.json");
     assert!(!written.contains(&first) && !written.contains(&second), "{written}");

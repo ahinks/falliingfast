@@ -2,14 +2,15 @@
 //! tasks act on one bound app each, so several run at once on different
 //! apps. Dry run and Guide post nothing and need no lease. Every assistant's
 //! input backend is a `LeasedInput`, which posts only while its assistant
-//! holds a grant for that mode and target.
+//! holds a grant for that mode and target, and its accessibility a
+//! `LeasedAccessibility`, which reads freely but acts only under the same rule.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use freefall_client_core::backend::Input;
+use freefall_client_core::backend::{Accessibility, AxAction, Input};
 use freefall_client_core::plan::PlannedEvent;
-use freefall_client_core::privacy::TargetBinding;
-use freefall_client_core::protocol::Mode;
+use freefall_client_core::privacy::{AxNode, TargetBinding};
+use freefall_client_core::protocol::{AxElement, Mode};
 
 use crate::coordinator::AssistantId;
 
@@ -102,6 +103,12 @@ impl Lease {
     pub fn allows(&self, id: AssistantId, mode: Mode, target: Option<TargetBinding>) -> bool {
         Grant::of(mode, target).is_some_and(|g| self.grants.contains(&(Holder::Assistant(id), g)))
     }
+
+    /// May the assistant act on `target`'s elements now: with Drive, or in
+    /// the background on that app.
+    pub fn allows_app(&self, id: AssistantId, target: TargetBinding) -> bool {
+        self.allows(id, Mode::Drive, None) || self.allows(id, Mode::Background, Some(target))
+    }
 }
 
 /// The one OS input backend and who posted to it last. A backend keeps one
@@ -182,6 +189,34 @@ impl Input for LeasedInput {
         let released = os.backend.release_all()?;
         os.owner = None;
         Ok(released)
+    }
+}
+
+/// One assistant's accessibility: pressing, focusing and typing into an
+/// element is input like any other, so it needs a grant too.
+pub struct LeasedAccessibility {
+    inner: Box<dyn Accessibility>,
+    lease: Arc<Mutex<Lease>>,
+    id: AssistantId,
+}
+
+impl LeasedAccessibility {
+    pub fn new(inner: Box<dyn Accessibility>, lease: Arc<Mutex<Lease>>, id: AssistantId) -> LeasedAccessibility {
+        LeasedAccessibility { inner, lease, id }
+    }
+}
+
+impl Accessibility for LeasedAccessibility {
+    fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
+        self.inner.tree(target, region, frame)
+    }
+
+    fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
+        // A poisoned lease refuses, as for `LeasedInput`.
+        if !self.lease.lock().is_ok_and(|l| l.allows_app(self.id, target)) {
+            return Err(REFUSED.into());
+        }
+        self.inner.act(target, element, action)
     }
 }
 
@@ -389,6 +424,32 @@ mod tests {
             first.post(&key_down("b"), Mode::Background, Some(MAIL)),
             Ok("pid-events")
         );
+    }
+
+    #[test]
+    fn elements_are_pressed_only_under_a_grant_for_their_app() {
+        let lease = Arc::new(Mutex::new(Lease::new()));
+        let ax = fakes::FakeAccessibility::default();
+        let acted = ax.acted.clone();
+        let mut leased = LeasedAccessibility::new(Box::new(ax), lease.clone(), FIRST);
+        let send: AxElement =
+            serde_json::from_value(json!({"role": "button", "title": "Send", "x": 0, "y": 0, "w": 9, "h": 9})).unwrap();
+        let mut press = |app| leased.act(app, &send, &AxAction::Press);
+
+        assert_eq!(press(MAIL), Err(REFUSED.into()), "no grant");
+        lease.lock().unwrap().request(SECOND, Mode::Drive, None);
+        assert_eq!(press(MAIL), Err(REFUSED.into()), "another assistant drives");
+        lease.lock().unwrap().release(SECOND);
+
+        lease.lock().unwrap().request(FIRST, Mode::Background, Some(MAIL));
+        assert_eq!(press(MAIL), Ok("ax-press"));
+        assert_eq!(press(NOTES), Err(REFUSED.into()), "not its app");
+        lease.lock().unwrap().request(FIRST, Mode::Drive, None);
+        assert_eq!(press(NOTES), Ok("ax-press"));
+        lease.lock().unwrap().stop_all();
+        assert_eq!(press(MAIL), Err(REFUSED.into()), "stopped");
+        assert_eq!(acted.borrow().len(), 2);
+        assert!(leased.tree(MAIL, [0.0; 4], [1, 1]).is_ok(), "reading needs no grant");
     }
 
     #[test]

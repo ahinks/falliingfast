@@ -98,7 +98,7 @@ pub struct Card {
     pub queued: usize,
     pub busy: bool,
     pub closable: bool,
-    /// Its last task ran without a model (the Instant badge).
+    /// No model planned its last task (the Instant badge).
     pub instant: bool,
 }
 
@@ -179,7 +179,7 @@ struct Slot {
     /// Which brain session this is, for the Activity view (task ids count
     /// per brain session): a new number at each connection.
     session: u64,
-    /// The last task ran without a model.
+    /// No model planned the last task.
     instant: bool,
     /// What the brain could read about the last task's instant step: the
     /// card says Done only when a reading showed it.

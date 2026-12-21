@@ -76,11 +76,17 @@ class OpenRouterProvider(OpenAICompatibleProvider):
             if self.reasoning_required or not reasoning_mandatory(exc):
                 raise
         self.reasoning_required = True
+        first = True
         try:
             async for text in super().stream(messages, images=images, tools=tools, max_tokens=max_tokens):
+                if first:
+                    # Now, not at the end: a caller that stops reading counts
+                    # the call before this generator is closed.
+                    self.timing.earlier_requests, first = 1, False
                 yield text
         finally:
-            self.timing.earlier_requests += 1  # the refused first request was a request too
+            if first:
+                self.timing.earlier_requests = 1  # the refused first request was a request too
 
 
 async def list_models(base_url: str = "https://openrouter.ai/api/v1") -> list[dict]:

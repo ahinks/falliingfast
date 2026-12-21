@@ -10,8 +10,9 @@
 //! Each brain the app starts gets a fresh owner token, in its environment
 //! only. The assistants prove they hold it and check that the brain does too
 //! (core's `owner`), so the brain serves this app alone and nothing is sent
-//! to another program on the port. A reused brain has no token of ours: its
-//! sessions are unproven, and the brain gives those no Drive.
+//! to another program on the port. A brain that ran before this app started
+//! one is reused and has no token of ours: its sessions are unproven and get
+//! no Drive. Once the app has started a brain, nothing else on the port is used.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -105,13 +106,17 @@ impl BrainError {
 impl fmt::Display for BrainError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MissingKey(provider) => write!(f, "Add your {provider} key in Settings to start Freefall."),
+            Self::MissingKey(provider) => write!(f, "Add your {provider} key in Settings to start Falling Fast."),
             Self::DidNotStart(why) => f.write_str(why),
         }
     }
 }
 
 impl std::error::Error for BrainError {}
+
+fn port_taken_copy(port: u16) -> String {
+    format!("Another program took Falling Fast's port ({port}). Close it, or quit Falling Fast and start it again.")
+}
 
 struct Own {
     child: Child,
@@ -176,6 +181,16 @@ impl BrainSupervisor {
         }
     }
 
+    /// Something else listens on the port. Before this app started a brain
+    /// that is one the user runs; after, it took the port while ours was down
+    /// and gets neither the screen nor the assistants that trusted ours.
+    fn taken(&self) -> Result<BrainUrl, BrainError> {
+        if self.url().owner_token().is_some() {
+            return Err(BrainError::DidNotStart(port_taken_copy(self.port)));
+        }
+        Ok(self.reuse())
+    }
+
     /// Someone else's brain: no token of ours to prove.
     fn reuse(&self) -> BrainUrl {
         let url = self.url();
@@ -196,7 +211,7 @@ impl BrainSupervisor {
         // A brain someone else started is used as it is: its keys are its
         // own, so the keyring is not even read (it may be locked or absent).
         if self.own.is_none() && self.listening() {
-            return Ok(self.reuse());
+            return self.taken();
         }
         let provider = settings::provider(&settings.provider);
         let env = settings::brain_env(settings, &self.secrets).map_err(BrainError::DidNotStart)?;
@@ -211,7 +226,7 @@ impl BrainSupervisor {
             self.stop();
         }
         if self.listening() {
-            return Ok(self.reuse());
+            return self.taken();
         }
 
         if let Some(account) = provider.key_account
@@ -413,7 +428,7 @@ pub fn brain_command() -> Vec<String> {
         .unwrap_or_else(bundled_command)
 }
 
-const NOT_INSTALLED: &str = "Freefall could not find its brain. Reinstall Freefall.";
+const NOT_INSTALLED: &str = "Falling Fast could not find its brain. Reinstall Falling Fast.";
 
 /// Freefall's own Python: `/opt/freefall/python/bin/python3`, or on Windows
 /// `brain\python\python.exe` in the install folder.
@@ -455,11 +470,11 @@ fn fingerprint(command: &[String], serve: &[String], env: &[(String, String)]) -
 fn explain(tail: &str, port: u16) -> String {
     let has = |s: &str| tail.contains(s);
     if has("No module named") || has("ModuleNotFoundError") {
-        "Freefall's built-in brain is damaged or incomplete. Reinstall Freefall.".into()
+        "Falling Fast's built-in brain is damaged or incomplete. Reinstall Falling Fast.".into()
     } else if has("already in use") || has("Address already in use") || has("Errno 98") || has("10048") {
         format!("Port {port} is taken by another program. Quit it and try again.")
     } else if has("requires a different Python") || has("SyntaxError") {
-        "The brain needs a newer Python. Reinstall Freefall.".into()
+        "The brain needs a newer Python. Reinstall Falling Fast.".into()
     } else if let Some(last) = tail.lines().map(str::trim).rfind(|l| !l.is_empty()) {
         format!("The brain stopped: {}", last.chars().take(160).collect::<String>())
     } else {
