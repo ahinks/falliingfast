@@ -310,6 +310,6 @@ jobs:
               gh release upload "$TAG" dist/* --clobber
               if [ -f "$notes" ]; then gh release edit "$TAG" --notes-file "$notes"; fi
               ;;
-            none) gh release create "$TAG" dist/* --draft --verify-tag "${how[@]}" --title "Freefall $TAG" ;;
+            none) gh release create "$TAG" dist/* --draft --verify-tag "${how[@]}" --title "Falling Fast $TAG" ;;
             *) echo "::error::$TAG is already published; not uploading"; exit 1 ;;
           esac

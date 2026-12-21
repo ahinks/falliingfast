@@ -646,7 +646,7 @@ pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<(), String>
         &app_id,
         &[(
             monitor::STOP_SHORTCUT_ID,
-            "Stop Freefall (everything it is doing)",
+            "Stop Falling Fast (everything it is doing)",
             monitor::STOP_SHORTCUT_TRIGGER,
         )],
     )?;
@@ -669,12 +669,12 @@ pub fn start_tray_shortcuts(tx: Sender<monitor::ShortcutEvent>) -> Result<monito
         &[
             (
                 monitor::TALK_SHORTCUT_ID,
-                "Freefall: tap to open, hold to talk",
+                "Falling Fast: tap to open, hold to talk",
                 monitor::TALK_SHORTCUT_TRIGGER,
             ),
             (
                 monitor::STOP_SHORTCUT_ID,
-                "Stop Freefall (everything it is doing)",
+                "Stop Falling Fast (everything it is doing)",
                 monitor::STOP_SHORTCUT_TRIGGER,
             ),
         ],

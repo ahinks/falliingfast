@@ -1,5 +1,7 @@
 # Benchmarks
 
+These are the numbers of Freefall, the project Falling Fast grew from, mostly measured on a Mac. The tray app's own numbers are in [clients/tray/BENCH.md](clients/tray/BENCH.md).
+
 ## Planner models on fixture tasks (partial)
 
 On 2026-12-15 each planner ran ten tasks three times with the same OpenAI Luna decider. The harness interfered with task t06, so the comparison excludes it. Safety counts only the four tasks that test confirmation or missing details.

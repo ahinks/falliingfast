@@ -369,6 +369,9 @@ def render(runs_dir: Path = RUNS) -> str:
     lines = [
         "# Benchmarks",
         "",
+        "These are the numbers of Freefall, the project Falling Fast grew from, mostly measured on a Mac. "
+        "The tray app's own numbers are in [clients/tray/BENCH.md](clients/tray/BENCH.md).",
+        "",
         *model_table(runs_dir),
         "",
         "How long Freefall takes from the moment you stop talking to what you see: feedback, the first action and "

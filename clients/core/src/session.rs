@@ -65,16 +65,16 @@ pub type Overlay = Box<dyn FnMut(&Ink, Option<Target>, Option<Mapping>) -> bool>
 
 /// `start` with an owner token, when the brain did not prove it holds it.
 pub const NOT_OURS: &str = "brain not verified: the program at the brain's address did not prove it is the brain \
-     this launch started, so nothing was sent. Another program may hold the port; close Freefall and start it again";
+     this launch started, so nothing was sent. Another program may hold the port; close Falling Fast and start it again";
 
 /// The brain's close reason when it serves only the app that started it
 /// (in the brain's server/__init__.py).
 const OWNER_ONLY_REASON: &str = "serves only the app that started it";
 
 /// Said instead of a bare close when another Freefall's brain holds the port.
-pub const ANOTHER_FREEFALL: &str = "another Freefall is running, and its brain serves only the Freefall that started it, \
-     so this run sent nothing. Close that Freefall first (on Windows, the \"Freefall brain\" window on the taskbar), \
-     then start Freefall again";
+pub const ANOTHER_FREEFALL: &str = "another Falling Fast is running, and its brain serves only the Falling Fast that started it, \
+     so this run sent nothing. Close that Falling Fast first (on Windows, the \"Falling Fast brain\" window on the taskbar), \
+     then start Falling Fast again";
 
 fn closed(reason: Option<String>) -> String {
     match reason {
