@@ -195,6 +195,9 @@ impl SettingsController {
                 "token_saved": saved(mcp_server::TOKEN_ACCOUNT),
             },
             "speak_replies": s.speak_replies,
+            "confirmations": s.confirmations,
+            "hard_blocks": s.hard_blocks,
+            "offline_check": s.offline_check,
             "ptt_key": s.ptt_key,
             "look": serde_json::to_value(s.look).unwrap_or(Value::Null),
             "confirm_countdown_s": s.confirm_countdown(),
@@ -343,6 +346,9 @@ impl SettingsController {
                 effects.time_servers = true;
             }
             "speak_replies" => s.speak_replies = on(),
+            "confirmations" => s.confirmations = on(),
+            "hard_blocks" => s.hard_blocks = on(),
+            "offline_check" => s.offline_check = on(),
             "start_at_login" => {
                 s.start_at_login = on();
                 effects.login = Some(on());
@@ -705,7 +711,8 @@ fn key_op_for(s: &Settings, field: &str, value: &str) -> Result<Option<KeyOp>, S
 }
 
 /// Whether a change touches what the brain the app starts is given (its
-/// model, its local server or its pointer; keys are checked on their own).
+/// model, its local server, its pointer or its safety switches; keys are
+/// checked on their own).
 pub fn brain_differs(a: &Settings, b: &Settings) -> bool {
     a.provider != b.provider
         || a.model != b.model
@@ -714,6 +721,9 @@ pub fn brain_differs(a: &Settings, b: &Settings) -> bool {
         || a.dexter_servers != b.dexter_servers
         || a.local_pointer != b.local_pointer
         || a.auto_pointer != b.auto_pointer
+        || a.confirmations != b.confirmations
+        || a.hard_blocks != b.hard_blocks
+        || a.offline_check != b.offline_check
 }
 
 /// Brain changes wait for the assistants: restarting under a running task
@@ -994,6 +1004,30 @@ mod tests {
     }
 
     #[test]
+    fn prompts_and_the_offline_check_switch_and_show() {
+        let (mut c, mut s) = controller();
+        let v = c.view(&s, true);
+        assert_eq!(
+            (&v["confirmations"], &v["offline_check"]),
+            (&json!(true), &json!(false))
+        );
+        c.apply(&mut s, "confirmations", "false").unwrap();
+        assert_eq!(
+            c.view(&s, true)["hard_blocks"],
+            json!(true),
+            "one switch leaves the other alone"
+        );
+        c.apply(&mut s, "hard_blocks", "false").unwrap();
+        assert_eq!(c.view(&s, true)["hard_blocks"], json!(false));
+        c.apply(&mut s, "offline_check", "true").unwrap();
+        let v = c.view(&s, true);
+        assert_eq!(
+            (&v["confirmations"], &v["offline_check"]),
+            (&json!(false), &json!(true))
+        );
+    }
+
+    #[test]
     fn only_the_brains_own_settings_ask_for_a_restart() {
         let base = Settings::default();
         let with = |f: &dyn Fn(&mut Settings)| {
@@ -1004,6 +1038,9 @@ mod tests {
         assert!(!with(&|s| s.look = Look::SmokedGlass));
         assert!(!with(&|s| s.drive_consent = true));
         assert!(!with(&|s| s.speak_replies = false));
+        assert!(with(&|s| s.confirmations = false));
+        assert!(with(&|s| s.hard_blocks = false));
+        assert!(with(&|s| s.offline_check = true));
         assert!(with(&|s| s.provider = "OpenAI".into()));
         assert!(with(&|s| s.model = "gpt-6-luna".into()));
         assert!(with(&|s| s.pointer = PointerMode::Off));

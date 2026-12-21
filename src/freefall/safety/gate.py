@@ -40,7 +40,8 @@ empty too. Everything else takes the normal path.
 
 `confirmations=False` (the user turned confirmations off) turns every
 `confirm` into `allow`, except quit and close shortcuts (CLOSE_COMBOS),
-which still ask; deny rules still apply.
+which still ask; deny rules still apply. `hard_blocks=False` (the user
+turned those off too) turns the deny rules of step 1 into `confirm`.
 
 `platform` is the client's OS (session.create; None: the brain's own OS).
 On Windows and Linux, Shift+Delete confirms and ctrl navigation combos skip
@@ -1867,6 +1868,7 @@ class SafetyGate:
         confirm: Callable[[Command, Verdict], Awaitable[bool]] | None = None,
         live: bool = False,
         confirmations: bool = True,
+        hard_blocks: bool = True,
         platform: str | None = None,
         fast_path: bool = True,
     ):
@@ -1883,6 +1885,7 @@ class SafetyGate:
         self.confirm = confirm
         self.live = live
         self.confirmations = confirmations
+        self.hard_blocks = hard_blocks
         self.held: set[str] = set()
         # Typed since the last Return (TYPED_LINE_CAP); updated in finalize.
         # The server gives every gate of a session the session's record.
@@ -1968,6 +1971,7 @@ class SafetyGate:
     def text_rules(self, text: str) -> Verdict | None:
         """The deny and agent rules for typed text, on one `type` line or on
         the whole line typed before a Return (`typed_line`)."""
+        block = "deny" if self.hard_blocks else "confirm"
         # The Windows check reads the raw text: normalize_for_deny drops
         # backslashes, which are path separators on Windows.
         joined = join_continuations(text)
@@ -1976,10 +1980,10 @@ class SafetyGate:
             or (joined != text and DENY_TEXT.search(normalize_for_deny(joined)))
             or (self.platform == "windows" and windows_deny(text))
         ):
-            return Verdict("deny", "dangerous shell text")
+            return Verdict(block, "dangerous shell text")
         agent = starts_freefall_agent(text)
         if agent == "deny":
-            return Verdict("deny", "starts another Freefall agent with its checks off")
+            return Verdict(block, "starts another Freefall agent with its checks off")
         # After the agent deny: "sc stop WinDefend && freefall run
         # --yes-live x" is refused, not asked.
         if self.platform == "windows" and windows_asks(text):

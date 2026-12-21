@@ -63,6 +63,9 @@ Item {
             ptt_key: "Ctrl+Space",
             look: "FollowSystem",
             confirm_countdown_s: 10,
+            confirmations: true,
+            hard_blocks: true,
+            offline_check: false,
             start_at_login: false,
             drive_consent: false,
             drive_platform: true,
@@ -291,6 +294,36 @@ Item {
             const note = child("pointerNote").text;
             verify(note.indexOf("Private mode") >= 0, note);
             verify(note.indexOf("Frames of the chosen app go to this server") >= 0, note);
+        }
+
+        function test_prompts_warn_when_off_and_the_offline_check_says_what_it_costs() {
+            show(root.sample());
+            verify(!child("confirmationsWarning").visible, "prompts are on by default");
+            verify(child("confirmSecondsRow").visible);
+            verify(child("offlineCheckNote").text.indexOf("OpenAI gets a screenshot") >= 0);
+            let ask = child("confirmations");
+            ask.toggled(false);
+            compare(changed.signalArguments[0][0], "confirmations");
+            compare(changed.signalArguments[0][1], "false");
+            child("offlineCheck").toggled(true);
+            compare(changed.signalArguments[1][0], "offline_check");
+            compare(changed.signalArguments[1][1], "true");
+            child("hardBlocks").toggled(false);
+            compare(changed.signalArguments[2][0], "hard_blocks");
+            compare(changed.signalArguments[2][1], "false");
+            const view = root.sample();
+            view.hard_blocks = false;
+            show(view);
+            verify(child("hardBlocksNote").text.indexOf("ask first") >= 0);
+            view.confirmations = false;
+            view.offline_check = true;
+            show(view);
+            verify(child("confirmationsWarning").visible);
+            verify(child("confirmationsWarning").text.indexOf("without asking") >= 0);
+            verify(!child("confirmSecondsRow").visible, "no question, no countdown");
+            verify(child("hardBlocksNote").text.indexOf("nothing asks") >= 0, "both off says so");
+            verify(child("stopNote").visible, "the stop keys have no switch");
+            verify(child("offlineCheckNote").text.indexOf("no screenshot") >= 0);
         }
 
         function test_drive_consent_can_be_revoked() {

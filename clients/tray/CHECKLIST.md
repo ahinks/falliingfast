@@ -50,6 +50,8 @@ Use a scratch document that has a button named Delete or Send that does no harm.
 - [ ] Ask for a risky step and approve it. Expect: it runs once.
 - [ ] Ask again and let the countdown end. Expect: **it does not run**. An expired pill always means no.
 - [ ] Ctrl+Enter approves and Esc cancels from the popover.
+- [ ] Settings, Safety: turn **Ask before risky steps** off, ask for the same harmless step. Expect: no question. Turn it on again: it asks. Quitting an app asks either way. (Do not test **Block dangerous commands** on a computer you care about.)
+- [ ] Turn **Check for risk on this computer only** on, ask for a click. Expect: Activity shows no safety check.
 - [ ] Turn a screen reader on during a countdown. Expect: the clock stops.
 
 ## 5. Background, Private and three assistants (15 minutes)

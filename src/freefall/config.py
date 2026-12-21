@@ -95,6 +95,7 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "risk_timeout_s",
         "risk_fast_path",
         "confirmations",
+        "hard_blocks",
         "drive_allowed",
         "pointer",
         "dexter_url",
@@ -225,6 +226,11 @@ class Config:
     # that started this brain can turn it off per session (session.create
     # `confirmations: false`); other clients can only turn it on.
     confirmations: bool = True
+    # Refuse dangerous shell text and starting an agent with its checks off.
+    # False: these ask like any risky step (and run unasked when
+    # `confirmations` is off too). Only the user's own config, environment or
+    # app can turn it off, never a project folder.
+    hard_blocks: bool = True
     # Providers and deciders an MCP caller (freefall_run_task) or the client's
     # live.start may choose besides `provider`, `decider` and `live_provider`
     # (safety/egress.py). Local ones are always allowed. An entry without a

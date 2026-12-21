@@ -68,6 +68,16 @@ pub struct Settings {
     /// Empty = the provider's default model.
     pub model: String,
     pub confirm_countdown_s: f64,
+    /// Ask before sending, deleting, paying and passwords. Off covers only
+    /// what the person asks for in the app: other AIs still ask, and so does
+    /// quitting an app or closing a window.
+    pub confirmations: bool,
+    /// Refuse dangerous terminal commands. Off: they ask like any risky step,
+    /// and run unasked when `confirmations` is off too. Never off for other AIs.
+    pub hard_blocks: bool,
+    /// The safety check runs in the brain (words, no screenshot, no tokens)
+    /// even with an OpenAI key saved.
+    pub offline_check: bool,
     pub ptt_key: String,
     pub start_at_login: bool,
     pub look: Look,
@@ -91,6 +101,9 @@ impl Default for Settings {
             provider: PROVIDERS[0].name.into(),
             model: String::new(),
             confirm_countdown_s: 10.0,
+            confirmations: true,
+            hard_blocks: true,
+            offline_check: false,
             ptt_key: "Ctrl+Space".into(),
             start_at_login: false,
             look: Look::default(),
@@ -326,6 +339,14 @@ pub fn brain_env(s: &Settings, secrets: &Secrets) -> Result<Vec<(String, String)
                 env.push((name, value));
             }
         }
+    }
+
+    // Always said, so a config file or the shell never makes the switch in
+    // Settings show something else than what the brain does.
+    env.push(("FREEFALL_CONFIRMATIONS".into(), s.confirmations.to_string()));
+    env.push(("FREEFALL_HARD_BLOCKS".into(), s.hard_blocks.to_string()));
+    if s.offline_check {
+        env.push(("FREEFALL_DECIDER".into(), "local".into()));
     }
 
     names.sort();
@@ -765,6 +786,32 @@ mod tests {
 
     fn get<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
         env.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn the_brain_is_told_about_prompts_and_the_offline_check() {
+        let secrets = Secrets::in_memory();
+        let env = env_of(&Settings::default(), &secrets);
+        assert_eq!(
+            get(&env, "FREEFALL_CONFIRMATIONS"),
+            Some("true"),
+            "on, whatever a config file says"
+        );
+        assert_eq!(get(&env, "FREEFALL_HARD_BLOCKS"), Some("true"));
+        assert_eq!(get(&env, "FREEFALL_DECIDER"), None);
+        let s = Settings {
+            confirmations: false,
+            hard_blocks: false,
+            offline_check: true,
+            ..Settings::default()
+        };
+        let env = env_of(&s, &secrets);
+        assert_eq!(get(&env, "FREEFALL_CONFIRMATIONS"), Some("false"));
+        assert_eq!(get(&env, "FREEFALL_HARD_BLOCKS"), Some("false"));
+        assert_eq!(get(&env, "FREEFALL_DECIDER"), Some("local"));
+        // A settings file from before the switches keeps asking and blocking.
+        let old = toml::from_str::<Settings>("model = \"x\"").unwrap();
+        assert!(old.confirmations && old.hard_blocks);
     }
 
     #[test]

@@ -6,7 +6,7 @@ import json
 
 import freefall.server.session as session
 import pytest
-from freefall.config import Config
+from freefall.config import Config, load_config
 from freefall.providers.fake import FakeProvider
 from freefall.safety.acting import AgentActing, acting
 from freefall.server import Hub
@@ -160,5 +160,28 @@ def test_a_workflow_holds_the_acting_lock_through_its_waits(tmp_path, monkeypatc
             assert held == [True]
             with acting():  # and lets go at the end
                 pass
+
+    asyncio.run(run())
+
+
+def test_other_ais_still_ask_when_the_app_turned_its_prompts_off(monkeypatch):
+    """The tray's switch covers what the person asks for in the app, not what
+    another AI asks for through it."""
+    monkeypatch.setenv("FREEFALL_CONFIRMATIONS", "false")
+    monkeypatch.setenv("FREEFALL_HARD_BLOCKS", "false")
+    monkeypatch.setenv("FREEFALL_DECIDER", "local")
+    cfg = load_config()
+    assert (cfg.confirmations, cfg.decider) == (False, "local"), "what the tray gives its brain"
+    cfg.provider = "fake"
+
+    async def run():
+        h = Hub(cfg, owner_token=APP_OWNER_TOKEN)
+        with socket_dir() as tmp:
+            async with ws_connection(h.websocket, tmp + "/a") as ws:
+                await assistant(ws)
+                (s,) = h.sessions
+                mine, theirs = s.brain(from_app=True).gate, s.brain().gate
+                assert (mine.confirmations, mine.hard_blocks) == (False, False)
+                assert (theirs.confirmations, theirs.hard_blocks) == (True, True)
 
     asyncio.run(run())

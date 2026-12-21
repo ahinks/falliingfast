@@ -483,22 +483,36 @@ Item {
                 onToggled: on => settings.changed("start_at_login", on ? "true" : "false")
             }
 
-            // ---------------------------------------------------------- Privacy and Drive
+            // ---------------------------------------------------------- Safety
             Heading {
-                text: "Privacy and Drive"
+                text: "Safety"
+            }
+
+            GlassToggle {
+                objectName: "confirmations"
+                Layout.fillWidth: true
+                theme: settings.theme
+                label: "Ask before risky steps"
+                checked: settings.view.confirmations ?? true
+                onToggled: on => settings.changed("confirmations", on ? "true" : "false")
             }
 
             Note {
-                text: "Keys and the token for other apps live in your system's secret store. They are never written to Falling Fast's files or logs."
+                objectName: "confirmationsWarning"
+                visible: !(settings.view.confirmations ?? true)
+                font.weight: Font.DemiBold
+                text: "Falling Fast now sends, deletes, pays and enters passwords without asking you. You may not be able to undo a mistake. Quitting an app, closing a window and requests from other AIs still ask."
             }
 
             RowLayout {
+                objectName: "confirmSecondsRow"
+                visible: settings.view.confirmations ?? true
                 Layout.fillWidth: true
                 spacing: 8
 
                 Text {
                     Layout.fillWidth: true
-                    text: "Risky steps ask first. The question waits this many seconds, then answers No."
+                    text: "The question waits this many seconds, then answers No."
                     color: settings.theme.text
                     font.pixelSize: 14
                     wrapMode: Text.WordWrap
@@ -512,6 +526,51 @@ Item {
                     value: String(settings.view.confirm_countdown_s || 10)
                     onCommitted: text => settings.changed("confirm_countdown_s", text)
                 }
+            }
+
+            GlassToggle {
+                objectName: "hardBlocks"
+                Layout.fillWidth: true
+                theme: settings.theme
+                label: "Block dangerous commands"
+                checked: settings.view.hard_blocks ?? true
+                onToggled: on => settings.changed("hard_blocks", on ? "true" : "false")
+            }
+
+            Note {
+                objectName: "hardBlocksNote"
+                readonly property bool asks: settings.view.confirmations ?? true
+                readonly property bool blocks: settings.view.hard_blocks ?? true
+                font.weight: blocks ? Font.Normal : Font.DemiBold
+                text: blocks ? "Refuses terminal commands that can wipe or break this computer, even if you ask for them." : asks ? "Commands that can wipe or break this computer now ask first instead of being refused. Other AIs are still blocked." : "Nothing stops a command that can wipe or break this computer, and nothing asks. Text on a web page could trick the model into typing one. Other AIs are still blocked."
+            }
+
+            Note {
+                objectName: "stopNote"
+                text: "The stop keys always work: Super+Esc, or Win+Esc on Windows."
+            }
+
+            GlassToggle {
+                objectName: "offlineCheck"
+                Layout.fillWidth: true
+                theme: settings.theme
+                label: "Check for risk on this computer only"
+                checked: settings.view.offline_check || false
+                onToggled: on => settings.changed("offline_check", on ? "true" : "false")
+            }
+
+            Note {
+                objectName: "offlineCheckNote"
+                text: settings.view.offline_check ? "The safety check uses no tokens and sends no screenshot. It goes by words and cannot see the screen, so it can miss more." : "With an OpenAI key saved, OpenAI gets a screenshot to check each click, press and typed line. Turn this on to save those tokens."
+            }
+
+            // ---------------------------------------------------------- Privacy and Drive
+            Heading {
+                text: "Privacy and Drive"
+            }
+
+            Note {
+                text: "Keys and the token for other apps live in your system's secret store. They are never written to Falling Fast's files or logs."
             }
 
             Text {

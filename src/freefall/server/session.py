@@ -1148,6 +1148,11 @@ class Session:
             # one of them at a time itself: together they are one agent. It hands
             # nothing to work it did not start, which must find nobody acting.
             b.acting_hold = self.shared_acting
+        if not from_app and "acting.shared" in self.capabilities:
+            # The tray's switches turn prompts and blocks off for what the
+            # person asks for there. Another AI's request through it still
+            # asks, and is still blocked.
+            b.gate.confirmations = b.gate.hard_blocks = True
         return b
 
     @property
@@ -1347,6 +1352,8 @@ class Session:
                             replayed, b = b, self.brain(planning=True)
                             # The same task goes on: one count, the same hold.
                             b.usage, b.acting_hold = replayed.usage, replayed.acting_hold
+                            b.gate.confirmations = replayed.gate.confirmations
+                            b.gate.hard_blocks = replayed.gate.hard_blocks
                             self.planning = b
                             b.hints.append(hint)
                             b.private_hints.append(hint)
