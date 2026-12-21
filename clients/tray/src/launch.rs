@@ -20,7 +20,7 @@ use std::thread;
 use freefall_client_core::ClientConfig;
 use freefall_client_core::backend::{Accessibility, Capture};
 use freefall_client_core::fakes::{FakeAccessibility, FakeCapture, FakeProbe};
-use freefall_client_core::privacy::{CaptureScope, ProcessProbe, TargetBinding};
+use freefall_client_core::privacy::{CaptureScope, ProcessProbe, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::{DisplayInfo, Mode};
 use freefall_client_core::runner::FAKE_TARGET;
 use freefall_client_core::safety::ConfirmPolicy;
@@ -84,9 +84,19 @@ pub fn fake_capture_opens() -> usize {
 fn open_source(backends: Backends, app: Option<TargetBinding>, name: Option<String>) -> OpenSource {
     match backends {
         Backends::Real => Box::new(move || platform::open_capture(app, name.as_deref())),
-        Backends::Fake => Box::new(|| {
+        Backends::Fake => Box::new(move || {
             FAKE_OPENS.fetch_add(1, Ordering::SeqCst);
-            Ok(Box::new(FakeCapture::new()) as Box<dyn Capture>)
+            let mut capture = FakeCapture::new();
+            if let Some(owner) = app {
+                // A Private session sees this app's window, as on a real desktop.
+                capture.owner = Some(owner);
+                capture.windows.push(WindowInfo {
+                    owner,
+                    rect: [100.0, 100.0, 800.0, 500.0],
+                    on_screen: true,
+                });
+            }
+            Ok(Box::new(capture) as Box<dyn Capture>)
         }),
     }
 }
@@ -219,6 +229,15 @@ fn start(
 mod tests {
     use super::*;
     use crate::ui::Target;
+
+    #[test]
+    fn a_private_demo_session_sees_the_chosen_apps_window() {
+        let mut open = open_source(Backends::Fake, Some(FAKE_TARGET), None);
+        let owners: Vec<_> = open().expect("opens").windows().iter().map(|w| w.owner).collect();
+        assert_eq!(owners, [FAKE_TARGET]);
+        let mut open = open_source(Backends::Fake, None, None);
+        assert!(open().expect("opens").windows().is_empty(), "the whole screen otherwise");
+    }
 
     #[test]
     fn a_missing_key_is_flagged_by_its_kind_not_by_its_words() {
